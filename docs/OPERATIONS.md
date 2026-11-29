@@ -205,6 +205,8 @@ ssh -p 41922 aspirant@home.the-aspirant.com 'ls -l ~/.config/aspirant/ddns.env' 
 
 The `cloudflared` service (system_3 #10829) carries visitor traffic from Cloudflare to the client over an outbound, encrypted tunnel, so the cell need not accept the website's traffic on a public port. The tunnel is **remotely managed**: its public hostnames, and their target `http://client-active:80`, are set in the Zero Trust dashboard (Networks → Tunnels), not in this repo. `client-active` is a network alias that `scripts/deploy-client.sh` puts on whichever blue/green slot is live, so a slot flip never strands the tunnel.
 
+Since the cutover on 2026-11-29 (system_3 #10829-A2), `the-aspirant.com` and `www.the-aspirant.com` are proxied DNS records of type Tunnel, and the client publishes no public port: `scripts/deploy-client.sh` puts only `127.0.0.1:8999` and `127.0.0.1:8098` on the live slot. The cell accepts no website connection from the internet. After a swap, `ss -Hltn 'sport = :80'` prints nothing.
+
 `home.the-aspirant.com` is **not** on the tunnel and never should be. It is the SSH entry point (a tunnel carries HTTP only), and stays a DNS-only A record that DDNS keeps at the cell's IP.
 
 The connector has its own network, `tunnel`, shared only with the live client slot (security c69867). A remotely managed tunnel's ingress lives in the dashboard, so one edit there, mistaken or from a stolen session, can route to anything the connector can reach. On `tunnel` that is the client alone, which already faces the internet. `tests/compose_network_scope_unit.sh` keeps it so.
@@ -271,16 +273,20 @@ docker compose up -d --force-recreate cloudflared
 
 ### Rollback
 
-Rollback means taking traffic back to the cell's own port. It applies only once the cutover (A2) has removed the public `:80`. Until a week of tunnel traffic has run clean (#10829-V1), keep `cf-port80-firewall.service` and `cf-port80-refresh.timer` installed: they are what limit a re-opened `:80` to Cloudflare.
+Rollback means taking traffic back to the cell's own port. Until a week of tunnel traffic has run clean (#10829-V1), keep `cf-port80-firewall.service` and `cf-port80-refresh.timer` installed: they are what limit a re-opened `:80` to Cloudflare.
 
 ```bash
-# 1. Re-publish :80 (revert A2's write_override change), then apply it with a bare
+# 1. Re-publish :80: add `- "80:80"` back to write_override's ports in
+#    scripts/deploy-client.sh (revert #10829-A2), then apply it with a bare
 #    `swap`, which toggles to the other slot and rewrites the override. NOT
 #    `swap <the active slot>`: that is a no-op by design and rewrites nothing.
 ./scripts/deploy-client.sh swap
-# 2. Dashboard: remove the tunnel's public hostname for the apex, and re-create the
-#    apex as a proxied A record at the cell's IP. DDNS then keeps it current.
-# 3. Leave cloudflared running or stop it: `docker compose stop cloudflared`.
+ss -Hltn 'sport = :80'                     # 0.0.0.0:80 and [::]:80 are back
+# 2. Dashboard, DNS → Records: delete the Tunnel records for the apex and www,
+#    and add proxied A records for both at the cell's IP.
+# 3. Put the new apex record's id back in ROOT_RECORD_ID in
+#    ~/.config/aspirant/ddns.env, so DDNS keeps the apex current again.
+# 4. Leave cloudflared running or stop it: `docker compose stop cloudflared`.
 ```
 
 ## Per-service database roles
