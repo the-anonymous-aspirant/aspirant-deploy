@@ -193,8 +193,9 @@ one, and rotate any that leaks.
 
 ### The staging lister: what waits in staging, in the catalog (system_3 #11615)
 
-An upload waits in staging until an attended promotion run moves it into
-bronze, and until then no explorer page could show it: the explorer reads the
+A `high` upload waits in staging until an attended, keyed promotion run moves
+it into bronze, and a `normal` one until the next no-key run (below). Until
+then no explorer page could show it: the explorer reads the
 catalog, and the catalog knew only promoted files. `lake-skeleton.sh
 list-staged` mirrors staging into two catalog tables the explorer's read-only
 role can read:
@@ -239,15 +240,52 @@ met:
   in one line and exits 2.
 
 It runs in its own compose service, `staging-lister`, which holds only those
-two credentials. Cron runs it every 5 minutes (`INTERVAL_SECONDS = 300` in
-`scripts/lake_list_staged.py`; the line lives in system_3's
-`cron/crontab.manifest`). `verify` proves the bounds by attempt:
+two credentials. It is meant to run every 5 minutes (`INTERVAL_SECONDS = 300`
+in `scripts/lake_list_staged.py`), but as of 2026-11-30 that line is in
+neither system_3's `cron/crontab.manifest` nor the cell's crontab, so
+`read_at` is only as new as the last `list-staged` run by hand. Installing it
+is system_3 #12936. `verify` proves the bounds by attempt:
 
 - the key can list staging, and is refused a write there and any read of
   bronze;
 - the role is refused an insert into another catalog table;
 - `explorer_ro` can read both tables;
 - the role owns neither.
+
+### Promoting uploads that need no key, every 5 minutes (system_3 #12233)
+
+`lake-skeleton.sh promote --normal-only` promotes every staged `normal`
+upload, a `docs` or `general` one that declares `normal`, and leaves each
+`high` one staged for the keyed run. Cron runs it every 5 minutes, so a
+`docs` upload reaches Documents within about 5 minutes of its upload. The
+line is in system_3's `cron/crontab.manifest`, and the operator adds it to
+the cell's crontab. How it holds no key, and what it writes:
+
+- **Its own service,** `promoter-normal`: the runner's read-write key and
+  the owner's DSN, since promoting a `normal` upload is the runner's work
+  (copy into bronze, delete from staging, write the row). It has no KEK
+  mount, no KEK variable, no spool, and no other service's credentials. The
+  runner, run with `--normal-only`, calls neither key loader and refuses a
+  key passed to it.
+- **A `high` upload is not read.** The runner reads its manifest, as it
+  must to learn the sensitivity, counts it as waiting for the key and steps
+  over it before any read of its object. It stays staged, object and
+  manifest, and a staged duplicate of a `high` upload is left for the keyed
+  run to clean up. An upload from a bucket the runner does not know is `high`
+  by the fail-closed map, so it waits too.
+- **One run at a time.** Both modes take `lake-promote.lock` on the runtime
+  tmpfs. A cron fire that finds it held prints one line and exits 0. A keyed
+  run waits up to 10 minutes for a cron fire to end, then refuses.
+- **The ledger gets a row only when the run changed something:** an upload
+  promoted, or a staged duplicate cleaned. A run that found nothing, only
+  uploads waiting for the key, or only uploads that failed writes none, so
+  `ingest_runs` is not buried under a row every 5 minutes. The cron log
+  keeps every run.
+- **One line per run,** with its UTC start time: how many uploads were
+  staged, promoted, cleaned, waiting for the key and failed, and the run id
+  when it wrote a ledger row. Never a file name. A failure is named on stderr
+  by upload id and error type only. It exits 0 when nothing failed, even with
+  `high` uploads waiting, and 1 when an upload failed.
 
 ### The Gmail attachment linker (system_3 #11557)
 

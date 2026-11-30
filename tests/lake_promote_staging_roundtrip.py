@@ -658,6 +658,344 @@ def test_sensitivity_is_the_stricter_of_declared_and_bucket_map(kek):
 # --------------------------------------------------------------------------
 
 
+# --------------------------------------------------------------------------
+# 12. The no-key mode the 5-minute cron runs (system_3 #12233, c80735).
+# --------------------------------------------------------------------------
+
+
+def _counting_gets(s3):
+    """Patch `s3.get_object` to record every key it reads; returns (keys, undo)."""
+    calls, undo = _counting_calls(s3)
+    return calls["get_object"], undo
+
+
+def _counting_calls(s3):
+    """Patch the client's object reads, copies and deletes to record each key.
+
+    Returns ({"get_object": [...], "copy_object": [...], "delete_object": [...]},
+    undo). A copy is recorded by its source key, which is the staged one.
+    """
+    calls = {"get_object": [], "copy_object": [], "delete_object": []}
+    real = {name: getattr(s3, name) for name in calls}
+
+    def recorder(name):
+        def record(**kwargs):
+            key = kwargs.get("Key")
+            if name == "copy_object":
+                key = (kwargs.get("CopySource") or {}).get("Key")
+            calls[name].append(key)
+            return real[name](**kwargs)
+        return record
+
+    for name in calls:
+        setattr(s3, name, recorder(name))
+
+    def undo():
+        for name, fn in real.items():
+            setattr(s3, name, fn)
+
+    return calls, undo
+
+
+def test_normal_only_promotes_normal_and_leaves_high_unread():
+    s3, bronze, staging = fresh_buckets()
+    store = fresh_store()
+    stage_upload(s3, staging, "upload-high", PHOTO, bucket="photos", sensitivity="high")
+    stage_upload(s3, staging, "upload-normal", INVOICE, bucket="docs", sensitivity="normal")
+    # An upload from a bucket the runner does not know resolves to `high` by
+    # the fail-closed map, so the no-key mode must leave it too.
+    stage_upload(s3, staging, "upload-unknown", INVOICE + b" 2", bucket="no-such-bucket",
+                 sensitivity="normal")
+    high_keys = {promote_mod._object_key(u) for u in ("upload-high", "upload-unknown")}
+
+    gets, undo = _counting_gets(s3)
+    try:
+        with tempfile.TemporaryDirectory() as spool_dir:
+            summary = promote_mod.promote(
+                s3=s3, staging_bucket=staging, bucket=bronze, store=store,
+                kek=None, spool_dir=spool_dir, normal_only=True,
+            )
+            spool_left = os.listdir(spool_dir)
+    finally:
+        undo()
+
+    check("status is success with only high uploads left",
+          summary["status"] == catalog.RUN_STATUS_SUCCESS, summary["status"])
+    check("the normal upload was promoted, nothing high was written",
+          (summary["written_normal"], summary["written_high"]) == (1, 0), str(summary))
+    check("both high uploads are counted as waiting for the key",
+          summary["waiting_for_key"] == 2, str(summary["waiting_for_key"]))
+    check("no high upload's object was read",
+          not (high_keys & set(gets)), str(sorted(high_keys & set(gets))))
+    check("the normal upload's object was read (the verify)",
+          promote_mod._object_key("upload-normal") in gets, str(gets))
+    check("both high uploads are still staged, object and manifest",
+          staged_keys(s3, staging) == sorted(
+              [promote_mod._object_key(u) for u in ("upload-high", "upload-unknown")]
+              + [promote_mod._manifest_key(u) for u in ("upload-high", "upload-unknown")]
+          ), str(staged_keys(s3, staging)))
+    check("nothing was spooled", spool_left == [], str(spool_left))
+    by_path = {field("asset_inventory", r, "source_path"): r for r in rows(store, "asset_inventory")}
+    check("only the normal upload has a catalog row", sorted(by_path) == ["upload-normal.bin"],
+          str(sorted(by_path)))
+    ledger = ledger_row(store, summary["run_id"])
+    check("a run that promoted something writes its ledger row",
+          ledger is not None and summary["ledger_row"])
+    if ledger:
+        check("the ledger row counts the normal upload only",
+              (field("ingest_runs", ledger, "objects_high"),
+               field("ingest_runs", ledger, "objects_normal")) == (0, 1))
+        check("the ledger row names no KEK version",
+              field("ingest_runs", ledger, "kek_version") is None)
+
+    # The keyed run that follows promotes what the no-key run left.
+    kek = os.urandom(32)
+    with tempfile.TemporaryDirectory() as spool_dir:
+        keyed = promote_mod.promote(
+            s3=s3, staging_bucket=staging, bucket=bronze, store=store,
+            kek=kek, spool_dir=spool_dir,
+        )
+    check("a keyed run then promotes both high uploads",
+          (keyed["written_high"], keyed["written_normal"], keyed["waiting_for_key"]) == (2, 0, 0),
+          str(keyed))
+    check("nothing remains staged after the keyed run", staged_keys(s3, staging) == [])
+    check("the keyed run writes its ledger row", ledger_row(store, keyed["run_id"]) is not None)
+
+
+def test_normal_only_with_only_high_writes_nothing():
+    s3, bronze, staging = fresh_buckets()
+    store = fresh_store()
+    stage_upload(s3, staging, "upload-high", PHOTO, bucket="photos", sensitivity="high")
+
+    summary = promote_mod.promote(
+        s3=s3, staging_bucket=staging, bucket=bronze, store=store, kek=None, normal_only=True,
+    )
+    check("status is success: waiting for the key is not a failure",
+          summary["status"] == catalog.RUN_STATUS_SUCCESS, summary["status"])
+    check("one upload waits", summary["waiting_for_key"] == 1)
+    check("nothing reached bronze", bronze_keys(s3, bronze) == [], str(bronze_keys(s3, bronze)))
+    check("the upload is still staged", len(staged_keys(s3, staging)) == 2)
+    check("a run that changed nothing writes no ledger row",
+          rows(store, "ingest_runs") == [] and not summary["ledger_row"])
+
+    empty = promote_mod.promote(
+        s3=s3, staging_bucket=staging, bucket=bronze, store=fresh_store(), kek=None,
+        normal_only=True,
+    )
+    check("an empty-handed run is success too", empty["status"] == catalog.RUN_STATUS_SUCCESS)
+
+    s3b, bronze_b, staging_b = fresh_buckets()
+    store_b = fresh_store()
+    stage_upload(s3b, staging_b, "upload-none", b"", bucket="docs", sensitivity="normal")
+    s3b.delete_object(Bucket=staging_b, Key=promote_mod._object_key("upload-none"))
+    failed = promote_mod.promote(
+        s3=s3b, staging_bucket=staging_b, bucket=bronze_b, store=store_b, kek=None,
+        normal_only=True,
+    )
+    check("a run whose only upload failed is partial, so the cron exits 1",
+          failed["status"] == catalog.RUN_STATUS_PARTIAL, failed["status"])
+    check("and writes no ledger row, since it changed nothing",
+          rows(store_b, "ingest_runs") == [])
+
+
+def test_normal_only_leaves_a_high_duplicate_staged(kek):
+    """A leftover staged duplicate is cleaned by a keyed run; the no-key mode
+    leaves a `high` one exactly as it found it."""
+    s3, bronze, staging = fresh_buckets()
+    store = fresh_store()
+    with tempfile.TemporaryDirectory() as spool_dir:
+        stage_upload(s3, staging, "upload-first", PHOTO, bucket="photos", sensitivity="high")
+        promote_mod.promote(s3=s3, staging_bucket=staging, bucket=bronze, store=store,
+                            kek=kek, spool_dir=spool_dir)
+    stage_upload(s3, staging, "upload-again", PHOTO, bucket="photos", sensitivity="high")
+    stage_upload(s3, staging, "upload-doc", INVOICE, bucket="docs", sensitivity="normal")
+    stage_upload(s3, staging, "upload-doc-again", INVOICE, bucket="docs", sensitivity="normal")
+    before = len(rows(store, "ingest_runs"))
+    calls, undo = _counting_calls(s3)
+    try:
+        summary = promote_mod.promote(s3=s3, staging_bucket=staging, bucket=bronze, store=store,
+                                      kek=None, normal_only=True)
+    finally:
+        undo()
+    high_keys = {promote_mod._object_key("upload-again"), promote_mod._manifest_key("upload-again")}
+    # Security c80736 C2 and C6 on #12233: exact, not "at least one".
+    check("the high duplicate: zero object GETs, zero copies, zero deletes",
+          [sum(1 for k in calls[n] if k == promote_mod._object_key("upload-again"))
+           for n in ("get_object", "copy_object")]
+          + [sum(1 for k in calls["delete_object"] if k in high_keys)] == [0, 0, 0], str(calls))
+    check("the high duplicate's manifest was read once, the only read allowed",
+          calls["get_object"].count(promote_mod._manifest_key("upload-again")) == 1, str(calls))
+    check("the high duplicate is waiting, not cleaned",
+          (summary["waiting_for_key"], summary["skipped"], summary["written_normal"]) == (1, 1, 1),
+          str(summary))
+    check("only the high duplicate is still staged",
+          staged_keys(s3, staging) == sorted([promote_mod._object_key("upload-again"),
+                                              promote_mod._manifest_key("upload-again")]),
+          str(staged_keys(s3, staging)))
+    check("the run wrote one ledger row", len(rows(store, "ingest_runs")) == before + 1)
+
+    # Only a cleaned normal duplicate, nothing promoted: still a change.
+    stage_upload(s3, staging, "upload-doc-third", INVOICE, bucket="docs", sensitivity="normal")
+    cleaned = promote_mod.promote(s3=s3, staging_bucket=staging, bucket=bronze, store=store,
+                                  kek=None, normal_only=True)
+    check("a run that only cleaned a duplicate writes its ledger row",
+          cleaned["skipped"] == 1 and cleaned["ledger_row"]
+          and len(rows(store, "ingest_runs")) == before + 2, str(cleaned))
+
+    # A `normal` upload that only CLAIMS a catalogued hash is not deleted
+    # unattended: its bytes are read first (security c80736, recommended).
+    stage_upload(s3, staging, "upload-doc-liar", b"SYNTHETIC - NOT THE INVOICE", bucket="docs",
+                 sensitivity="normal", claimed_sha256=hashlib.sha256(INVOICE).hexdigest())
+    liar = promote_mod.promote(s3=s3, staging_bucket=staging, bucket=bronze, store=store,
+                               kek=None, normal_only=True)
+    check("a normal upload claiming a catalogued hash with other bytes stays staged",
+          promote_mod._object_key("upload-doc-liar") in staged_keys(s3, staging)
+          and [f["upload_id"] for f in liar["failed"]] == ["upload-doc-liar"]
+          and liar["skipped"] == 0, str(liar))
+
+
+def test_normal_only_refuses_a_key(kek):
+    s3, bronze, staging = fresh_buckets()
+    try:
+        promote_mod.promote(s3=s3, staging_bucket=staging, bucket=bronze, store=fresh_store(),
+                            kek=kek, normal_only=True)
+        raised = False
+    except ValueError:
+        raised = True
+    check("normal_only with a key passed is a caller error", raised)
+
+
+def test_normal_only_main_loads_no_key_and_names_no_file():
+    """`main()` with `--normal-only` calls neither loader, even with a key in
+    the environment, and prints one line of counts and ids."""
+    import contextlib
+    import io
+
+    s3, bronze, staging = fresh_buckets()
+    store = fresh_store()
+    stage_upload(s3, staging, "upload-high", PHOTO, bucket="photos", sensitivity="high")
+    stage_upload(s3, staging, "upload-normal", INVOICE, bucket="docs", sensitivity="normal")
+    stage_upload(s3, staging, "upload-broken", INVOICE + b"x", bucket="docs", sensitivity="normal",
+                 claimed_sha256="0" * 64)
+    # A manifest whose field holds a sentinel: ManifestError's text quotes it.
+    s3.put_object(Bucket=staging, Key=promote_mod._object_key("upload-badfield"), Body=b"x")
+    s3.put_object(
+        Bucket=staging, Key=promote_mod._manifest_key("upload-badfield"),
+        Body=json.dumps({
+            "claimed_sha256": "SENTINEL-MANIFEST-VALUE-12233", "bucket": "docs",
+            "sensitivity": "normal", "source_filename": "upload-badfield.bin",
+            "mime": "application/octet-stream", "size_bytes": 1,
+            "upload_time": "2026-11-09T00:00:00Z",
+        }).encode("utf-8"),
+    )
+
+    seen = {}
+    real = {name: getattr(promote_mod, name) for name in
+            ("load_kek_from_file", "load_kek_from_env", "promote", "_connect_lake")}
+    real_client = boto3.client
+
+    def refuse_loader(*_a, **_k):
+        seen["loader_called"] = True
+        raise AssertionError("a key loader ran in the normal-only mode")
+
+    def run_promote(**kwargs):
+        seen["kek"] = kwargs.get("kek")
+        seen["normal_only"] = kwargs.get("normal_only")
+        kwargs.update(s3=s3, staging_bucket=staging, bucket=bronze, store=store)
+        return real["promote"](**kwargs)
+
+    env_before = dict(os.environ)
+    os.environ.update({
+        "LAKE_KEK_HEX": "00" * 32, "LAKE_S3_BUCKET": bronze, "LAKE_S3_ENDPOINT": "garage.invalid:3900",
+        "LAKE_S3_REGION": "us-east-1", "LAKE_S3_STAGING_BUCKET": staging,
+        "AWS_ACCESS_KEY_ID": "testing", "AWS_SECRET_ACCESS_KEY": "testing",
+        "LAKE_CATALOG_DSN": "postgresql://unused.invalid/none",
+    })
+    promote_mod.load_kek_from_file = refuse_loader
+    promote_mod.load_kek_from_env = refuse_loader
+    promote_mod.promote = run_promote
+    promote_mod._connect_lake = lambda *_a: store.con
+    out, err = io.StringIO(), io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = promote_mod.main(["--normal-only"])
+    finally:
+        for name, value in real.items():
+            setattr(promote_mod, name, value)
+        boto3.client = real_client
+        os.environ.clear()
+        os.environ.update(env_before)
+
+    check("no key loader ran", "loader_called" not in seen)
+    check("the run was handed no key, in the normal-only mode",
+          seen.get("kek") is None and seen.get("normal_only") is True, str(seen))
+    check("a run with failed uploads exits 1", rc == 1, str(rc))
+    lines = out.getvalue().splitlines()
+    check("stdout is one line", len(lines) == 1, out.getvalue())
+    check("the line has the counts",
+          lines and "1 promoted" in lines[0] and "1 waiting for the key" in lines[0]
+          and "2 failed" in lines[0], out.getvalue())
+    check("a manifest value never reaches the output",
+          "SENTINEL-MANIFEST-VALUE-12233" not in out.getvalue() + err.getvalue(), err.getvalue())
+    check("each failure line is <upload_id>: <ExceptionClass>",
+          sorted(l.strip() for l in err.getvalue().splitlines())
+          == ["[FAILED] upload-badfield: ManifestError", "[FAILED] upload-broken: ValueError"],
+          err.getvalue())
+    check("the failure is named by its upload id on stderr",
+          "upload-broken" in err.getvalue(), err.getvalue())
+    everything = out.getvalue() + err.getvalue()
+    check("no file name is printed",
+          ".bin" not in everything, everything)
+    check("the line starts with the run's UTC time",
+          bool(lines) and lines[0][:4].isdigit() and lines[0][19:20] == "Z", out.getvalue())
+
+
+def test_normal_only_failure_outside_the_loop_is_one_fixed_line():
+    """Security c80736 C3 on #12233: `_connect_lake` builds DuckDB statements
+    from the S3 secret and the owner DSN, and a driver's message can quote
+    either. In the normal-only mode such a failure is one line naming its
+    class: no text, no traceback, no secret."""
+    import contextlib
+    import io
+
+    password, secret = "SENTINEL-DSN-PASSWORD-12233", "SENTINEL-S3-SECRET-12233"
+    dsn = f"postgresql://ducklake:{password}@[malformed"
+    env_before = dict(os.environ)
+    real_connect = promote_mod._connect_lake
+    results = {}
+    os.environ.update({
+        "LAKE_S3_BUCKET": "b", "LAKE_S3_ENDPOINT": "garage.invalid:3900", "LAKE_S3_REGION": "us-east-1",
+        "LAKE_S3_STAGING_BUCKET": "s", "AWS_ACCESS_KEY_ID": "testing",
+        "AWS_SECRET_ACCESS_KEY": secret, "LAKE_CATALOG_DSN": dsn,
+    })
+    try:
+        # 1. The real connect, on a malformed DSN: whatever DuckDB raises.
+        # 2. A connect whose message quotes both, as libpq did in #12921.
+        def quoting_connect(_bucket, _endpoint, _region, the_dsn):
+            raise RuntimeError(f"invalid connection string {the_dsn!r} with secret {secret!r}")
+
+        for label, connect in (("real", real_connect), ("quoting", quoting_connect)):
+            promote_mod._connect_lake = connect
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = promote_mod.main(["--normal-only"])
+            results[label] = (rc, out.getvalue(), err.getvalue())
+    finally:
+        promote_mod._connect_lake = real_connect
+        os.environ.clear()
+        os.environ.update(env_before)
+
+    for label, (rc, out, err) in results.items():
+        everything = out + err
+        check(f"{label} connect failure: exits non-zero", rc != 0, str(rc))
+        check(f"{label} connect failure: neither the password nor the secret is printed",
+              password not in everything and secret not in everything, everything)
+        lines = everything.splitlines()
+        check(f"{label} connect failure: one fixed line naming the class, no traceback",
+              len(lines) == 1 and " promote --normal-only: failed: " in lines[0]
+              and "Traceback" not in everything, everything)
+
+
 @mock_aws
 def main():
     kek = os.urandom(32)  # ephemeral, synthetic, never persisted
@@ -684,6 +1022,18 @@ def main():
     test_missing_staged_object_does_not_abort_the_run(kek)
     print("\nP2: sensitivity is the stricter of declared and the bucket map:")
     test_sensitivity_is_the_stricter_of_declared_and_bucket_map(kek)
+    print("\n#12233: the normal-only mode promotes normal, leaves high unread:")
+    test_normal_only_promotes_normal_and_leaves_high_unread()
+    print("\n#12233: the normal-only mode with only high uploads writes nothing:")
+    test_normal_only_with_only_high_writes_nothing()
+    print("\n#12233: the normal-only mode leaves a high duplicate staged:")
+    test_normal_only_leaves_a_high_duplicate_staged(kek)
+    print("\n#12233: the normal-only mode refuses a key:")
+    test_normal_only_refuses_a_key(kek)
+    print("\n#12233: main --normal-only loads no key and names no file:")
+    test_normal_only_main_loads_no_key_and_names_no_file()
+    print("\n#12233: a failure outside the loop is one fixed line:")
+    test_normal_only_failure_outside_the_loop_is_one_fixed_line()
 
     print()
     if FAILED:
