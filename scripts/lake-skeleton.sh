@@ -1217,8 +1217,9 @@ case "${1:-}" in
       fi
       exit 1
     fi
-    echo "explorer-api is up with decrypt-on-read. The staged key file is deleted now;"
-    echo "the key stays only in the running process. A recreate (a plain 'up', an"
+    echo "explorer-api is up with decrypt-on-read. The staged key file is deleted on"
+    echo "the host; the mount keeps it readable inside explorer-api until it stops"
+    echo "(docs/LAKE_SKELETON.md). A recreate (a plain 'up', an"
     echo "auto-pull) brings explorer-api back with decrypt off: run this verb again."
     echo "A restart (a crash, a daemon restart, a reboot) leaves it stopped, because"
     echo "the key file is gone. scripts/explorer-decrypt-off-recover.sh, if it is in"

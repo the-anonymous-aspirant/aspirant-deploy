@@ -947,10 +947,13 @@ services:
     volumes:
       # The staged key file, read-only; /dev/null when none is staged, which
       # nothing reads because LAKE_KEK_FILE above is then empty. The verb
-      # deletes the host file once this service is healthy, so the key then
-      # lives only in this process's memory. A later restart of this
-      # container cannot read a key from disk; decrypt comes back only when
-      # the operator runs the verb again.
+      # deletes the host file once this service is healthy. The bind mount
+      # still holds the deleted file's inode, so the file stays readable
+      # inside this container until it stops; the key is not only in this
+      # process's memory. Taking the key on stdin instead (system_3 #12965)
+      # removes the file. A later restart of this container cannot read a
+      # key from disk; decrypt comes back only when the operator runs the
+      # verb again.
       #
       # Long syntax for `create_host_path: false`. The short form becomes a
       # legacy bind, and on a restart after the file is deleted dockerd
@@ -982,6 +985,10 @@ services:
       retries: 3
       start_period: 5s
     mem_limit: 512m
+    # No core files (system_3 #12387): with decrypt on, a core dump of this
+    # process would hold the key.
+    ulimits:
+      core: 0
 
   # Static SPA. Deliberately NOT on `lake`: it runs in the browser and talks to
   # the API over the same authed origin, so giving it a lake interface would

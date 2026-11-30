@@ -364,6 +364,20 @@ check "rendered, plain recreate: unless-stopped, empty label, /dev/null mounted 
 check "rendered, EXPLORER_API_RESTART=no without a key: the label stays empty (got $STRAY)" \
   "$([ "$STRAY" = "no||/dev/null" ] && echo yes || echo no)"
 
+# No core files from explorer-api (system_3 #12387): with decrypt on, a core
+# dump would hold the key. Read from the source, because `config --format json`
+# renders `core: 0` as `{}`.
+core_zero() {
+  python3 - "$1" <<'EOF'
+import sys, yaml
+s = (yaml.safe_load(open(sys.argv[1]))["services"]["explorer-api"] or {})
+c = (s.get("ulimits") or {}).get("core")
+ok = c == 0 or (isinstance(c, dict) and c.get("soft") == 0 and c.get("hard") == 0)
+print("yes" if ok else "no")
+EOF
+}
+check "explorer-api: ulimits core 0, so no core holds the key" "$(core_zero docker-compose.yml)"
+
 echo
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
