@@ -41,5 +41,19 @@ jobs:
     - uses: actions/checkout@v4
     - name: Changelog check
       run: sh scripts/changelog.sh check
+    # The lake client image never fetches its DuckDB extensions; the suites
+    # mount the host cache read-only at /root/.duckdb/extensions, as compose
+    # does on the cell (Dockerfile-LakeDuckDB, #5366). A fresh runner has no
+    # cache, so fill it here with the pinned image's own duckdb. The runner can
+    # reach extensions.duckdb.org; the cell cannot, which is why the image
+    # itself must not. Without this, lake_client_image_unit.sh and
+    # lake_gmail_link_unit.sh fail on "Read-only file system".
+    - name: DuckDB extension cache
+      run: |
+        mkdir -p "$HOME/.duckdb/extensions"
+        docker build -q -f Dockerfile-LakeDuckDB -t aspirant-lake-duckdb:local . >/dev/null
+        docker run --rm -v "$HOME/.duckdb/extensions:/root/.duckdb/extensions" \
+          aspirant-lake-duckdb:local -c \
+          'import duckdb; c = duckdb.connect(); [c.install_extension(e) for e in ("ducklake", "httpfs", "postgres")]; print("installed:", sorted(r[0] for r in c.execute("SELECT extension_name FROM duckdb_extensions() WHERE installed").fetchall()))'
     - name: Unit suites
       run: bash tests/run_unit.sh
