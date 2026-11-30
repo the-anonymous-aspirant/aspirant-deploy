@@ -6,6 +6,9 @@
 #   lake-skeleton.sh seed      generate the obviously-synthetic fixture set
 #   lake-skeleton.sh ingest M  load REAL records from source manifest M (#4271)
 #   lake-skeleton.sh promote   promote verified staged uploads into bronze (#9546-A2)
+#   lake-skeleton.sh promote --normal-only
+#                              the same for uploads that need no key, loading
+#                              none (system_3 #12233; run every 5 minutes by cron)
 #   lake-skeleton.sh list-staged
 #                              mirror what waits in staging into the catalog
 #                              (system_3 #11615; run every 5 minutes by cron)
@@ -895,6 +898,42 @@ if [ "${ASPIRANT_LAKE_SKELETON_LIB:-0}" = "1" ]; then
   return 0 2>/dev/null || true
 fi
 
+# The promotion lock (system_3 #12233; security c80736 C1 and C4 on #12233).
+# One promotion run at a time, whichever mode. Taken here, ABOVE
+# `stage_real_kek`, so a keyed run that waits for a cron fire to end waits with
+# no key staged to tmpfs. Held on fd 9 for the rest of this shell, and the
+# `docker compose` child inherits it, so it is not released while the run is
+# still going. On the runtime tmpfs, so a reboot leaves no stale lock.
+#   --normal-only  clears every KEK variable first, so nothing is staged even
+#                  if the cron's environment carried a key. A fire that finds
+#                  the lock held prints one line and exits 0: the run holding
+#                  it is doing the work.
+#   keyed          waits up to 10 minutes, then refuses.
+promote_normal_only=0
+if [ "${1:-}" = "promote" ]; then
+  for arg in "${@:2}"; do
+    if [ "$arg" = "--normal-only" ]; then
+      promote_normal_only=1
+    fi
+  done
+  if [ "$promote_normal_only" = "1" ]; then
+    unset LAKE_KEK_HEX LAKE_KEK_FILE LAKE_KEK_FILE_HOST
+  fi
+  promote_lock="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/lake-promote.lock"
+  exec 9>"$promote_lock"
+  if [ "$promote_normal_only" = "1" ]; then
+    if ! flock -n 9; then
+      echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) promote --normal-only: skipped;" \
+           "another promotion run holds the lock"
+      exit 0
+    fi
+  elif ! flock -w 600 9; then
+    echo "refusing: $promote_lock has been held for 10 minutes, so another" \
+         "promotion run is still going. Run this verb again when it ends." >&2
+    exit 1
+  fi
+fi
+
 # Structural, not per-verb (#10492): every verb below that can reach `compose`
 # with a real KEK loaded gets the tmpfs-file guard, so a future verb cannot
 # forget it the way `promote` and `verify-at-rest` did. `seed` is the one
@@ -991,8 +1030,23 @@ case "${1:-}" in
     # The staging promotion runner (#9546-A2). A separate verb from `ingest`:
     # it takes no manifest path, because it reads what it promotes from the
     # staging bucket itself rather than from a host-mounted source tree.
+    #
+    # Two modes (system_3 #12233, design c80735 on #12233):
+    #   promote --normal-only  what cron runs every 5 minutes. No key: it runs
+    #                          in `promoter-normal`, which has no KEK mount and
+    #                          no KEK variable, and the runner calls no loader.
+    #                          Every `high` upload stays staged and untouched.
+    #   promote                the keyed run, in `duckdb`, as before.
+    # The promotion lock is already held here: it is taken above
+    # `stage_real_kek`, see there.
     shift
-    compose --profile client run --rm duckdb /work/promote.py "$@"
+    if [ "$promote_normal_only" = "1" ]; then
+      # `--progress quiet`: the cron log keeps the runner's one line per run,
+      # not compose's container-state lines every 5 minutes.
+      compose --progress quiet --profile client run --rm promoter-normal /work/promote.py "$@"
+    else
+      compose --profile client run --rm duckdb /work/promote.py "$@"
+    fi
     ;;
 
   link-gmail)

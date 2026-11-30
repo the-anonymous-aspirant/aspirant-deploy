@@ -208,6 +208,53 @@ services:
     networks:
       - lake
 
+  # The no-key staging promoter (system_3 #12233, design c80735 on #12233).
+  # Same image and the same runner as `duckdb`'s `promote`, but its own
+  # service so the 5-minute cron's run holds no key: no KEK mount, no KEK
+  # variable, and no spool, which only a `high` promotion writes. It carries
+  # the runner's read-write key and the owner's DSN, since promoting a
+  # `normal` upload copies it into bronze, deletes it from staging and writes
+  # the catalog row, which is the runner's work. Nothing else: none of the
+  # explorer's, the lister's or the linker's credentials. Run by
+  # `lake-skeleton.sh promote --normal-only`, under the promotion lock.
+  promoter-normal:
+    logging: *default-logging
+    # `build:` as for `duckdb`, which this service shares its image with: the
+    # disk reaper can reclaim the image, and a cron service that cannot
+    # rebuild it would fail every 5 minutes until someone ran a keyed verb.
+    # `compose run` builds only when the image is absent, and the build works
+    # offline since #5366.
+    build:
+      context: .
+      dockerfile: Dockerfile-LakeDuckDB
+    image: aspirant-lake-duckdb:local
+    container_name: lake-skeleton-promoter-normal
+    profiles: ["client"]
+    depends_on:
+      garage:
+        condition: service_healthy
+      catalog:
+        condition: service_healthy
+    environment:
+      LAKE_CATALOG_DSN: postgresql://ducklake:${LAKE_CATALOG_PASSWORD:?set LAKE_CATALOG_PASSWORD}@catalog:5432/lake_catalog_skeleton
+      LAKE_S3_ENDPOINT: garage:3900
+      LAKE_S3_BUCKET: ${LAKE_S3_BUCKET:-lake-skeleton-bronze}
+      LAKE_S3_REGION: garage
+      LAKE_S3_STAGING_BUCKET: ${LAKE_S3_STAGING_BUCKET:-lake-skeleton-staging}
+      AWS_ACCESS_KEY_ID: ${LAKE_S3_ACCESS_KEY:?set LAKE_S3_ACCESS_KEY}
+      AWS_SECRET_ACCESS_KEY: ${LAKE_S3_SECRET_KEY:?set LAKE_S3_SECRET_KEY}
+    volumes:
+      - ./scripts/lake_promote_staging.py:/work/promote.py:ro
+      # Imported by the runner under its module name, as for `duckdb`.
+      - ./scripts/lake_ingest.py:/work/lake_ingest.py:ro
+      # The envelope code is imported at module load. Code only: no key file.
+      - ./scripts/kek:/work/kek:ro
+      - ./scripts/lake:/work/lake:ro
+      # The duckdb extensions, from the host cache, as for `duckdb` (#5366).
+      - ${LAKE_DUCKDB_EXT_DIR:-${HOME}/.duckdb/extensions}:/root/.duckdb/extensions:ro
+    networks:
+      - lake
+
   # The staging lister (system_3 #11615; security c71659 on #11611, c71693 on
   # #11615). Same image as `duckdb`, but its own service so it holds ONLY its
   # own credentials: the read-on-staging key and the catalog role that can

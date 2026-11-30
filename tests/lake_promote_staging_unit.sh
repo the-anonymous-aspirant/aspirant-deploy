@@ -96,10 +96,178 @@ else
        "the promoter's spool mount would be an empty root-owned dir on first run"
 fi
 
+# The no-key mode (system_3 #12233, design c80735): the cron's run goes to its
+# own service, which can hold no key, and both modes share one lock.
+promoter_block="$(awk '/^  promoter-normal:$/{on=1; next} on && /^  [a-z][a-z-]*:$/{exit} on' \
+  docker-compose.lake-skeleton.yml)"
+if [ -n "$promoter_block" ]; then
+  pass "compose has a promoter-normal service"
+else
+  fail "compose has no promoter-normal service" "the cron's run would hold the KEK mount"
+fi
+if printf '%s\n' "$promoter_block" | grep -qE 'KEK|lake_kek|/run/secrets|scratch-spool'; then
+  fail "promoter-normal carries a KEK variable, a KEK mount or the spool"
+else
+  pass "promoter-normal carries no KEK variable, no KEK mount and no spool"
+fi
+if printf '%s\n' "$promoter_block" | grep -qE 'EXPLORER_|LISTER|GMAIL_LINKER|LAKE_CATALOG_RO_DSN'; then
+  fail "promoter-normal carries another service's credentials"
+else
+  pass "promoter-normal carries no other service's credentials"
+fi
+for mount in \
+  './scripts/lake_promote_staging.py:/work/promote.py:ro' \
+  './scripts/lake_ingest.py:/work/lake_ingest.py:ro' \
+  './scripts/kek:/work/kek:ro' \
+  './scripts/lake:/work/lake:ro'
+do
+  if printf '%s\n' "$promoter_block" | grep -qF -- "$mount"; then
+    pass "promoter-normal mounts ${mount}"
+  else
+    fail "promoter-normal does not mount ${mount}"
+  fi
+done
+promote_verb="$(awk '/^  promote\)$/{on=1} on; on && /^    ;;$/{exit}' scripts/lake-skeleton.sh)"
+if printf '%s\n' "$promote_verb" | grep -qF -- '--profile client run --rm promoter-normal /work/promote.py'; then
+  pass "promote --normal-only runs in promoter-normal"
+else
+  fail "promote --normal-only does not run in promoter-normal"
+fi
+# C4 (security c80736 on #12233): the lock is taken above stage_real_kek, so a
+# keyed run waiting on it waits with no key staged.
+lock_line="$(grep -n 'exec 9>"\$promote_lock"' scripts/lake-skeleton.sh | head -1 | cut -d: -f1 || true)"
+stage_line="$(grep -n '^  stage_real_kek$' scripts/lake-skeleton.sh | head -1 | cut -d: -f1 || true)"
+if [ -n "$lock_line" ] && [ -n "$stage_line" ] && [ "$lock_line" -lt "$stage_line" ] \
+   && grep -qF 'flock -n 9' scripts/lake-skeleton.sh && grep -qF 'flock -w 600 9' scripts/lake-skeleton.sh; then
+  pass "both promote modes take the promotion lock, above stage_real_kek"
+else
+  fail "the promotion lock is not taken above stage_real_kek" "lock ${lock_line:-none}, stage ${stage_line:-none}"
+fi
+# C1: the rendered service, not just its text. No interpolation: it needs no
+# env file and renders no value.
+if command -v docker >/dev/null 2>&1; then
+  rendered="$(docker compose -f docker-compose.lake-skeleton.yml config --no-interpolate --format json 2>/dev/null || true)"
+  verdict="$(printf '%s' "$rendered" | python3 -c '
+import json, sys
+svc = json.load(sys.stdin)["services"]["promoter-normal"]
+env = svc.get("environment") or {}
+names = list(env) if isinstance(env, dict) else [e.split("=", 1)[0] for e in env]
+vols = [v.get("target", "") if isinstance(v, dict) else str(v) for v in svc.get("volumes") or []]
+bad = [n for n in names if "KEK" in n] + [v for v in vols if "lake_kek" in v or v == "/scratch-spool"]
+print("ok" if not bad else "bad: " + ", ".join(bad))
+' 2>&1 || true)"
+  if [ "$verdict" = "ok" ]; then
+    pass "compose config: promoter-normal has no LAKE_KEK* variable and no key or spool mount"
+  else
+    fail "compose config: promoter-normal carries key material" "$verdict"
+  fi
+else
+  fail "docker not available; cannot render promoter-normal with compose config"
+fi
+
+if grep -qF 'if not args.normal_only:' scripts/lake_promote_staging.py; then
+  pass "main() skips both key loaders in the normal-only mode"
+else
+  fail "main() does not guard the key loaders on --normal-only"
+fi
+
 if [ -f docs/data-lake-design/STAGING_PROMOTION.md ]; then
   pass "the staged-object layout and manifest schema are documented"
 else
   fail "docs/data-lake-design/STAGING_PROMOTION.md is missing"
+fi
+
+# --- the verb, with a fake docker (security c80736 C1 and C4 on #12233) ------
+#
+# A shim on PATH records each `docker compose ... run` and whether a KEK
+# variable reached it. The runtime dir is a fresh directory on tmpfs, so
+# `stage_real_kek` would really write its `lake_kek.*` file there: a file
+# appearing is the failure these checks look for.
+
+RUNTIME_PARENT=""
+for candidate in "/run/user/$(id -u)" /dev/shm; do
+  if [ -d "$candidate" ] && [ -w "$candidate" ] \
+     && [ "$(stat -f -c %T "$candidate" 2>/dev/null)" = "tmpfs" ]; then
+    RUNTIME_PARENT="$candidate"
+    break
+  fi
+done
+if [ -z "$RUNTIME_PARENT" ]; then
+  fail "no writable tmpfs for the verb checks" "they would prove nothing on a plain disk"
+else
+  VERB_TMP="$(mktemp -d)"
+  VERB_RUNTIME="$(mktemp -d -p "$RUNTIME_PARENT" lake-promote-test.XXXXXX)"
+  mkdir -p "$VERB_TMP/bin"
+  cat > "$VERB_TMP/bin/docker" <<'SHIM'
+#!/usr/bin/env bash
+if [[ "$*" == *" run --rm "* ]]; then
+  hex="unset"; file="unset"
+  [[ -n "${LAKE_KEK_HEX:-}" ]] && hex="SET"
+  [[ -n "${LAKE_KEK_FILE_HOST:-}" ]] && file="SET"
+  echo "hex=$hex file=$file RUN: $*" >> "$DOCKER_FAKE_LOG"
+fi
+exit 0
+SHIM
+  chmod +x "$VERB_TMP/bin/docker"
+  run_verb() {
+    : > "$VERB_TMP/docker.log"
+    VERB_RC=0
+    LAKE_KEK_HEX="feedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedface" \
+      LAKE_SKELETON_ROOT="$VERB_TMP/root" XDG_RUNTIME_DIR="$VERB_RUNTIME" \
+      DOCKER_FAKE_LOG="$VERB_TMP/docker.log" PATH="$VERB_TMP/bin:$PATH" \
+      timeout "$1" bash ./scripts/lake-skeleton.sh "${@:2}" >"$VERB_TMP/out.log" 2>&1 || VERB_RC=$?
+  }
+  kek_files() { find "$VERB_RUNTIME" -maxdepth 1 -name 'lake_kek.*' | wc -l; }
+
+  # C1: a key in the cron's environment is never staged, never reaches docker.
+  run_verb 60 promote --normal-only
+  if [ "$VERB_RC" = 0 ] && grep -q '^hex=unset file=unset RUN: .*run --rm promoter-normal /work/promote.py --normal-only' \
+       "$VERB_TMP/docker.log" && [ "$(kek_files)" = 0 ]; then
+    pass "promote --normal-only with a key in the env: runs promoter-normal, no key reaches docker, no lake_kek file"
+  else
+    fail "promote --normal-only with a key in the env" \
+         "rc=$VERB_RC files=$(kek_files) run=$(cat "$VERB_TMP/docker.log")"
+  fi
+
+  # The keyed run still goes to duckdb, with the key staged (not exported).
+  run_verb 60 promote --dry-run
+  if grep -q '^hex=unset file=SET RUN: .*run --rm duckdb /work/promote.py --dry-run' "$VERB_TMP/docker.log"; then
+    pass "a keyed promote still runs in duckdb, the key staged as a file, LAKE_KEK_HEX unset at docker"
+  else
+    fail "a keyed promote did not reach duckdb as before" "$(cat "$VERB_TMP/docker.log")"
+  fi
+
+  # C4: with the lock held, a keyed run waits with no key staged, and a cron
+  # fire skips in one line with no docker call.
+  flock "$VERB_RUNTIME/lake-promote.lock" sleep 20 &
+  holder=$!
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    flock -n "$VERB_RUNTIME/lake-promote.lock" true 2>/dev/null || break
+    sleep 0.2
+  done
+  # Counted DURING the wait, not after: the key file's cleanup is an EXIT
+  # trap, which would remove it before an after-the-fact count could see it.
+  ( run_verb 4 promote; echo "$VERB_RC" > "$VERB_TMP/keyed.rc" ) &
+  waiter=$!
+  sleep 2
+  files_during_wait="$(kek_files)"
+  wait "$waiter" || true
+  VERB_RC="$(cat "$VERB_TMP/keyed.rc" 2>/dev/null || echo none)"
+  if [ "$VERB_RC" = 124 ] && [ "$files_during_wait" = 0 ] && [ ! -s "$VERB_TMP/docker.log" ]; then
+    pass "lock held: a keyed promote waits with no lake_kek file staged and no docker call"
+  else
+    fail "lock held: a keyed promote" "rc=$VERB_RC files during the wait=$files_during_wait"
+  fi
+  run_verb 10 promote --normal-only
+  if [ "$VERB_RC" = 0 ] && [ ! -s "$VERB_TMP/docker.log" ] \
+     && [ "$(grep -c 'promote --normal-only: skipped' "$VERB_TMP/out.log")" = 1 ]; then
+    pass "lock held: promote --normal-only prints one skip line, exits 0, calls no docker"
+  else
+    fail "lock held: promote --normal-only" "rc=$VERB_RC out=$(cat "$VERB_TMP/out.log")"
+  fi
+  kill "$holder" 2>/dev/null || true
+  wait "$holder" 2>/dev/null || true
+  rm -rf "$VERB_TMP" "$VERB_RUNTIME"
 fi
 
 # --- suite 1 (container): the runner actually works -------------------------

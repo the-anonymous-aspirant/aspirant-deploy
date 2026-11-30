@@ -42,9 +42,10 @@ the run finishes `partial`.
 
 Usage
 -----
-    python scripts/lake_promote_staging.py [--dry-run]
+    python scripts/lake_promote_staging.py [--dry-run] [--normal-only]
 
-    scripts/lake-skeleton.sh promote [--dry-run]   # via the container
+    scripts/lake-skeleton.sh promote [--dry-run]                 # keyed, via the container
+    scripts/lake-skeleton.sh promote --normal-only [--dry-run]   # no key; the 5-minute cron
 """
 
 from __future__ import annotations
@@ -405,6 +406,7 @@ def promote(
     now: datetime | None = None,
     run_id: str | None = None,
     dry_run: bool = False,
+    normal_only: bool = False,
 ) -> dict[str, Any]:
     """Promote every staged upload, and write the run to the ledger.
 
@@ -412,7 +414,21 @@ def promote(
     per-upload detail the ledger has no column for). Raises `MissingKekError`
     *after* writing a `failed` ledger row — same reasoning as `lake_ingest.py`:
     a run that refused must be visible in the ledger.
+
+    ``normal_only`` is the unattended mode the 5-minute cron runs (system_3
+    #12233, the operator's c75905 on #11558). It takes no key, so a ``kek``
+    passed with it is a caller error. Every upload that resolves to ``high``
+    is counted in ``waiting_for_key`` and stepped over before any GET of its
+    object, so it stays staged and unread; that includes an upload from a
+    bucket this runner does not know, which resolves to ``high`` by the
+    fail-closed map. ``normal`` uploads promote exactly as in a keyed run.
+    It writes a ledger row only when it changed the lake: an upload promoted,
+    or a staged duplicate cleaned. A run that found nothing, only uploads
+    waiting for the key, or only uploads that failed again writes none, so
+    the connector ledger is not buried under a row every 5 minutes.
     """
+    if normal_only and kek is not None:
+        raise ValueError("the normal-only mode takes no key")
     now = now or datetime.now(timezone.utc)
     run_id = run_id or new_run_id(now)
     promoted_at = now.strftime("%Y-%m-%d %H:%M:%S")
@@ -430,14 +446,19 @@ def promote(
         "skipped": 0,
         "failed": [],
         "bytes_promoted": 0,
+        "waiting_for_key": 0,
         "dry_run": dry_run,
+        "normal_only": normal_only,
+        "ledger_row": False,
     }
 
     def finish(status: str, reason: str | None = None) -> dict[str, Any]:
         summary["status"] = status
         summary["failure_reason"] = reason
         summary["duration_seconds"] = round(time.monotonic() - started, 3)
-        if not dry_run:
+        changed = summary["written_normal"] or summary["written_high"] or summary["skipped"]
+        if not dry_run and (changed or not normal_only):
+            summary["ledger_row"] = True
             store.add_run(
                 catalog.run_row(
                     run_id=run_id,
@@ -465,10 +486,14 @@ def promote(
         try:
             manifests[upload_id] = read_manifest(s3, staging_bucket, upload_id)
         except ManifestError as exc:
-            summary["failed"].append({"upload_id": upload_id, "error": str(exc)})
+            summary["failed"].append(
+                {"upload_id": upload_id, "error": str(exc), "error_class": type(exc).__name__}
+            )
 
     # --- pre-flight: refuse the whole run before touching a single object ---
-    if kek is None and manifests_need_kek(manifests):
+    # Not in the normal-only mode, which never promotes a `high` upload: it
+    # steps over each one below, before any GET of its object.
+    if kek is None and not normal_only and manifests_need_kek(manifests):
         finish(catalog.RUN_STATUS_FAILED, catalog.REASON_NO_KEK)
         # finish() writes no ledger row on a dry run, so only a real run may
         # point at one.
@@ -487,18 +512,40 @@ def promote(
     for upload_id, manifest in manifests.items():
         claimed_sha256 = manifest["claimed_sha256"]
 
+        sensitivity, sensitivity_source = resolve_upload_sensitivity(manifest)
+        is_high = sensitivity == catalog.SENSITIVITY_HIGH
+
+        if normal_only and is_high:
+            # Ahead of the duplicate clean-up below as well: this mode leaves
+            # a `high` upload exactly as it found it, objects and manifest.
+            summary["waiting_for_key"] += 1
+            continue
+
         if claimed_sha256 in known:
             # Already catalogued — a leftover staged duplicate from a run that
             # crashed between the row and the delete (property 2). The next
             # run's job is to finish that delete, not re-promote.
+            #
+            # Unattended, the normal-only mode reads the bytes first (security
+            # c80736 on #12233, recommended): a `normal` upload whose manifest
+            # merely claims a catalogued hash must not vanish with nobody
+            # watching. It stays staged and is counted as failed.
+            if normal_only:
+                try:
+                    matched, _size = verify_staged_object(s3, staging_bucket, upload_id, claimed_sha256)
+                    if not matched:
+                        raise ValueError("claimed sha256 does not match the staged object's bytes")
+                except Exception as exc:  # noqa: BLE001 - one bad upload, not the whole run
+                    summary["failed"].append({
+                        "upload_id": upload_id, "error": f"{type(exc).__name__}: {exc}",
+                        "error_class": type(exc).__name__,
+                    })
+                    continue
             if not dry_run:
                 s3.delete_object(Bucket=staging_bucket, Key=_object_key(upload_id))
                 s3.delete_object(Bucket=staging_bucket, Key=_manifest_key(upload_id))
             summary["skipped"] += 1
             continue
-
-        sensitivity, sensitivity_source = resolve_upload_sensitivity(manifest)
-        is_high = sensitivity == catalog.SENSITIVITY_HIGH
 
         if is_high and kek is None:
             # Belt and braces over the pre-flight, as in lake_ingest.py: this
@@ -562,7 +609,10 @@ def promote(
             summary["written_high" if is_high else "written_normal"] += 1
             summary["bytes_promoted"] += actual_size
         except Exception as exc:  # noqa: BLE001 - property 3: one bad upload, not the whole run
-            summary["failed"].append({"upload_id": upload_id, "error": f"{type(exc).__name__}: {exc}"})
+            summary["failed"].append({
+                "upload_id": upload_id, "error": f"{type(exc).__name__}: {exc}",
+                "error_class": type(exc).__name__,
+            })
             continue
 
     if summary["failed"]:
@@ -604,6 +654,25 @@ def _connect_lake(bucket: str, endpoint: str, region: str, dsn: str):
     return con
 
 
+def _report_normal_only(summary: dict[str, Any], now: datetime) -> None:
+    """One line per run, for the cron log, with the time the run started.
+
+    Counts and upload ids only, never a file name: a failure is named by its
+    upload id and its error's class, since an error's text can quote a key or
+    a manifest value (security c80736 C3 on #12233).
+    """
+    run = f"run {summary['run_id']}" if summary["ledger_row"] else "no ledger row"
+    print(
+        f"{now.strftime('%Y-%m-%dT%H:%M:%SZ')} promote --normal-only: {summary['status']}; "
+        f"{summary['uploads_seen']} staged, {summary['written_normal']} promoted, "
+        f"{summary['skipped']} duplicates cleaned, {summary['waiting_for_key']} waiting for the key, "
+        f"{len(summary['failed'])} failed"
+        f"{' (dry run)' if summary['dry_run'] else ''}; {run}"
+    )
+    for failure in summary["failed"]:
+        print(f"  [FAILED] {failure['upload_id']}: {failure['error_class']}", file=sys.stderr)
+
+
 def _report(summary: dict[str, Any]) -> None:
     label = "DRY RUN — nothing written" if summary["dry_run"] else f"run {summary['run_id']}"
     print(f"{label}: {summary['status']}")
@@ -612,6 +681,7 @@ def _report(summary: dict[str, Any]) -> None:
     print(f"  promoted normal      {summary['written_normal']}")
     print(f"  skipped (known)      {summary['skipped']}")
     print(f"  bytes promoted       {summary['bytes_promoted']}")
+    print(f"  waiting for the key  {summary['waiting_for_key']}")
     if summary["dry_run"]:
         print("  (skip counts assume an empty catalog; a dry run reads no catalog)")
     for failure in summary["failed"]:
@@ -626,8 +696,31 @@ def main(argv: list[str] | None = None) -> int:
         "--dry-run", action="store_true",
         help="verify and report what WOULD be promoted, writing nothing and deleting nothing.",
     )
+    parser.add_argument(
+        "--normal-only", action="store_true",
+        help="promote only uploads that need no key, and leave every `high` upload staged "
+             "and unread. Loads no key. What the 5-minute cron runs (system_3 #12233).",
+    )
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
+    if not args.normal_only:
+        return _run(args)
+    # Unattended, into a kept cron log (security c80736 C3 on #12233): any
+    # exception outside the per-upload loop is one fixed line naming its
+    # class, never its text or a traceback. `_connect_lake` puts the S3 secret
+    # and the owner DSN into DuckDB statements, and a driver's message can
+    # quote either (the class of system_3 #12921).
+    try:
+        return _run(args)
+    except Exception as exc:  # noqa: BLE001 - see above
+        print(
+            f"{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')} promote --normal-only: "
+            f"failed: {type(exc).__name__}",
+            file=sys.stderr,
+        )
+        return 4 if isinstance(exc, CatalogSchemaError) else 1
 
+
+def _run(args: argparse.Namespace) -> int:
     kek_version = int(os.environ.get("LAKE_KEK_VERSION", str(DEFAULT_KEK_VERSION)))
 
     # Non-interactive load, same precedence as lake_ingest.py's main(): prefers
@@ -635,10 +728,15 @@ def main(argv: list[str] | None = None) -> int:
     # one-shot env var LAKE_KEK_HEX, which stays for tests and the synthetic
     # skeleton. `None` here is not an error yet — the pre-flight below decides,
     # because a staging area of purely `normal` uploads legitimately needs no key.
-    _kek_fp = os.environ.get(ENV_KEK_FINGERPRINT) or None
-    kek = load_kek_from_file(expected_fingerprint=_kek_fp)
-    if kek is None:
-        kek = load_kek_from_env(expected_fingerprint=_kek_fp)
+    #
+    # The normal-only mode loads no key at all, whatever the environment
+    # holds: neither loader is called.
+    kek = None
+    if not args.normal_only:
+        _kek_fp = os.environ.get(ENV_KEK_FINGERPRINT) or None
+        kek = load_kek_from_file(expected_fingerprint=_kek_fp)
+        if kek is None:
+            kek = load_kek_from_env(expected_fingerprint=_kek_fp)
     spool_dir = os.environ.get("LAKE_SPOOL_DIR", "/scratch-spool")
 
     import boto3
@@ -654,19 +752,25 @@ def main(argv: list[str] | None = None) -> int:
         region_name=region,
     )
 
+    now = datetime.now(timezone.utc)
     if args.dry_run:
         summary = promote(
             s3=s3, staging_bucket=staging_bucket, bucket=bucket, store=_NullStore(),
             kek=kek, kek_version=kek_version, spool_dir=spool_dir, dry_run=True,
+            normal_only=args.normal_only, now=now,
         )
     else:
         con = _connect_lake(bucket, endpoint, region, os.environ["LAKE_CATALOG_DSN"])
         summary = promote(
             s3=s3, staging_bucket=staging_bucket, bucket=bucket,
             store=DuckDBCatalogStore(con), kek=kek, kek_version=kek_version, spool_dir=spool_dir,
+            normal_only=args.normal_only, now=now,
         )
 
-    _report(summary)
+    if args.normal_only:
+        _report_normal_only(summary, now)
+    else:
+        _report(summary)
     return 0 if summary["status"] == catalog.RUN_STATUS_SUCCESS else 1
 
 

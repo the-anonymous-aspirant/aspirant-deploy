@@ -173,6 +173,16 @@ scripts/lake-skeleton.sh promote              # promote
 scripts/lake-skeleton.sh promote --dry-run     # report only
 ```
 
+**Without a key, every 5 minutes (system_3 #12233).** Cron runs
+`scripts/lake-skeleton.sh promote --normal-only`. It promotes the `normal`
+uploads and steps over each `high` one before any read of its object, leaving
+it staged for the keyed run below. It loads no key and runs in the
+`promoter-normal` service, which has none to load; it writes a ledger row only
+when it promoted an upload or cleaned a staged duplicate, and prints one line
+of counts. `docs/LAKE_SKELETON.md` ("Promoting uploads that need no key") has
+the whole contract. The two modes share one lock, so a keyed run never
+overlaps a cron fire: it waits up to 10 minutes for one to end.
+
 With a `high` upload staged, the run needs the KEK. An upload is `high` if it
 went to `photos`, `finance` or `medical`, declares `high`, has no sensitivity,
 or names a bucket the runner does not know (`resolve_upload_sensitivity`
@@ -201,7 +211,7 @@ With no key at all, the run refuses before writing anything. A real run
 records the refusal in the ledger as a failed run; a `--dry-run` records
 nothing.
 
-Directly, outside compose: `python scripts/lake_promote_staging.py [--dry-run]`.
+Directly, outside compose: `python scripts/lake_promote_staging.py [--dry-run] [--normal-only]`.
 It needs these in the environment: `LAKE_S3_*`, `LAKE_S3_STAGING_BUCKET`,
 `AWS_*`, `LAKE_CATALOG_DSN` and `LAKE_SPOOL_DIR` (default `/scratch-spool`).
 For a staged `high` upload it also needs the key, as `LAKE_KEK_FILE` (preferred)
@@ -240,7 +250,12 @@ its round-trip through `decrypt_from_storage`, a claimed-digest mismatch, the
 no-KEK refusal, an idempotent re-run that cleans up a leftover staged
 duplicate, and a direct catalog read proving a staged-but-unpromoted object
 has no row (so the explorer's catalog-only read path cannot serve it — proven
-by reading the catalog, not by re-deriving the explorer's own logic).
+by reading the catalog, not by re-deriving the explorer's own logic). For the
+`--normal-only` mode (#12233): `normal` and `high` staged together with no
+key, where `normal` promotes and no `high` object is read; only `high`
+staged, where nothing is written and no ledger row; a keyed run afterwards
+that promotes what was left; a `high` duplicate left staged; and `main()`
+with a key in the environment, calling no loader and printing no file name.
 
 Every KEK exercised is an ephemeral synthetic key generated in-process; every
 fixture byte is obviously fake. No production key material is touched.
