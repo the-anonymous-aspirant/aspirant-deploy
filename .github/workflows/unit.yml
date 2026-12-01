@@ -1,0 +1,59 @@
+# The unit suites and the changelog check on every pull request (system_3
+# #12593, #12454-A3; operator c77411 on #12454). Before this, they ran only on
+# the cell, as system_3's verify surface for aspirant-deploy.
+#
+# This workflow only runs the tests. Whether a PR is `verified-locally` is
+# still decided by system_3's verify verb, which can read this run's job result
+# for the PR head (#12454-B1, `cli/verify_targets.py::ACTIONS_TARGETS`). The
+# job name below is what it requires, so keep it stable: `unit`.
+#
+# The commands are the declared target
+# (`cli/verify_targets.py::DECLARED_TARGETS['aspirant-deploy']`): the changelog
+# check, then `tests/run_unit.sh`, which runs every tests/*_unit.sh. The job
+# runs on the runner itself, not in a container, because most suites start
+# their own containers (throwaway Postgres, the DuckDB sandbox, image builds)
+# and need the Docker daemon.
+#
+# Trust: `pull_request` only, never `pull_request_target`, with read-only
+# contents and no `secrets.*`, so a fork's PR runs with nothing to leak. The
+# suites need no credentials.
+
+name: Unit tests
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push to the same PR cancels the run for the older head; the verdict
+# is only ever read for the head SHA.
+concurrency:
+  group: unit-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    name: unit
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@v4
+    - name: Changelog check
+      run: sh scripts/changelog.sh check
+    # The lake client image never fetches its DuckDB extensions; the suites
+    # mount the host cache read-only at /root/.duckdb/extensions, as compose
+    # does on the cell (Dockerfile-LakeDuckDB, #5366). A fresh runner has no
+    # cache, so fill it here with the pinned image's own duckdb. The runner can
+    # reach extensions.duckdb.org; the cell cannot, which is why the image
+    # itself must not. Without this, lake_client_image_unit.sh and
+    # lake_gmail_link_unit.sh fail on "Read-only file system".
+    - name: DuckDB extension cache
+      run: |
+        mkdir -p "$HOME/.duckdb/extensions"
+        docker build -q -f Dockerfile-LakeDuckDB -t aspirant-lake-duckdb:local . >/dev/null
+        docker run --rm -v "$HOME/.duckdb/extensions:/root/.duckdb/extensions" \
+          aspirant-lake-duckdb:local -c \
+          'import duckdb; c = duckdb.connect(); [c.install_extension(e) for e in ("ducklake", "httpfs", "postgres")]; print("installed:", sorted(r[0] for r in c.execute("SELECT extension_name FROM duckdb_extensions() WHERE installed").fetchall()))'
+    - name: Unit suites
+      run: bash tests/run_unit.sh
