@@ -106,6 +106,29 @@ $ROOT_T/garage/meta=/dev/mapper/lake_crypt"
 assert_eq "a data dir that does not resolve is FAIL (rc 1), worse than SKIP" \
   1 "$(rc_of layer1_check_all "$ROOT_T")"
 
+# The split placement (system_3 #12472): the blocks are resolved from the data
+# directory given, not from ROOT/garage/data.
+DATA_T="$TMPDIR_TEST/data/garage-data"
+mkdir -p "$DATA_T"
+export DEVICE_OF="$DATA_T=/dev/mapper/data_crypt
+$ROOT_T/garage/data=/dev/sda
+$ROOT_T/garage/meta=/dev/mapper/vg-lake
+$ROOT_T/catalog=/dev/mapper/vg-lake"
+export CHAIN_OF=$'/dev/sda=disk\n/dev/mapper/data_crypt=crypt,raid1,disk,disk\n/dev/mapper/vg-lake=lvm,crypt,part,disk'
+assert_eq "split: the data dir on dm-crypt over RAID1 and ROOT on /lake is PASS" \
+  0 "$(rc_of layer1_check_all "$ROOT_T" "$DATA_T")"
+assert_eq "split: the PASS line names the data dir, not ROOT/garage/data" \
+  1 "$(layer1_check_all "$ROOT_T" "$DATA_T" | grep -c "$DATA_T is backed by /dev/mapper/data_crypt")"
+export DEVICE_OF="$DATA_T=/dev/sda
+$ROOT_T/garage/data=/dev/mapper/vg-lake
+$ROOT_T/garage/meta=/dev/mapper/vg-lake
+$ROOT_T/catalog=/dev/mapper/vg-lake"
+assert_eq "split: a plain data dir is SKIP even when ROOT/garage/data would pass" \
+  2 "$(rc_of layer1_check_all "$ROOT_T" "$DATA_T")"
+export CHAIN_OF=$'/dev/sda=disk\n/dev/mapper/lake_crypt=crypt,part,disk\n/dev/mapper/vg-lake=lvm,crypt,part,disk\n/dev/md0=raid1,disk,disk'
+export DEVICE_OF="$ROOT_T/garage/data=/dev/mapper/vg-lake
+$ROOT_T/garage/meta=/dev/mapper/vg-lake"
+
 rm -rf "$ROOT_T/catalog"
 assert_eq "a missing data dir is FAIL (rc 1)"                 1 "$(rc_of layer1_check_all "$ROOT_T")"
 assert_eq "and it says so by path" \

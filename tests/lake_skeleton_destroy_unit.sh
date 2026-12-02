@@ -179,6 +179,25 @@ run_destroy "$TMPDIR_TEST/scratch/link" "LAKE_SKELETON_DESTROY_REAL_DATA=$TMPDIR
 refused_and_untouched "a symlink, confirmed with the link's own path" "$REAL"
 rm -f "$TMPDIR_TEST/scratch/link"
 
+# --- 9b. Blocks outside ROOT: destroy never deletes them (system_3 #12472) ---
+# The split placement keeps Garage's blocks in LAKE_SKELETON_DATA_DIR, on
+# /data. destroy deletes only ROOT, so it refuses, even confirmed, even empty.
+SPLIT_DATA="$TMPDIR_TEST/data/lake-skeleton/garage-data"
+for kind in data empty; do
+  make_skeleton "$ROOT_DIR" "$kind"
+  mkdir -p "$SPLIT_DATA" && echo 'a sealed blob' > "$SPLIT_DATA/4829blob"
+  # As a split lake's env file names it; else placement_check refuses first.
+  echo "LAKE_SKELETON_DATA_DIR=$SPLIT_DATA" >> "$ROOT_DIR/lake-skeleton.env"
+  run_destroy "$ROOT_DIR" "LAKE_SKELETON_DATA_DIR=$SPLIT_DATA" "LAKE_SKELETON_DESTROY_REAL_DATA=$ROOT_DIR"
+  if [ "$RC" -ne 0 ] && [ ! -s "$CALLS" ] && [ -d "$ROOT_DIR" ] && [ -f "$SPLIT_DATA/4829blob" ] \
+     && grep -q "outside $ROOT_DIR" "$TMPDIR_TEST/out.log"; then
+    ok "blocks outside ROOT ($kind skeleton, confirmed): refused, nothing stopped or deleted"
+  else
+    bad "blocks outside ROOT ($kind): rc=$RC calls=$(tr '\n' ';' < "$CALLS") out=$(cat "$TMPDIR_TEST/out.log")"
+  fi
+done
+rm -rf "$TMPDIR_TEST/data"
+
 # --- 10. The marker's lifecycle ----------------------------------------------
 # A verb that can bring real data drops the marker before it runs, even when
 # it then fails. Run for real only where the verb is harmless with fakes:

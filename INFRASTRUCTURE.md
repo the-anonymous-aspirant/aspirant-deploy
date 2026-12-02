@@ -261,15 +261,18 @@ stack. See [docs/LAKE_SKELETON.md](docs/LAKE_SKELETON.md).
 
 | Path | Owner | Contents |
 |------|-------|----------|
-| `/scratch/lake-skeleton/garage/{meta,data}` | Garage | S3 objects + cluster metadata (synthetic fixtures only) |
-| `/scratch/lake-skeleton/catalog` | PostgreSQL 16 | DuckLake catalog `lake_catalog_skeleton` |
-| `/scratch/lake-skeleton/config` | — | Generated `garage.toml` |
-| `/scratch/lake-skeleton/lake-skeleton.env` | — | Generated credentials (mode 600, regenerated on every `up`) |
+| `/data/lake-skeleton/garage-data` (`LAKE_SKELETON_DATA_DIR`) | Garage | S3 objects (the lake's blocks) |
+| `/lake/lake-skeleton/garage/meta` | Garage | Cluster metadata |
+| `/lake/lake-skeleton/catalog` | PostgreSQL 16 | DuckLake catalog `lake_catalog_skeleton` |
+| `/lake/lake-skeleton/config` | — | Generated `garage.toml` |
+| `/lake/lake-skeleton/lake-skeleton.env` | — | Generated credentials (mode 600) |
 
 Bind mounts, not named volumes, so the whole stack is one path to delete.
 **Publishes no host ports** — the S3 API and catalog are reachable only from the
 project's own bridge network, which is deliberately not attached to
-`aspirant-online_default`. Everything lives on `/scratch`, never `/data`.
+`aspirant-online_default`. Until system_3 #12472's move everything lived under
+`/scratch/lake-skeleton`. Since it, the blocks are on `/data` and the rest on
+`/lake` (`LAKE_SKELETON_ROOT`), which is never on `/data`.
 
 ### Local Asset Storage
 

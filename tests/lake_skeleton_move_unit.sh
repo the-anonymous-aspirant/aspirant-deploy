@@ -1,0 +1,308 @@
+#!/usr/bin/env bash
+#
+# The lake's split placement and `lake-skeleton.sh move` (system_3 #12472,
+# step 1 of #11565): Garage's blocks in LAKE_SKELETON_DATA_DIR, everything
+# else under LAKE_SKELETON_ROOT, the guards every verb runs first, and a move
+# that starts the stack only on a copy proven equal to the old tree.
+#
+# Temporary directories only. No real docker and no real sudo: the fake docker
+# records its calls and answers `ps` with nothing and `inspect` with
+# "healthy"; the fake sudo runs its command only when every absolute path in
+# it is inside this test's directory, and refuses anything else. A fake rsync
+# in front of the real one can corrupt or drop a copied file, so the compare's
+# refusal is tested on a planted mismatch.
+#
+# Usage: ./tests/lake_skeleton_move_unit.sh
+
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+TMPDIR_TEST="$(mktemp -d)"
+trap 'rm -rf "$TMPDIR_TEST"' EXIT
+TMPDIR_TEST="$(realpath "$TMPDIR_TEST")"
+
+PASS=0
+FAIL=0
+ok() { PASS=$((PASS + 1)); echo "[PASS] $1"; }
+bad() { FAIL=$((FAIL + 1)); echo "[FAIL] $1"; }
+check() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (want '$2', got '$3')"; fi; }
+
+FAKE_BIN="$TMPDIR_TEST/bin"
+CALLS="$TMPDIR_TEST/calls.log"
+mkdir -p "$FAKE_BIN" "$TMPDIR_TEST/run"
+REAL_RSYNC="$(command -v rsync)"
+cat > "$FAKE_BIN/docker" <<'EOF'
+#!/usr/bin/env bash
+echo "docker $* [ROOT=${LAKE_SKELETON_ROOT:-} DATA=${LAKE_SKELETON_DATA_DIR:-}]" >> "$FAKE_CALLS"
+case "${1:-}" in
+  inspect) echo healthy ;;
+esac
+exit 0
+EOF
+cat > "$FAKE_BIN/sudo" <<'EOF'
+#!/usr/bin/env bash
+echo "sudo $*" >> "$FAKE_CALLS"
+for a in "$@"; do
+  case "$a" in
+    /*) case "$a" in "$FAKE_SAFE_PREFIX"/*) ;; *)
+          echo "fake sudo: refusing '$*': $a is outside the test directory" >&2
+          exit 97 ;;
+        esac ;;
+  esac
+done
+exec "$@"
+EOF
+cat > "$FAKE_BIN/rsync" <<EOF
+#!/usr/bin/env bash
+"$REAL_RSYNC" "\$@" || exit \$?
+dest="\${!#}"
+case "\$dest" in
+  */garage-data/|*/garage/data/)
+    blob="\$(find "\$dest" -type f -name '*blob*' | sort | head -n 1)"
+    [ -n "\${FAKE_CORRUPT:-}" ] && [ -n "\$blob" ] && printf 'x' >> "\$blob"
+    [ -n "\${FAKE_DROP:-}" ] && [ -n "\$blob" ] && rm -f -- "\$blob"
+    ;;
+esac
+exit 0
+EOF
+chmod +x "$FAKE_BIN/docker" "$FAKE_BIN/sudo" "$FAKE_BIN/rsync"
+
+# An old tree as the lake holds it today: an env file from before #12472
+# (its ROOT, no DATA_DIR), blocks, metadata and a catalog.
+make_old() {
+  local old="$1"
+  rm -rf "$old"
+  mkdir -p "$old"/{config,garage/meta/db,garage/data/48/29,catalog/pgdata/base,promote-spool}
+  echo 'replication_factor = 1' > "$old/config/garage.toml"
+  printf 'LAKE_SKELETON_ROOT=%s\nLAKE_S3_BUCKET=lake-skeleton-bronze\nLAKE_CATALOG_PASSWORD=pw\n' "$old" > "$old/lake-skeleton.env"
+  chmod 600 "$old/lake-skeleton.env"
+  echo 'a sealed blob' > "$old/garage/data/48/29/4829blob"
+  echo 'another sealed blob' > "$old/garage/data/48/29/4830blob"
+  echo 'lmdb page' > "$old/garage/meta/db/data.mdb"
+  echo '16' > "$old/catalog/pgdata/PG_VERSION"
+  head -c 4096 /dev/zero > "$old/catalog/pgdata/base/1259"
+  ln -s base/1259 "$old/catalog/pgdata/rel-link"
+}
+
+# Runs the script with the fakes. $1: verb; the rest VAR=value pairs. Sets RC.
+run() {
+  local verb="$1"
+  shift
+  : > "$CALLS"
+  RC=0
+  env -u LAKE_SKELETON_ROOT -u LAKE_SKELETON_DATA_DIR "$@" \
+    FAKE_CALLS="$CALLS" FAKE_SAFE_PREFIX="$TMPDIR_TEST" XDG_RUNTIME_DIR="$TMPDIR_TEST/run" \
+    ASPIRANT_DEPLOY_ENV_FILE="$TMPDIR_TEST/deploy.env" PATH="$FAKE_BIN:$PATH" \
+    bash ./scripts/lake-skeleton.sh "$verb" >"$TMPDIR_TEST/out.log" 2>&1 || RC=$?
+}
+
+# Every regular file's sha256 and path, relative to $1.
+sums() { (cd "$1" && find . -type f -print0 | sort -z | xargs -0r sha256sum); }
+
+OLD="$TMPDIR_TEST/scratch/lake-skeleton"
+NEW="$TMPDIR_TEST/lake/lake-skeleton"
+DATA="$TMPDIR_TEST/data/lake-skeleton/garage-data"
+
+# --- 1. The split move ---------------------------------------------------------
+make_old "$OLD"
+before="$(sums "$OLD")"
+run move LAKE_SKELETON_MOVE_FROM="$OLD" LAKE_SKELETON_ROOT="$NEW" LAKE_SKELETON_DATA_DIR="$DATA"
+if [ "$RC" -eq 0 ]; then ok "split move: exit 0"; else bad "split move: rc=$RC"; cat "$TMPDIR_TEST/out.log"; fi
+check "split move: the blocks are in DATA_DIR" "a sealed blob" "$(cat "$DATA/48/29/4829blob" 2>/dev/null)"
+check "split move: ROOT has no garage/data" "absent" "$([ -e "$NEW/garage/data" ] && echo present || echo absent)"
+check "split move: metadata and catalog are under ROOT" "lmdb page 16" \
+  "$(cat "$NEW/garage/meta/db/data.mdb" "$NEW/catalog/pgdata/PG_VERSION" 2>/dev/null | tr '\n' ' ' | sed 's/ $//')"
+check "split move: the symlink is copied as a symlink" "base/1259" "$(readlink "$NEW/catalog/pgdata/rel-link" 2>/dev/null)"
+check "split move: the old tree is unchanged" "$before" "$(sums "$OLD")"
+check "split move: the env file names the new ROOT" "LAKE_SKELETON_ROOT=$NEW" "$(grep '^LAKE_SKELETON_ROOT=' "$NEW/lake-skeleton.env")"
+check "split move: the env file names the DATA_DIR" "LAKE_SKELETON_DATA_DIR=$DATA" "$(grep '^LAKE_SKELETON_DATA_DIR=' "$NEW/lake-skeleton.env")"
+check "split move: the env file keeps its other keys" "LAKE_CATALOG_PASSWORD=pw" "$(grep '^LAKE_CATALOG_PASSWORD=' "$NEW/lake-skeleton.env")"
+check "split move: the env file stays mode 600" "600" "$(stat -c %a "$NEW/lake-skeleton.env")"
+check "split move: the marker is gone" "absent" "$([ -e "$NEW/.move-in-progress" ] && echo present || echo absent)"
+down_line="$(grep -n ' down' "$CALLS" | head -n 1 | cut -d: -f1 || true)"
+up_line="$(grep -n ' up -d garage catalog' "$CALLS" | head -n 1 | cut -d: -f1 || true)"
+copy_line="$(grep -n '^sudo rsync' "$CALLS" | head -n 1 | cut -d: -f1 || true)"
+if [ -n "$down_line" ] && [ -n "$copy_line" ] && [ -n "$up_line" ] && [ "$down_line" -lt "$copy_line" ] && [ "$copy_line" -lt "$up_line" ]; then
+  ok "split move: stops, then copies, then starts"
+else
+  bad "split move: call order: $(tr '\n' ';' < "$CALLS")"
+fi
+if grep -q "down \[ROOT=$OLD DATA=$OLD/garage/data\]" "$CALLS"; then ok "split move: stops the stack from the old tree's paths"; else bad "split move: down: $(grep ' down' "$CALLS")"; fi
+if grep -q "env-file $OLD/lake-skeleton.env down" "$CALLS"; then ok "split move: stops with the old env file"; else bad "split move: down's env file: $(grep ' down' "$CALLS")"; fi
+if grep -q "up -d garage catalog \[ROOT=$NEW DATA=$DATA\]" "$CALLS"; then ok "split move: starts with both new paths"; else bad "split move: up: $(grep ' up -d' "$CALLS")"; fi
+if grep -q 'sha256 manifest: every file matches' "$TMPDIR_TEST/out.log"; then ok "split move: reports the manifest match"; else bad "split move: no manifest line"; fi
+
+# After the move, a verb on the new placement passes the guards.
+run status LAKE_SKELETON_ROOT="$NEW" LAKE_SKELETON_DATA_DIR="$DATA"
+if [ "$RC" -eq 0 ] && grep -q '^docker compose .* ps \[ROOT='"$NEW"' DATA='"$DATA"'\]' "$CALLS"; then
+  ok "after the move: status runs on the new paths"
+else
+  bad "after the move: status rc=$RC $(cat "$TMPDIR_TEST/out.log")"
+fi
+
+# --- 2. The one-tree move (no DATA_DIR) ---------------------------------------
+rm -rf "$TMPDIR_TEST/lake" "$TMPDIR_TEST/data"
+make_old "$OLD"
+run move LAKE_SKELETON_MOVE_FROM="$OLD" LAKE_SKELETON_ROOT="$NEW"
+# move rewrote the env file's two keys, so it is compared apart from the rest.
+if [ "$RC" -eq 0 ] && [ "$(sums "$OLD" | grep -v lake-skeleton.env)" = "$(sums "$NEW" | grep -v lake-skeleton.env)" ] \
+   && grep -q "^LAKE_SKELETON_DATA_DIR=$NEW/garage/data$" "$NEW/lake-skeleton.env"; then
+  ok "one-tree move: the copy holds the same files, the blocks in ROOT/garage/data"
+else
+  bad "one-tree move: rc=$RC $(cat "$TMPDIR_TEST/out.log")"
+fi
+
+# --- 3. A planted mismatch stops it before the start ---------------------------
+for plant in FAKE_CORRUPT FAKE_DROP; do
+  rm -rf "$TMPDIR_TEST/lake" "$TMPDIR_TEST/data"
+  make_old "$OLD"
+  before="$(sums "$OLD")"
+  run move "$plant=1" LAKE_SKELETON_MOVE_FROM="$OLD" LAKE_SKELETON_ROOT="$NEW" LAKE_SKELETON_DATA_DIR="$DATA"
+  if [ "$RC" -ne 0 ]; then ok "$plant: refused"; else bad "$plant: exit 0 on a differing copy"; fi
+  if grep -q ' up -d' "$CALLS"; then bad "$plant: started the stack: $(grep ' up -d' "$CALLS")"; else ok "$plant: the stack was not started"; fi
+  check "$plant: the marker stays" "present" "$([ -e "$NEW/.move-in-progress" ] && echo present || echo absent)"
+  check "$plant: the env file still names the old ROOT" "LAKE_SKELETON_ROOT=$OLD" "$(grep '^LAKE_SKELETON_ROOT=' "$NEW/lake-skeleton.env")"
+  check "$plant: the old tree is unchanged" "$before" "$(sums "$OLD")"
+  if grep -q 'refusing to start: the copy differs' "$TMPDIR_TEST/out.log"; then ok "$plant: says the copy differs"; else bad "$plant: $(cat "$TMPDIR_TEST/out.log")"; fi
+  # Every other verb refuses the half-moved ROOT.
+  run status LAKE_SKELETON_ROOT="$NEW" LAKE_SKELETON_DATA_DIR="$DATA"
+  if [ "$RC" -ne 0 ] && ! grep -q '^docker' "$CALLS" && grep -q 'has not finished' "$TMPDIR_TEST/out.log"; then
+    ok "$plant: status refuses the half-moved ROOT before docker"
+  else
+    bad "$plant: status on the half-moved ROOT: rc=$RC $(tr '\n' ';' < "$CALLS")"
+  fi
+done
+rm -f "$NEW/.move-in-progress"
+
+# --- 4. move's refusals: nothing stopped, nothing copied ------------------------
+refused_clean() {
+  local label="$1"
+  if [ "$RC" -ne 0 ] && [ ! -s "$CALLS" ]; then ok "$label: refused before any docker or sudo call"; else bad "$label: rc=$RC calls=$(tr '\n' ';' < "$CALLS")"; fi
+}
+make_old "$OLD"
+# A ROOT that already holds something (the copy from case 3).
+run move LAKE_SKELETON_MOVE_FROM="$OLD" LAKE_SKELETON_ROOT="$NEW" LAKE_SKELETON_DATA_DIR="$TMPDIR_TEST/data/other/garage-data"
+refused_clean "move into a ROOT that holds something"
+rm -rf "$TMPDIR_TEST/lake" "$TMPDIR_TEST/data"
+mkdir -p "$DATA" && echo stray > "$DATA/stray"
+run move LAKE_SKELETON_MOVE_FROM="$OLD" LAKE_SKELETON_ROOT="$NEW" LAKE_SKELETON_DATA_DIR="$DATA"
+refused_clean "move into a DATA_DIR that holds something"
+rm -rf "$TMPDIR_TEST/data"
+run move LAKE_SKELETON_MOVE_FROM="$TMPDIR_TEST/nowhere" LAKE_SKELETON_ROOT="$NEW" LAKE_SKELETON_DATA_DIR="$DATA"
+refused_clean "move from a tree that is not a skeleton"
+run move LAKE_SKELETON_MOVE_FROM="$OLD" LAKE_SKELETON_ROOT="$OLD/inner" LAKE_SKELETON_DATA_DIR="$DATA"
+refused_clean "move into the old tree"
+run move LAKE_SKELETON_MOVE_FROM="$OLD" LAKE_SKELETON_ROOT="$NEW" LAKE_SKELETON_DATA_DIR="$OLD/garage/data2"
+refused_clean "move the blocks into the old tree"
+run move LAKE_SKELETON_MOVE_FROM="$OLD" LAKE_SKELETON_ROOT="$NEW" LAKE_SKELETON_DATA_DIR="$NEW/blocks"
+refused_clean "move the blocks inside ROOT but not at garage/data"
+
+# --- 5. data_dir_check ------------------------------------------------------------
+(
+  export ASPIRANT_LAKE_SKELETON_LIB=1
+  # shellcheck disable=SC1091
+  LAKE_SKELETON_ROOT="$NEW" source ./scripts/lake-skeleton.sh
+  for d in "$NEW/garage/data" /data/lake-skeleton/garage-data /data/lake-skeleton \
+           /data / /lake "$NEW" "$TMPDIR_TEST/lake" "$NEW/garage" "$NEW/blocks" "$NEW/garage/data/x"; do
+    rc=0; data_dir_check "$NEW" "$d" 2>/dev/null || rc=$?
+    echo "$d=$rc"
+  done
+) > "$TMPDIR_TEST/ddc.out" 2>&1
+want="$NEW/garage/data=0 /data/lake-skeleton/garage-data=0 /data/lake-skeleton=0 /data=1 /=1 /lake=1 $NEW=1 $TMPDIR_TEST/lake=1 $NEW/garage=1 $NEW/blocks=1 $NEW/garage/data/x=1 "
+check "data_dir_check: ROOT/garage/data and a named directory pass; shallow, ROOT, above or inside ROOT refused" \
+  "$want" "$(tr '\n' ' ' < "$TMPDIR_TEST/ddc.out")"
+# A mount point is refused: / is one on every host, and is too shallow anyway,
+# so ask with a fake mountpoint that calls the directory a mount.
+mkdir -p "$TMPDIR_TEST/mnt/blocks"
+cat > "$FAKE_BIN/mountpoint" <<EOF
+#!/usr/bin/env bash
+[ "\${!#}" = "$TMPDIR_TEST/mnt/blocks" ]
+EOF
+chmod +x "$FAKE_BIN/mountpoint"
+rc=0
+( export ASPIRANT_LAKE_SKELETON_LIB=1 PATH="$FAKE_BIN:$PATH"
+  # shellcheck disable=SC1091
+  LAKE_SKELETON_ROOT="$NEW" source ./scripts/lake-skeleton.sh
+  data_dir_check "$NEW" "$TMPDIR_TEST/mnt/blocks" ) 2>"$TMPDIR_TEST/mnt.err" || rc=$?
+check "data_dir_check: a mount point is refused" "1" "$rc"
+rm -f "$FAKE_BIN/mountpoint"
+
+# --- 6. not_moved_check -------------------------------------------------------------
+(
+  export ASPIRANT_LAKE_SKELETON_LIB=1
+  # shellcheck disable=SC1091
+  LAKE_SKELETON_ROOT="$NEW" source ./scripts/lake-skeleton.sh
+  mkdir -p "$TMPDIR_TEST/nm/old" "$TMPDIR_TEST/nm/both-new" "$TMPDIR_TEST/nm/both-old"
+  r() { local rc=0; not_moved_check "$@" 2>/dev/null || rc=$?; echo "$rc"; }
+  echo "default,new-missing,old-there=$(r "$TMPDIR_TEST/nm/new" "$TMPDIR_TEST/nm/old" 1)"
+  echo "default,both-there=$(r "$TMPDIR_TEST/nm/both-new" "$TMPDIR_TEST/nm/both-old" 1)"
+  echo "default,neither=$(r "$TMPDIR_TEST/nm/new" "$TMPDIR_TEST/nm/old-gone" 1)"
+  echo "named,new-missing,old-there=$(r "$TMPDIR_TEST/nm/new" "$TMPDIR_TEST/nm/old" 0)"
+) > "$TMPDIR_TEST/nm.out" 2>&1
+check "not_moved_check: refuses only the default ROOT that is missing while the old tree is there" \
+  "default,new-missing,old-there=1 default,both-there=0 default,neither=0 named,new-missing,old-there=0 " \
+  "$(tr '\n' ' ' < "$TMPDIR_TEST/nm.out")"
+# With no ROOT given, the defaults are the split placement.
+(
+  export ASPIRANT_LAKE_SKELETON_LIB=1
+  unset LAKE_SKELETON_ROOT LAKE_SKELETON_DATA_DIR
+  # shellcheck disable=SC1091
+  source ./scripts/lake-skeleton.sh
+  echo "$ROOT $DATA_DIR $ROOT_IS_DEFAULT $OLD_ROOT"
+) > "$TMPDIR_TEST/def.out" 2>&1
+check "the defaults: ROOT on /lake, the blocks on /data, the old tree on /scratch" \
+  "/lake/lake-skeleton /data/lake-skeleton/garage-data 1 /scratch/lake-skeleton" "$(cat "$TMPDIR_TEST/def.out")"
+if grep -q '^  \*) placement_check || exit 1 ;;$' scripts/lake-skeleton.sh \
+   && [ "$(grep -n 'placement_check || exit 1' scripts/lake-skeleton.sh | cut -d: -f1)" -lt "$(grep -n '^if \[ "\${1:-}" != "seed" \]; then$' scripts/lake-skeleton.sh | cut -d: -f1)" ] \
+   && [ "$(grep -n 'placement_check || exit 1' scripts/lake-skeleton.sh | cut -d: -f1)" -lt "$(grep -n '^promote_normal_only=0$' scripts/lake-skeleton.sh | cut -d: -f1)" ]; then
+  ok "the dispatcher runs placement_check before the promotion lock and the KEK"
+else
+  bad "placement_check is not called ahead of the lock and stage_real_kek"
+fi
+
+# --- 7. placement_check through the dispatcher ------------------------------------
+# An env file naming another DATA_DIR: its stack's blocks are elsewhere.
+rm -rf "$TMPDIR_TEST/lake" "$TMPDIR_TEST/data"
+mkdir -p "$NEW/garage/meta" "$DATA"
+printf 'LAKE_SKELETON_ROOT=%s\nLAKE_SKELETON_DATA_DIR=%s\n' "$NEW" "$DATA" > "$NEW/lake-skeleton.env"
+run status LAKE_SKELETON_ROOT="$NEW" LAKE_SKELETON_DATA_DIR="$TMPDIR_TEST/data/other/garage-data"
+if [ "$RC" -ne 0 ] && ! grep -q '^docker' "$CALLS" && grep -q 'puts Garage' "$TMPDIR_TEST/out.log"; then
+  ok "an env file naming another DATA_DIR: refused before docker"
+else
+  bad "env DATA mismatch: rc=$RC $(cat "$TMPDIR_TEST/out.log")"
+fi
+# An env file naming another ROOT (a copy not yet pointed at its new place).
+printf 'LAKE_SKELETON_ROOT=%s\n' "$OLD" > "$NEW/lake-skeleton.env"
+run status LAKE_SKELETON_ROOT="$NEW"
+if [ "$RC" -ne 0 ] && ! grep -q '^docker' "$CALLS" && grep -q "names LAKE_SKELETON_ROOT=$OLD" "$TMPDIR_TEST/out.log"; then
+  ok "an env file naming another ROOT: refused before docker"
+else
+  bad "env ROOT mismatch: rc=$RC $(cat "$TMPDIR_TEST/out.log")"
+fi
+# An env file from before #12472 (no DATA_DIR) on its own one-tree ROOT runs.
+make_old "$OLD"
+run status LAKE_SKELETON_ROOT="$OLD"
+if [ "$RC" -eq 0 ]; then ok "the old tree, named in LAKE_SKELETON_ROOT, still runs"; else bad "old tree: rc=$RC $(cat "$TMPDIR_TEST/out.log")"; fi
+# Metadata with no data directory (a /data that is not mounted).
+rm -rf "$TMPDIR_TEST/lake" "$TMPDIR_TEST/data"
+mkdir -p "$NEW/garage/meta/db"
+echo 'lmdb page' > "$NEW/garage/meta/db/data.mdb"
+run status LAKE_SKELETON_ROOT="$NEW" LAKE_SKELETON_DATA_DIR="$DATA"
+if [ "$RC" -ne 0 ] && ! grep -q '^docker' "$CALLS" && grep -q 'is its volume mounted' "$TMPDIR_TEST/out.log"; then
+  ok "metadata without its data directory: refused before docker"
+else
+  bad "meta without data: rc=$RC $(cat "$TMPDIR_TEST/out.log")"
+fi
+
+# --- 8. The compose file mounts the blocks from DATA_DIR --------------------------
+if grep -q '^      - \${LAKE_SKELETON_DATA_DIR:-/data/lake-skeleton/garage-data}:/var/lib/garage/data$' docker-compose.lake-skeleton.yml; then
+  ok "compose mounts Garage's data from LAKE_SKELETON_DATA_DIR"
+else
+  bad "compose does not mount garage data from LAKE_SKELETON_DATA_DIR"
+fi
+check "compose names no /scratch/lake-skeleton path any more" "0" \
+  "$(grep -c '/scratch/lake-skeleton}' docker-compose.lake-skeleton.yml || true)"
+
+echo
+echo "lake_skeleton_move_unit: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]

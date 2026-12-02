@@ -18,7 +18,7 @@ than a matter of discipline:
 
 | Guardrail | How it is enforced |
 |---|---|
-| Storage is a scratch path expected to be destroyed | Everything lives under `/scratch/lake-skeleton/`. `lake-skeleton.sh` **refuses to start** if `LAKE_SKELETON_ROOT` points at `/data`, the real lake's volume. |
+| Storage is a scratch path expected to be destroyed | Everything lived under `/scratch/lake-skeleton/`. Since the operator's split (system_3 #11565, moved by #12472), Garage's blocks are in `LAKE_SKELETON_DATA_DIR` (`/data/lake-skeleton/garage-data`) and the rest under `LAKE_SKELETON_ROOT` (`/lake/lake-skeleton`). `lake-skeleton.sh` **still refuses to start** if `LAKE_SKELETON_ROOT` points at `/data`, and `destroy` never deletes a directory outside ROOT. See [Where it lives](#where-it-lives-and-the-move-system_3-12472). |
 | Nothing real can arrive quietly | Fixtures are self-labelling (`SYNTHETIC — Ada Notarealperson`, dates in 2999, `FAKE-RECORD-00n`). The acceptance check fails if any fixture row stops looking fake. |
 | The skeleton cannot outlive itself | Separate compose project (`aspirant-lake-skeleton`), so the `*/5` auto-pull cron that re-ups the production project can neither upgrade it nor resurrect it after teardown. `destroy` removes containers, volumes, and the scratch tree. |
 
@@ -35,7 +35,7 @@ them):
 
 | Service | Image | Role |
 |---|---|---|
-| `garage` | `ghcr.io/the-anonymous-aspirant/garage:v2.3.0` | S3 object store. Data + metadata both on scratch. |
+| `garage` | `ghcr.io/the-anonymous-aspirant/garage:v2.3.0` | S3 object store. Its blocks in `LAKE_SKELETON_DATA_DIR`, its metadata under `LAKE_SKELETON_ROOT`. |
 | `catalog` | `ghcr.io/the-anonymous-aspirant/lake-catalog-postgres:16-alpine` | DuckLake catalog database (`lake_catalog_skeleton`). |
 | `duckdb` | built locally from `Dockerfile-LakeDuckDB` → `aspirant-lake-duckdb:local` | On-demand DuckDB client (`client` profile); the query engine, not a server. |
 
@@ -96,6 +96,52 @@ pip-install their dependencies into `python:3.11-slim` at test time.
    leave state outside the one path we intend to delete. Performance is
    irrelevant at fixture scale. The real lake should take §4's advice.
 
+## Where it lives, and the move (system_3 #12472)
+
+| Path | Default | Volume | Holds |
+|---|---|---|---|
+| `LAKE_SKELETON_ROOT` | `/lake/lake-skeleton` | `/lake`, `lake_crypt` beneath LVM | `config`, `lake-skeleton.env`, `garage/meta`, `catalog`, `promote-spool` |
+| `LAKE_SKELETON_DATA_DIR` | `/data/lake-skeleton/garage-data` | `/data`, `data_crypt` over RAID1 | Garage's blocks |
+
+Both defaults apply when neither variable is set, as for the cron's
+`promote --normal-only`. A `LAKE_SKELETON_ROOT` given without a
+`LAKE_SKELETON_DATA_DIR` keeps the one-tree layout, the blocks in
+`$LAKE_SKELETON_ROOT/garage/data`; the tests use it. `lake-skeleton.sh` passes
+both paths to compose itself, so the mounts are the paths it checked.
+
+Every verb but `move` refuses, before it stops, stages or locks anything:
+
+- a data directory that is a mount point, fewer than two levels deep, ROOT,
+  above ROOT, or inside ROOT anywhere but `garage/data`;
+- the default ROOT when it does not exist but `/scratch/lake-skeleton` does:
+  the lake has not been moved yet, and a run would start an empty one.
+  `LAKE_SKELETON_ROOT=/scratch/lake-skeleton` reaches the old tree;
+- a ROOT holding `.move-in-progress`: a move into it did not finish;
+- an env file naming another ROOT or data directory than the run's;
+- `garage/meta` with content while the data directory is missing, as on a
+  `/data` that is not mounted.
+
+**`move`** is run by hand, only in a stop window the operator has approved on
+#11565. It refuses unless the old tree is a skeleton and both targets are
+missing or empty. Then it:
+
+1. takes the promotion lock, so no promotion run is half-way and the cron's
+   fires skip;
+2. stops the stack and checks that none of its containers still runs;
+3. writes `.move-in-progress` into the new ROOT and copies with
+   `rsync -aHAX --numeric-ids`: the old tree but `garage/data` to ROOT, and
+   `garage/data` to the data directory;
+4. compares the copy with the old tree by file count, byte total, and a
+   sha256 manifest of every file and every symlink's target;
+5. starts the stack only when all three match: it points the copied env file
+   at the new paths, removes the marker, and starts `garage` and `catalog`.
+
+On any difference the stack stays down and the marker stays, so no verb runs
+on the copy. The old tree is never changed or deleted, by a failed move or a
+good one. Afterwards: `verify-at-rest`, `verify`, and one Explorer page load.
+`tests/lake_skeleton_move_unit.sh` covers the guards and the move, with a
+planted corrupt and a planted missing file.
+
 ---
 
 ## Operating it
@@ -111,6 +157,7 @@ scripts/lake-skeleton.sh explorer-decrypt-up  # recreate explorer-api able to de
 scripts/lake-skeleton.sh status   # containers, published ports, disk use
 scripts/lake-skeleton.sh down     # stop, keep data
 scripts/lake-skeleton.sh destroy  # stop and delete every byte it owns; refuses real data (see Teardown)
+scripts/lake-skeleton.sh move     # by hand, in a stop window: move to the split placement (see Where it lives)
 ```
 
 `up` is idempotent: it generates `garage.toml` and the credentials env-file only
@@ -185,8 +232,8 @@ runner must be able to read and delete the probe. `explorer-env sync` copies
 with the read-only pair, all or nothing.
 
 Credentials (Garage access keys, catalog passwords) are generated at `up` and
-written to `/scratch/lake-skeleton/lake-skeleton.env`, mode 600. They live on
-the scratch path with everything else, so `destroy` takes them too — a fresh
+written to `$LAKE_SKELETON_ROOT/lake-skeleton.env`, mode 600. They live under
+ROOT with everything else, so `destroy` takes them too — a fresh
 `up` mints new ones. The stack has held real records since the first ingest
 (#4271), so these are live credentials. Never pass one on a command line or print
 one, and rotate any that leaks.
@@ -501,8 +548,9 @@ by execution context, not tidiness:
 
 **Layer 1 — is the volume itself encrypted?** Run on the **host**, as the
 invoking user, via `findmnt`/`lsblk` against the device backing **each of the
-three data directories** the compose file bind-mounts — `garage/data`,
-`garage/meta` and `catalog` under `$LAKE_SKELETON_ROOT` — because they are
+three data directories** the compose file bind-mounts — the blocks'
+`$LAKE_SKELETON_DATA_DIR`, and `garage/meta` and `catalog` under
+`$LAKE_SKELETON_ROOT` — because they are
 three mounts that can sit on three volumes, and a verdict resolved from the
 root alone would call all three encrypted the day only the root is (#4525,
 from #4301 F7). Each is resolved from its path, not from a hardcoded name
@@ -539,18 +587,19 @@ rather than every `high` row reading as data loss under a mistyped key.
 
 **A SKIP is never a PASS, on either layer.** Layer 1 SKIPs (rather than
 failing outright) when a data directory resolves but has no dm-crypt in its
-chain — the expected, correct result for this skeleton, whose root is
-deliberately plain `/scratch` (§11.0). Layer 2 SKIPs checks 5 and 6 when no KEK is in custody
+chain, as for a root on a plain volume. Layer 2 SKIPs checks 5 and 6 when no KEK is in custody
 for this run, and check 6 alone when a KEK is held but the image cannot
 decrypt (#4290). Either SKIP keeps the combined verdict at NOT GREEN: the point of the
 check is exactly to distinguish "provably encrypted" from "nobody looked", and
 folding a SKIP into green would erase that distinction on the one surface that
 exists to preserve it.
 
-**Expected result on this skeleton today: NOT GREEN**, and that is the harness
-working, not a bug to chase — all three data directories are on plain
-`/dev/sda` (layer 1: `0 of 3 data directories on dm-crypt`, SKIP), and every
-`sensitivity=high` fixture is sealed under a throwaway KEK that no longer
+**Expected layer 1 after the move (#12472): `3 of 3 data directories on
+dm-crypt`**: ROOT's two on `/lake` (`lake_crypt` beneath LVM) and the blocks
+on `/data` (`data_crypt` over RAID1).
+
+**Expected layer 2 on the fixtures: NOT GREEN**, and that is the harness
+working, not a bug to chase — every `sensitivity=high` fixture is sealed under a throwaway KEK that no longer
 exists anywhere: with no KEK supplied layer 2's checks 5 and 6 **SKIP** (not
 fail — nothing was proven either way), and with any KEK supplied on an image
 that can decrypt, check 5 **FAILs** those three rows as data loss. See #4301's
@@ -677,7 +726,7 @@ disposability is tested rather than asserted:
 
 ```bash
 scripts/lake-skeleton.sh destroy
-ls /scratch/lake-skeleton          # must not exist
+ls "$LAKE_SKELETON_ROOT"           # must not exist
 docker ps -a --filter name=lake-skeleton-   # must be empty
 scripts/lake-skeleton.sh up && scripts/lake-skeleton.sh verify   # green again
 ```
@@ -697,8 +746,13 @@ skeleton of fixtures only. `destroy` checks before it stops anything:
 - The path must be the skeleton's own. It is resolved first, so a symlink
   cannot redirect the delete. It must be at least two levels deep and off
   `/data`, and it may hold only what the script creates (`catalog`, `config`,
-  `garage`, `promote-spool`, `lake-skeleton.env`, `deploy-env.bak-*` and the
-  marker below). Anything else is refused, with or without confirmation.
+  `garage`, `promote-spool`, `lake-skeleton.env`, `deploy-env.bak-*`, the
+  marker below and `.move-in-progress`). Anything else is refused, with or
+  without confirmation.
+- The blocks must be inside it, in `garage/data` (system_3 #12472). With
+  `LAKE_SKELETON_DATA_DIR` elsewhere, as in the split placement, `destroy`
+  refuses: it never deletes a directory outside ROOT, so its `/data` stop
+  holds for every path it could delete.
 - The data must be disposable. Either `garage/data` and `catalog` are empty,
   or the tree carries `.fixtures-only`. `up` writes that marker only on a root
   that did not exist, and every verb that can bring real data (`ingest`,
