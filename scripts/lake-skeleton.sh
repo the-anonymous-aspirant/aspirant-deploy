@@ -26,6 +26,8 @@
 #   lake-skeleton.sh down      stop the stack, keep the scratch data
 #   lake-skeleton.sh destroy   stop the stack and delete every byte it owns,
 #                              unless it may hold real data (system_3 #12471)
+#   lake-skeleton.sh move      move the lake from /scratch to its split
+#                              placement, by hand in a stop window (#12472)
 #
 # `destroy` was the point, not an afterthought: under §11.0 this stack ran
 # before encryption existed, so its safety rested on being genuinely
@@ -35,12 +37,28 @@
 # and anything else only on an explicit, path-naming confirmation. See
 # destroy_check below.
 #
-# All state lives under $LAKE_SKELETON_ROOT (default /scratch/lake-skeleton) —
-# the scratch spindle, never /data, which is reserved for the real lake.
+# Where it lives (system_3 #12472, from the operator's split on #11565
+# c74958): Garage's blocks in $LAKE_SKELETON_DATA_DIR, default
+# /data/lake-skeleton/garage-data, on the mirrored data volume; everything else
+# under $LAKE_SKELETON_ROOT, default /lake/lake-skeleton. ROOT is never on
+# /data. A ROOT given without a DATA_DIR keeps the one-tree layout, its blocks
+# in $ROOT/garage/data, as the tests and any second skeleton do. See "The
+# lake's placement" below.
 
 set -euo pipefail
 
-ROOT="${LAKE_SKELETON_ROOT:-/scratch/lake-skeleton}"
+# Until the move, the lake is here (system_3 #11565). Read only by the "not
+# moved yet" refusal and as `move`'s default source.
+OLD_ROOT="/scratch/lake-skeleton"
+if [ -n "${LAKE_SKELETON_ROOT:-}" ]; then
+  ROOT="$LAKE_SKELETON_ROOT"
+  ROOT_IS_DEFAULT=0
+  DATA_DIR="${LAKE_SKELETON_DATA_DIR:-$ROOT/garage/data}"
+else
+  ROOT="/lake/lake-skeleton"
+  ROOT_IS_DEFAULT=1
+  DATA_DIR="${LAKE_SKELETON_DATA_DIR:-/data/lake-skeleton/garage-data}"
+fi
 PROJECT="aspirant-lake-skeleton"
 BUCKET="${LAKE_S3_BUCKET:-lake-skeleton-bronze}"
 KEY_NAME="lake-skeleton-rw"
@@ -103,9 +121,11 @@ ENV_FILE="$ROOT/lake-skeleton.env"
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 COMPOSE_FILE="$SRC_DIR/docker-compose.lake-skeleton.yml"
 
-# Refuse to run against the real lake's volume. This is a structural stop, not
-# a warning: the whole re-sequencing in §11.0 is only safe while the skeleton
-# cannot touch /data.
+# Refuse a ROOT on the data volume. This is a structural stop, not a warning:
+# §11.0's re-sequencing was safe only while the skeleton could not touch /data.
+# Since #12472 Garage's blocks may live there, in their own named directory
+# (data_dir_check below), but ROOT, and so everything `destroy` can delete,
+# still may not.
 case "$ROOT" in
   /data|/data/*)
     echo "refusing: LAKE_SKELETON_ROOT=$ROOT is on the real lake's volume (§11.0)" >&2
@@ -113,8 +133,121 @@ case "$ROOT" in
     ;;
 esac
 
+# Both paths go to compose from here, ahead of the env file: a shell variable
+# wins over --env-file in compose's interpolation. So the mounts are always
+# the ones this script checked, whatever an older env file says.
 compose() {
-  docker compose -p "$PROJECT" -f "$COMPOSE_FILE" --env-file "$ENV_FILE" "$@"
+  LAKE_SKELETON_ROOT="$ROOT" LAKE_SKELETON_DATA_DIR="$DATA_DIR" \
+    docker compose -p "$PROJECT" -f "$COMPOSE_FILE" --env-file "$ENV_FILE" "$@"
+}
+
+# --- The lake's placement (system_3 #12472, step 1 of #11565) ---------------
+#
+# Every verb but `move` runs placement_check first. It refuses:
+#   * a DATA_DIR that cannot be the blocks' own directory (data_dir_check);
+#   * the default ROOT when it does not exist but $OLD_ROOT does
+#     (not_moved_check). Between the merge and the move, `up` or the */5
+#     promoter would otherwise start an empty lake on the new paths while the
+#     real one sits in the old tree;
+#   * a ROOT whose move has not finished (the marker below);
+#   * an env file that names another ROOT or DATA_DIR than this run's: its
+#     credentials belong to a stack whose blocks are elsewhere;
+#   * Garage metadata with no data directory: Garage would start and serve a
+#     lake whose blocks are missing, as on a /data that is not mounted.
+MOVE_MARKER=".move-in-progress"
+
+# Returns 0 when $2 may hold Garage's blocks for ROOT $1, else says why on
+# stderr and returns 1. $ROOT/garage/data, the one-tree layout, is always
+# allowed. Any other directory must be at least two levels deep, must not be
+# a mount point, and must neither hold ROOT nor sit inside it.
+data_dir_check() {
+  local root data depth
+  root="$(realpath -m -- "$1")" || { echo "refusing: cannot resolve $1" >&2; return 1; }
+  data="$(realpath -m -- "$2")" || { echo "refusing: cannot resolve LAKE_SKELETON_DATA_DIR=$2" >&2; return 1; }
+  root="${root%/}"
+  [ "$data" = "$root/garage/data" ] && return 0
+  depth="$(printf '%s' "$data" | tr -cd '/' | wc -c)"
+  if [ "$depth" -lt 2 ]; then
+    echo "refusing: LAKE_SKELETON_DATA_DIR=$data is too near the filesystem root;" \
+         "name a directory of its own, such as /data/lake-skeleton/garage-data" >&2
+    return 1
+  fi
+  case "$root/" in
+    "$data"/*)
+      echo "refusing: LAKE_SKELETON_DATA_DIR=$data is ROOT ($root) or holds it" >&2
+      return 1
+      ;;
+  esac
+  case "$data/" in
+    "$root"/*)
+      echo "refusing: LAKE_SKELETON_DATA_DIR=$data is inside ROOT ($root);" \
+           "inside ROOT, only $root/garage/data may hold the blocks" >&2
+      return 1
+      ;;
+  esac
+  if [ -d "$data" ] && mountpoint -q -- "$data"; then
+    echo "refusing: LAKE_SKELETON_DATA_DIR=$data is a mount point;" \
+         "name a directory under it" >&2
+    return 1
+  fi
+  return 0
+}
+
+# $1 ROOT, $2 the old root, $3 1 when ROOT is the default. Refuses only the
+# default ROOT: a ROOT named in LAKE_SKELETON_ROOT is a choice, and
+# LAKE_SKELETON_ROOT=$OLD_ROOT reaches the old tree until it is moved.
+not_moved_check() {
+  local root="$1" old="$2" is_default="$3"
+  [ "$is_default" = "1" ] || return 0
+  [ -e "$root" ] && return 0
+  [ -e "$old" ] || return 0
+  echo "refusing: the lake has not been moved yet. It is in $old, and $root" \
+       "does not exist, so this run would start an empty lake there." >&2
+  echo "Move it with 'lake-skeleton.sh move' in an operator-approved stop window" \
+       "(system_3 #12472), or set LAKE_SKELETON_ROOT=$old to reach the old tree." >&2
+  return 1
+}
+
+# The value of KEY in env file $1 (the last one), or nothing.
+env_file_value() {
+  { grep "^$2=" "$1" 2>/dev/null || true; } | tail -n 1 | cut -d= -f2-
+}
+
+placement_check() {
+  local env_root env_data meta_used
+  not_moved_check "$ROOT" "$OLD_ROOT" "$ROOT_IS_DEFAULT" || return 1
+  data_dir_check "$ROOT" "$DATA_DIR" || return 1
+  if [ -e "$ROOT/$MOVE_MARKER" ]; then
+    echo "refusing: a move into $ROOT has not finished ($ROOT/$MOVE_MARKER is" \
+         "there). Its copy was not proven equal to the old tree, so nothing runs" \
+         "on it. The old tree was left in place (system_3 #12472)." >&2
+    return 1
+  fi
+  if [ -f "$ENV_FILE" ]; then
+    env_root="$(env_file_value "$ENV_FILE" LAKE_SKELETON_ROOT)"
+    env_data="$(env_file_value "$ENV_FILE" LAKE_SKELETON_DATA_DIR)"
+    # An env file from before #12472 has no DATA_DIR: its blocks were in
+    # its ROOT's garage/data.
+    [ -n "$env_data" ] || env_data="${env_root:-$ROOT}/garage/data"
+    if [ -n "$env_root" ] && [ "$(realpath -m -- "$env_root")" != "$(realpath -m -- "$ROOT")" ]; then
+      echo "refusing: $ENV_FILE names LAKE_SKELETON_ROOT=$env_root, not $ROOT;" \
+           "its credentials belong to the stack there" >&2
+      return 1
+    fi
+    if [ "$(realpath -m -- "$env_data")" != "$(realpath -m -- "$DATA_DIR")" ]; then
+      echo "refusing: $ENV_FILE puts Garage's blocks in $env_data, but this run" \
+           "names $DATA_DIR. Set LAKE_SKELETON_DATA_DIR=$env_data, or move the blocks first." >&2
+      return 1
+    fi
+  fi
+  meta_used="$(find "$ROOT/garage/meta" -mindepth 1 -print -quit 2>/dev/null || true)"
+  if [ -n "$meta_used" ] && [ ! -d "$DATA_DIR" ]; then
+    echo "refusing: $ROOT/garage/meta holds Garage's metadata, but its data" \
+         "directory $DATA_DIR does not exist (is its volume mounted?)." \
+         "Garage would start a lake with its blocks missing." >&2
+    return 1
+  fi
+  return 0
 }
 
 # Real KEK handling for a verb that takes one (#10354, made structural by
@@ -240,7 +373,7 @@ env_set() {
 }
 
 seed_config() {
-  mkdir -p "$ROOT"/{config,garage/meta,garage/data,catalog,promote-spool}
+  mkdir -p "$ROOT"/{config,garage/meta,catalog,promote-spool} "$DATA_DIR"
 
   if [ ! -f "$ROOT/config/garage.toml" ]; then
     cat > "$ROOT/config/garage.toml" <<EOF
@@ -268,6 +401,7 @@ EOF
   if [ ! -f "$ENV_FILE" ]; then
     cat > "$ENV_FILE" <<EOF
 LAKE_SKELETON_ROOT=$ROOT
+LAKE_SKELETON_DATA_DIR=$DATA_DIR
 LAKE_S3_BUCKET=$BUCKET
 LAKE_CATALOG_PASSWORD=$(openssl rand -hex 24)
 # Filled in by 'up' once Garage issues the keys.
@@ -651,17 +785,20 @@ layer1_check() {
 }
 
 # The directories the lake's bytes actually land in — the compose file's three
-# bind mounts under $ROOT. Kept as one list so the check and the compose file
-# are read together when either changes.
+# data bind mounts. Kept as one list so the check and the compose file are
+# read together when either changes. garage/data is DATA_DIR, which since
+# #12472 may be outside ROOT.
 LAYER1_DATA_DIRS=(garage/data garage/meta catalog)
 
 # Resolve layer 1 for every data directory; return the WORST result: 1 if any
 # directory failed to resolve or does not exist, else 2 if any is not
 # encrypted, else 0. Three PASS lines are the claim; anything less is not.
+# $1 ROOT; $2 the data directory, default $1/garage/data.
 layer1_check_all() {
-  local root="$1" rel dir rc worst=0 engaged=0
+  local root="$1" data="${2:-$1/garage/data}" rel dir rc worst=0 engaged=0
   for rel in "${LAYER1_DATA_DIRS[@]}"; do
     dir="$root/$rel"
+    [ "$rel" = "garage/data" ] && dir="$data"
     if [ ! -d "$dir" ]; then
       echo "  [FAIL] layer 1: $dir does not exist — the stack has not been bootstrapped, nothing to resolve"
       worst=1
@@ -806,8 +943,13 @@ DESTROY_CONFIRM_VAR="LAKE_SKELETON_DESTROY_REAL_DATA"
 
 # Prints the resolved ROOT on stdout and returns 0 when destroy may delete it;
 # prints why on stderr and returns 1 when it may not.
+#
+# 3. (system_3 #12472) Garage's blocks are inside ROOT. destroy deletes ROOT
+#    and nothing else, so with the blocks in a DATA_DIR outside it, such as
+#    /data/lake-skeleton/garage-data, it refuses: its /data stop then holds
+#    for every path it could delete.
 destroy_check() {
-  local root entry name depth
+  local root entry name depth data
   root="$(realpath -m -- "$ROOT")" || { echo "refusing: cannot resolve $ROOT" >&2; return 1; }
   case "$root" in
     /data|/data/*)
@@ -815,6 +957,12 @@ destroy_check() {
       return 1
       ;;
   esac
+  data="$(realpath -m -- "$DATA_DIR")" || { echo "refusing: cannot resolve $DATA_DIR" >&2; return 1; }
+  if [ "$data" != "${root%/}/garage/data" ]; then
+    echo "refusing: Garage's blocks are in $data, outside $root. destroy never" \
+         "deletes a directory outside ROOT, so nothing was stopped or deleted (system_3 #12472)." >&2
+    return 1
+  fi
   depth="$(printf '%s' "$root" | tr -cd '/' | wc -c)"
   if [ "$root" = "/" ] || [ "$depth" -lt 2 ]; then
     echo "refusing: $root is not a skeleton directory (too near the filesystem root)" >&2
@@ -832,7 +980,7 @@ destroy_check() {
     [ -e "$entry" ] || [ -L "$entry" ] || continue
     name="${entry##*/}"
     case "$name" in
-      catalog|config|garage|promote-spool|lake-skeleton.env|deploy-env.bak-*|"$FIXTURES_MARKER") ;;
+      catalog|config|garage|promote-spool|lake-skeleton.env|deploy-env.bak-*|"$FIXTURES_MARKER"|"$MOVE_MARKER") ;;
       *)
         echo "refusing: $root holds '$name', which lake-skeleton.sh did not create;" \
              "this is not the skeleton's own directory, so nothing is deleted" >&2
@@ -891,12 +1039,171 @@ drop_fixtures_marker_for_verb() {
   esac
 }
 
+# --- move (system_3 #12472, step 3 of #11565) -------------------------------
+#
+# Moves the lake from its old tree to this run's ROOT and DATA_DIR. Run by
+# hand, only in a stop window the operator has approved on #11565; nothing
+# schedules it. In order:
+#   1. refuses unless the old tree is a skeleton, the targets pass
+#      data_dir_check, and each target is missing or empty;
+#   2. takes the promotion lock, so no promotion run is half-way, and the
+#      */5 fires skip until it ends;
+#   3. stops the stack and checks that none of its containers still runs;
+#   4. puts the in-progress marker in the new ROOT, which every other verb
+#      refuses while it is there;
+#   5. copies with rsync -aHAX --numeric-ids: the old tree but garage/data
+#      to ROOT, and garage/data to DATA_DIR;
+#   6. compares the old tree with the copy three ways: file count, byte
+#      total, and a sha256 manifest of every file (with every symlink's
+#      target). Any difference stops it here, with the stack down, the
+#      marker in place, and the old tree as it was;
+#   7. only on a match: points the copied env file at the new paths, removes
+#      the marker, and starts garage and catalog.
+# The old tree is never changed or deleted. LAKE_SKELETON_MOVE_FROM names
+# another source (the tests use it); the default is $OLD_ROOT.
+
+# A sorted manifest of a tree: "<sha256>  ./<path>" per regular file and
+# "link ./<path> -> <target>" per symlink, paths relative to $1, with $2 put
+# in front of every path. The move marker is left out. sudo, because Garage
+# and Postgres write as their own users.
+# Fails (pipefail) when any find or sha256sum does, so a tree that cannot be
+# read can never produce a manifest that matches.
+tree_manifest() {
+  local dir="$1" prefix="${2:-}"
+  (
+    cd -- "$dir" &&
+      { sudo find . -type f ! -path "./$MOVE_MARKER" -print0 | sort -z | sudo xargs -0r sha256sum; } &&
+      { sudo find . -type l -printf 'link %p -> %l\n' | sort; }
+  ) | sed "s#\./#./$prefix#" | LC_ALL=C sort -k2
+}
+
+# The byte total of the regular files under $1, the marker left out.
+tree_bytes() {
+  sudo find "$1" -type f ! -path "$1/$MOVE_MARKER" -printf '%s\n' | awk '{ t += $1 } END { print t + 0 }'
+}
+
+# 0 when $1 does not exist or is an empty directory.
+missing_or_empty() {
+  [ -e "$1" ] || return 0
+  [ -d "$1" ] && [ -z "$(find "$1" -mindepth 1 -print -quit 2>/dev/null)" ]
+}
+
+# Called as `move_lake || exit 1`, where bash ignores set -e, so every step
+# that can fail checks its own status: a failed copy or env rewrite must never
+# fall through to the start.
+move_lake() {
+  local from root data split=0 lock target running data_manifest
+  local old_manifest new_manifest old_bytes new_bytes data_bytes old_files new_files
+  from="$(realpath -m -- "${LAKE_SKELETON_MOVE_FROM:-$OLD_ROOT}")"
+  root="$(realpath -m -- "$ROOT")"
+  data="$(realpath -m -- "$DATA_DIR")"
+  [ "$data" = "$root/garage/data" ] || split=1
+
+  # 1. Refusals. Nothing is stopped or written before these pass.
+  if [ ! -d "$from" ] || [ ! -f "$from/lake-skeleton.env" ] || [ ! -d "$from/garage/data" ]; then
+    echo "refusing: $from is not a lake skeleton (no lake-skeleton.env or garage/data); nothing to move" >&2
+    return 1
+  fi
+  case "$root/" in "$from"/*)
+    echo "refusing: the new ROOT $root is the old tree $from or inside it" >&2; return 1 ;;
+  esac
+  case "$from/" in "$root"/*)
+    echo "refusing: the old tree $from is inside the new ROOT $root" >&2; return 1 ;;
+  esac
+  case "$data/" in "$from"/*)
+    echo "refusing: the new data directory $data is inside the old tree $from" >&2; return 1 ;;
+  esac
+  data_dir_check "$root" "$data" || return 1
+  for target in "$root" "$data"; do
+    if ! missing_or_empty "$target"; then
+      echo "refusing: $target already holds something; the move copies only into" \
+           "a missing or empty directory, so nothing was stopped or copied" >&2
+      return 1
+    fi
+  done
+
+  # 2. The promotion lock, as `promote` takes it.
+  lock="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/lake-promote.lock"
+  exec 9>"$lock"
+  if ! flock -w 600 9; then
+    echo "refusing: $lock has been held for 10 minutes; a promotion run is still going" >&2
+    return 1
+  fi
+
+  # 3. Stop the stack as it runs now, from the old tree's env file.
+  echo "stopping the stack ($PROJECT)"
+  LAKE_SKELETON_ROOT="$from" LAKE_SKELETON_DATA_DIR="$from/garage/data" \
+    docker compose -p "$PROJECT" -f "$COMPOSE_FILE" --env-file "$from/lake-skeleton.env" down ||
+    { echo "refusing: the stack did not stop; nothing was copied" >&2; return 1; }
+  running="$(docker ps -q --filter "label=com.docker.compose.project=$PROJECT")" ||
+    { echo "refusing: cannot list $PROJECT's containers; nothing was copied" >&2; return 1; }
+  if [ -n "$running" ]; then
+    echo "refusing: containers of $PROJECT still run after down; nothing was copied" >&2
+    return 1
+  fi
+
+  # 4-5. Mark, then copy.
+  sudo mkdir -p -- "$root" "$data" && sudo touch -- "$root/$MOVE_MARKER" ||
+    { echo "refusing: cannot create $root and $data; nothing was copied, the stack is down" >&2; return 1; }
+  echo "copying $from -> $root"
+  if [ "$split" = "1" ]; then
+    sudo rsync -aHAX --numeric-ids --exclude=/garage/data/ --exclude="/$MOVE_MARKER" -- "$from/" "$root/" ||
+      { echo "refusing to start: the copy to $root failed; the stack is down, $from is as it was" >&2; return 1; }
+    echo "copying $from/garage/data -> $data"
+    sudo rsync -aHAX --numeric-ids -- "$from/garage/data/" "$data/" ||
+      { echo "refusing to start: the copy to $data failed; the stack is down, $from is as it was" >&2; return 1; }
+  else
+    sudo rsync -aHAX --numeric-ids --exclude="/$MOVE_MARKER" -- "$from/" "$root/" ||
+      { echo "refusing to start: the copy to $root failed; the stack is down, $from is as it was" >&2; return 1; }
+  fi
+
+  # 6. Compare.
+  old_manifest="$(tree_manifest "$from")" && old_bytes="$(tree_bytes "$from")" &&
+    new_manifest="$(tree_manifest "$root")" && new_bytes="$(tree_bytes "$root")" ||
+    { echo "refusing to start: a tree could not be read for the compare; the stack is down" >&2; return 1; }
+  if [ "$split" = "1" ]; then
+    data_manifest="$(tree_manifest "$data" "garage/data/")" && data_bytes="$(tree_bytes "$data")" ||
+      { echo "refusing to start: $data could not be read for the compare; the stack is down" >&2; return 1; }
+    new_manifest="$(printf '%s\n%s\n' "$new_manifest" "$data_manifest" | grep -v '^$' | LC_ALL=C sort -k2)"
+    new_bytes=$(( new_bytes + data_bytes ))
+  fi
+  old_files="$(printf '%s\n' "$old_manifest" | grep -vc '^link ' || true)"
+  new_files="$(printf '%s\n' "$new_manifest" | grep -vc '^link ' || true)"
+  echo "files: $old_files in the old tree, $new_files in the copy"
+  echo "bytes: $old_bytes in the old tree, $new_bytes in the copy"
+  if [ "$old_files" != "$new_files" ] || [ "$old_bytes" != "$new_bytes" ] || [ "$old_manifest" != "$new_manifest" ]; then
+    echo "refusing to start: the copy differs from the old tree. The first differences:" >&2
+    diff <(printf '%s\n' "$old_manifest") <(printf '%s\n' "$new_manifest") | head -n 20 >&2 || true
+    echo "The stack is down, $from is as it was, and $root/$MOVE_MARKER blocks every verb" \
+         "on the copy. To run the old tree again: LAKE_SKELETON_ROOT=$from $0 up" >&2
+    return 1
+  fi
+  echo "sha256 manifest: every file matches"
+
+  # 7. Point the copy at its new paths, unmark, start.
+  env_set LAKE_SKELETON_ROOT "$root" && env_set LAKE_SKELETON_DATA_DIR "$data" ||
+    { echo "refusing to start: cannot point $ENV_FILE at the new paths; the marker stays" >&2; return 1; }
+  sudo rm -f -- "$root/$MOVE_MARKER" ||
+    { echo "refusing to start: cannot remove $root/$MOVE_MARKER" >&2; return 1; }
+  compose up -d garage catalog || { echo "the copy matched, but the stack did not start" >&2; return 1; }
+  wait_healthy catalog || return 1
+  wait_healthy garage || return 1
+  echo "moved: the lake runs from $root, its blocks in $data. $from was left in place."
+  echo "next: 'lake-skeleton.sh verify-at-rest', 'lake-skeleton.sh verify', and one Explorer page load."
+}
+
 # Test-mode escape hatch: source this file with ASPIRANT_LAKE_SKELETON_LIB=1 to
 # get the pure helpers without dispatching a verb. Mirrors the same hatch in
 # auto-pull.sh so the two test suites read alike.
 if [ "${ASPIRANT_LAKE_SKELETON_LIB:-0}" = "1" ]; then
   return 0 2>/dev/null || true
 fi
+
+# Before the lock and the KEK: a misplaced run stops before it takes either.
+case "${1:-}" in
+  ""|move) ;;
+  *) placement_check || exit 1 ;;
+esac
 
 # The promotion lock (system_3 #12233; security c80736 C1 and C4 on #12233).
 # One promotion run at a time, whichever mode. Taken here, ABOVE
@@ -963,7 +1270,7 @@ case "${1:-}" in
     bootstrap_catalog_role
     bootstrap_staging_lister_role
     bootstrap_gmail_linker_role
-    echo "lake skeleton up — bucket '$BUCKET' on $ROOT (credentials in $ENV_FILE)"
+    echo "lake skeleton up — bucket '$BUCKET' on $ROOT, blocks in $DATA_DIR (credentials in $ENV_FILE)"
     echo "explorer read-only credentials issued: '$RO_KEY_NAME' + catalog role '$CATALOG_RO_ROLE'"
     echo "explorer write-only staging key issued: '$STAGING_KEY_NAME' on bucket '$STAGING_BUCKET'"
     echo "staging lister issued: '$LISTER_KEY_NAME' (read on staging) + catalog role '$CATALOG_LISTER_ROLE'"
@@ -1088,7 +1395,7 @@ case "${1:-}" in
     # both and combines their exit codes rather than picking one.
     echo "=== layer 1 (LUKS) ==="
     layer1_rc=0
-    layer1_check_all "$ROOT" || layer1_rc=$?
+    layer1_check_all "$ROOT" "$DATA_DIR" || layer1_rc=$?
     echo
     echo "=== layer 2 (catalog + object store, #4299) ==="
     layer2_rc=0
@@ -1235,11 +1542,19 @@ case "${1:-}" in
     docker ps --filter "label=com.docker.compose.project=$PROJECT" --format '{{.Names}}: {{.Ports}}'
     echo
     du -sh "$ROOT" 2>/dev/null || echo "$ROOT does not exist"
+    case "$(realpath -m -- "$DATA_DIR")/" in
+      "$(realpath -m -- "$ROOT")"/*) ;;
+      *) du -sh "$DATA_DIR" 2>/dev/null || echo "$DATA_DIR does not exist" ;;
+    esac
     ;;
 
   down)
     compose down
-    echo "stack stopped; data retained at $ROOT"
+    echo "stack stopped; data retained at $ROOT and $DATA_DIR"
+    ;;
+
+  move)
+    move_lake || exit 1
     ;;
 
   destroy)
@@ -1254,7 +1569,7 @@ case "${1:-}" in
     ;;
 
   *)
-    sed -n '3,24p' "${BASH_SOURCE[0]}"
+    sed -n '3,26p' "${BASH_SOURCE[0]}"
     exit 1
     ;;
 esac

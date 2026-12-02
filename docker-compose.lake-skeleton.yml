@@ -5,8 +5,13 @@
 # which is only safe because it is structurally incapable of holding anything
 # real:
 #
-#   * every byte lives under /scratch/lake-skeleton/, a path whose disposal
-#     method is destruction — never /data, which is where the real lake goes;
+#   * every byte lived under /scratch/lake-skeleton/, a path whose disposal
+#     method is destruction. Since the operator's split (system_3 #11565
+#     c74958, moved by #12472) this is the real lake: Garage's blocks are in
+#     LAKE_SKELETON_DATA_DIR (/data/lake-skeleton/garage-data, the mirrored
+#     data volume) and everything else under LAKE_SKELETON_ROOT
+#     (/lake/lake-skeleton). scripts/lake-skeleton.sh passes both and checks
+#     them first; the defaults here are its defaults;
 #   * it is a SEPARATE compose project (aspirant-lake-skeleton), so the */5
 #     auto-pull cron that re-ups the production project can neither upgrade it
 #     nor resurrect it after teardown;
@@ -39,9 +44,10 @@ services:
     container_name: lake-skeleton-garage
     restart: unless-stopped
     volumes:
-      - ${LAKE_SKELETON_ROOT:-/scratch/lake-skeleton}/config:/etc/garage:ro
-      - ${LAKE_SKELETON_ROOT:-/scratch/lake-skeleton}/garage/meta:/var/lib/garage/meta
-      - ${LAKE_SKELETON_ROOT:-/scratch/lake-skeleton}/garage/data:/var/lib/garage/data
+      - ${LAKE_SKELETON_ROOT:-/lake/lake-skeleton}/config:/etc/garage:ro
+      - ${LAKE_SKELETON_ROOT:-/lake/lake-skeleton}/garage/meta:/var/lib/garage/meta
+      # The blocks may live outside ROOT (system_3 #12472).
+      - ${LAKE_SKELETON_DATA_DIR:-/data/lake-skeleton/garage-data}:/var/lib/garage/data
     environment:
       GARAGE_CONFIG_FILE: /etc/garage/garage.toml
     networks:
@@ -72,7 +78,7 @@ services:
       # should ever be ambiguous about which one it hit.
       PGDATA: /var/lib/postgresql/data/pgdata
     volumes:
-      - ${LAKE_SKELETON_ROOT:-/scratch/lake-skeleton}/catalog:/var/lib/postgresql/data
+      - ${LAKE_SKELETON_ROOT:-/lake/lake-skeleton}/catalog:/var/lib/postgresql/data
     networks:
       - lake
     healthcheck:
@@ -204,7 +210,7 @@ services:
       # own subdirectory so a reclaim never touches the skeleton's other
       # state. Plaintext never reaches this path — only the AOBJ ciphertext
       # `encrypt_for_storage_stream` writes.
-      - ${LAKE_SKELETON_ROOT:-/scratch/lake-skeleton}/promote-spool:/scratch-spool
+      - ${LAKE_SKELETON_ROOT:-/lake/lake-skeleton}/promote-spool:/scratch-spool
     networks:
       - lake
 
