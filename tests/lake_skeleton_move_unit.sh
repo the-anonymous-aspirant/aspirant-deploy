@@ -119,9 +119,9 @@ check "split move: the env file names the DATA_DIR" "LAKE_SKELETON_DATA_DIR=$DAT
 check "split move: the env file keeps its other keys" "LAKE_CATALOG_PASSWORD=pw" "$(grep '^LAKE_CATALOG_PASSWORD=' "$NEW/lake-skeleton.env")"
 check "split move: the env file stays mode 600" "600" "$(stat -c %a "$NEW/lake-skeleton.env")"
 check "split move: the marker is gone" "absent" "$([ -e "$NEW/.move-in-progress" ] && echo present || echo absent)"
-down_line="$(grep -n ' down' "$CALLS" | head -n 1 | cut -d: -f1)"
-up_line="$(grep -n ' up -d garage catalog' "$CALLS" | head -n 1 | cut -d: -f1)"
-copy_line="$(grep -n '^sudo rsync' "$CALLS" | head -n 1 | cut -d: -f1)"
+down_line="$(grep -n ' down' "$CALLS" | head -n 1 | cut -d: -f1 || true)"
+up_line="$(grep -n ' up -d garage catalog' "$CALLS" | head -n 1 | cut -d: -f1 || true)"
+copy_line="$(grep -n '^sudo rsync' "$CALLS" | head -n 1 | cut -d: -f1 || true)"
 if [ -n "$down_line" ] && [ -n "$copy_line" ] && [ -n "$up_line" ] && [ "$down_line" -lt "$copy_line" ] && [ "$copy_line" -lt "$up_line" ]; then
   ok "split move: stops, then copies, then starts"
 else
