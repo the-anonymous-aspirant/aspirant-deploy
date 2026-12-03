@@ -50,8 +50,10 @@ name). The dry run writes nothing and prints one line of counts:
 whatsapp_parse: dry run, nothing written: messages=… kind_message=… kind_system=… kind_deleted=… senders=… attachments=… omitted_media=… edited=… first=<UTC> last=<UTC> dialect=ios|android date_order=dmy|mdy
 ```
 
-It never prints a name, a message or an attachment name. Three things can stop
-it:
+It never prints a name, a message or an attachment name. A failure prints the
+error's class name only, never its message or a traceback. A damaged or
+encrypted zip, for example, is refused as `cannot read the chat member:
+BadZipFile`: copy the export again. Three other things can stop it:
 - **The chat member isn't found under its usual name.** The usual names are `_chat.txt` (iOS) and `WhatsApp Chat with <name>.txt` (Android). Name it with `--member` (`unzip -l` lists the members).
 - **The date order can't be detected.** No date field is over 12, and both orders run forwards in time. Pass `--date-order dmy` or `--date-order mdy`.
 - **The dates contradict each other.** Read the first lines of the chat yourself, then pass `--date-order`.

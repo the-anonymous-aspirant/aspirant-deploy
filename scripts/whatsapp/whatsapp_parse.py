@@ -57,12 +57,16 @@ Each message is `id, date, from, text, attachments, kind, edited`:
 What is never printed
 ---------------------
 Counts, the date span, the dialect, the date order and the run id. Never a
-name, a message, an attachment name or the chat's name. The manifest's
+name, a message, an attachment name or the chat's name. A failure prints its
+exception's class name only, never its message or a traceback: an error
+raised while reading the zip quotes the member's name, which on Android is
+the other person's. The manifest's
 `source` names the chat text's hash and the run id, because the source string
 lands in the lake's run ledger, which is not sealed.
 
-Exit codes: 0 ok; 2 configuration refused (`--tz`, the staging directory);
-3 the zip refused (not a zip, no chat member or two, the member too large);
+Exit codes: 0 ok; 1 any other failure, printed as its class name only;
+2 configuration refused (`--tz`, the staging directory); 3 the zip refused
+(not a zip, no chat member or two, the member too large, damaged or encrypted);
 4 the chat refused (no message lines, the date order undecided or
 contradictory); 5 the run directory already exists.
 """
@@ -77,6 +81,7 @@ import shutil
 import stat
 import sys
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -179,8 +184,14 @@ def read_chat(zip_path: Path, member: str | None = None) -> tuple[str, str]:
         info = find_chat_member(archive, member)
         if info.file_size > CHAT_MEMBER_CAP:
             raise Refused(EXIT_ZIP, f"the chat member is {info.file_size} bytes, over the cap")
-        with archive.open(info) as handle:
-            data = handle.read(CHAT_MEMBER_CAP + 1)
+        # A damaged or encrypted member raises with the member's name in the
+        # message, and an Android member's name is the other person's. Only the
+        # class name leaves (security c83662 on #13303).
+        try:
+            with archive.open(info) as handle:
+                data = handle.read(CHAT_MEMBER_CAP + 1)
+        except (zipfile.BadZipFile, RuntimeError, NotImplementedError, EOFError, zlib.error, OSError) as exc:
+            raise Refused(EXIT_ZIP, f"cannot read the chat member: {type(exc).__name__}") from None
     if len(data) > CHAT_MEMBER_CAP:
         raise Refused(EXIT_ZIP, "the chat member is over the cap")
     return data.decode("utf-8-sig", errors="replace"), hashlib.sha256(data).hexdigest()
@@ -493,6 +504,12 @@ def main(argv: list[str] | None = None) -> int:
     except Refused as exc:
         print(f"whatsapp_parse: refused: {exc}", file=sys.stderr)
         return exc.code
+    except Exception as exc:  # noqa: BLE001 - the last resort, by design
+        # Any other failure: its class name only, never its message or a
+        # traceback, which can quote what this program read (c83662, after
+        # the ids-counts-class-names rule of c76709).
+        print(f"whatsapp_parse: failed: {type(exc).__name__}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

@@ -22,5 +22,5 @@ if printf '%s\n' "$out" | grep -qE 'skipped|SKIP'; then
   echo "[FAIL] a test was skipped; every check must run"; exit 1
 fi
 ran=$(printf '%s\n' "$out" | sed -n 's/^Ran \([0-9]*\) tests.*/\1/p')
-if [[ -z "$ran" || "$ran" -lt 35 ]]; then echo "[FAIL] expected at least 35 tests, ran '${ran:-none}'"; exit 1; fi
+if [[ -z "$ran" || "$ran" -lt 38 ]]; then echo "[FAIL] expected at least 38 tests, ran '${ran:-none}'"; exit 1; fi
 echo "whatsapp_parse_unit: ${ran} passed, 0 failed"

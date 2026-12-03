@@ -295,6 +295,69 @@ class TestTheZip(TempDir):
         self.assertEqual(caught.exception.code, wp.EXIT_ZIP)
 
 
+class TestADamagedZipNamesNoOne(TempDir):
+    """A damaged or encrypted member must not put its name in the output
+    (security c83662 on #13303): on Android the name is the other person's."""
+
+    MEMBER = "WhatsApp Chat with Ada Example.txt"
+
+    def _zip(self) -> Path:
+        path = self.dir / "export.zip"
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_STORED) as archive:
+            archive.writestr(self.MEMBER, ANDROID_CHAT.encode("utf-8"))
+            archive.writestr("IMG-1.jpg", b"x")
+        os.chmod(path, 0o600)
+        return path
+
+    def _main(self, path: Path) -> tuple[int, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = wp.main([str(path), "--tz", "Europe/Berlin", "--dry-run"])
+        return code, out.getvalue() + err.getvalue()
+
+    def test_a_crc_damaged_member_is_refused_without_its_name(self) -> None:
+        path = self._zip()
+        data = bytearray(path.read_bytes())
+        at = data.index("Nearly midnight".encode("utf-8"))
+        data[at] ^= 0x01  # the stored bytes no longer match the CRC
+        path.write_bytes(bytes(data))
+        code, output = self._main(path)
+        self.assertEqual(code, wp.EXIT_ZIP)
+        self.assertIn("cannot read the chat member: BadZipFile", output)
+        self.assertNotIn("Ada Example", output)
+        self.assertNotIn("Traceback", output)
+
+    def test_an_encrypted_member_is_refused_without_its_name(self) -> None:
+        path = self._zip()
+        data = bytearray(path.read_bytes())
+        name = self.MEMBER.encode("utf-8")
+        # Set bit 0 (encrypted) of the member's general-purpose flags, in its
+        # local header (offset 6) and its central directory entry (offset 8).
+        for signature, flag_at, name_at in ((b"PK\x03\x04", 6, 30), (b"PK\x01\x02", 8, 46)):
+            start = 0
+            while (start := data.find(signature, start)) != -1:
+                if data[start + name_at : start + name_at + len(name)] == name:
+                    data[start + flag_at] |= 0x01
+                start += 4
+        path.write_bytes(bytes(data))
+        code, output = self._main(path)
+        self.assertEqual(code, wp.EXIT_ZIP)
+        self.assertIn("cannot read the chat member: RuntimeError", output)
+        self.assertNotIn("Ada Example", output)
+        self.assertNotIn("Traceback", output)
+
+    def test_any_other_failure_prints_its_class_name_only(self) -> None:
+        path = self._zip()
+
+        def boom(*_a, **_k):
+            raise ValueError("Ada Example said something private")
+
+        with mock.patch.object(wp, "parse_chat", boom):
+            code, output = self._main(path)
+        self.assertEqual(code, 1)
+        self.assertEqual(output.strip(), "whatsapp_parse: failed: ValueError")
+
+
 class TestTheRun(TempDir):
     NOW = datetime(2026, 12, 3, 21, 0, 0, tzinfo=timezone.utc)
 
