@@ -44,8 +44,13 @@ DB_NAME=test_db
 ### Production
 
 ```bash
-docker compose pull
-docker compose up -d
+# Every service but the two client slots. An untargeted `up -d` would start
+# the standby slot too, and a recreated live slot leaves the tunnel
+# (system_3 #13082). The client goes through its own script.
+SERVICES="$(docker compose config --services | grep -vxE 'client-(blue|green)')"
+docker compose pull $SERVICES
+docker compose up -d $SERVICES
+./scripts/deploy-client.sh status      # one slot live, on the tunnel; exit 3 otherwise
 ```
 
 ### Auto-pull on `:latest` image push
@@ -201,11 +206,49 @@ grep -nE '^(CF_TOKEN|ZONE_ID|ROOT_RECORD_ID|HOME_RECORD_ID)=' scripts/update-dns
 ssh -p 41922 aspirant@home.the-aspirant.com 'ls -l ~/.config/aspirant/ddns.env'       # -rw-------
 ```
 
+## Client slots (blue/green)
+
+The client runs as two compose services, `client-blue` and `client-green`, and `scripts/deploy-client.sh` keeps exactly one of them live (system_3 #13082, design (a) of #13072, security c82074).
+
+- **Each slot owns its loopback ports:** blue `127.0.0.1:8999` (web) and `127.0.0.1:8098` (break-glass), green `127.0.0.1:8997` and `127.0.0.1:8096`. Inside the container they are 80 and 8098 on both. `./scripts/deploy-client.sh port web` and `port break-glass` print the live slot's.
+- **Neither slot declares the `tunnel` network.** A flip brings the new slot up and health-checks it. Only then does it attach the slot to `tunnel` with the alias `client-active`, detach the old slot, and stop it. Nothing that is serving is recreated, so the tunnel always has an origin. A slot that fails its check never joins `tunnel`.
+- **`deploy`** pulls the image into the standby slot and recreates it first. **`swap`** only starts the standby. Both run the same flip.
+- **Outside a flip, exactly one slot runs, and it alone carries `client-active` on `tunnel`.** Any other state stops `status`, `deploy`, `swap` and `port` with exit 3, before anything is written. auto-pull logs that as `deploy_client_refused_state` and does not mark the image bad.
+
+### The cutover from the override file
+
+Before #13082, `docker-compose.override.yml`, which is local to the cell and gitignored, moved the ports and the alias. Compose loads that file by itself, so a leftover one would keep publishing 8999/8098 on the slot it names. Run this once, right after pulling #13082:
+
+```bash
+cd ~/aspirant-deploy && git pull && ./scripts/deploy-client.sh migrate
+./scripts/deploy-client.sh status
+```
+
+- With blue live, `migrate` only deletes the file, because blue already holds its own ports and the alias. There is no gap.
+- With green live, green holds blue's ports, so `migrate` recreates green onto 8997/8096, checks it and attaches it. That is one gap of a few seconds, once.
+- `status` refuses while the file exists. `deploy` and `swap` run `migrate` first, so an auto-pull tick that comes first finishes the cutover itself.
+
+Then run the Verify block of [Cloudflare Tunnel](#cloudflare-tunnel) with each slot live.
+
+### An unclear state
+
+`deploy-client.sh` names the state it refused. Repair it by hand, then re-run `./scripts/deploy-client.sh status`. `$NET` is `aspirant-online_tunnel`.
+
+| Refused state | Repair |
+|---|---|
+| both slots are running | The slot whose aliases include `client-active` is live (the `for` loop in the Verify block shows it). Detach the other if it is on `$NET`, with `docker network disconnect $NET "$(docker compose ps -q client-<other>)"`, then run `docker compose stop client-<other>`. |
+| no slot is running | `docker compose up -d --no-deps client-blue`. If `status` then says it is off the tunnel, run `./scripts/deploy-client.sh swap`, which brings green up, checks it and attaches it. |
+| a stopped slot is still on the tunnel network | `docker network disconnect $NET "$(docker compose ps -a -q client-<stopped>)"` |
+| the live slot is on the tunnel without `client-active` | `docker network disconnect $NET "$(docker compose ps -q client-<live>)"`, then `./scripts/deploy-client.sh swap`. |
+| no tunnel network | `docker compose up -d cloudflared`, which creates it. |
+
+A live slot that is running but off the tunnel is not refused, but the tunnel has no origin. That happens when someone recreates the slot by hand. `status` warns and exits 3, and a bare `swap` or a `deploy` repairs it.
+
 ## Cloudflare Tunnel
 
-The `cloudflared` service (system_3 #10829) carries visitor traffic from Cloudflare to the client over an outbound, encrypted tunnel, so the cell need not accept the website's traffic on a public port. The tunnel is **remotely managed**: its public hostnames, and their target `http://client-active:80`, are set in the Zero Trust dashboard (Networks → Tunnels), not in this repo. `client-active` is a network alias that `scripts/deploy-client.sh` puts on whichever blue/green slot is live, so a slot flip never strands the tunnel.
+The `cloudflared` service (system_3 #10829) carries visitor traffic from Cloudflare to the client over an outbound, encrypted tunnel, so the cell need not accept the website's traffic on a public port. The tunnel is **remotely managed**: its public hostnames, and their target `http://client-active:80`, are set in the Zero Trust dashboard (Networks → Tunnels), not in this repo. `client-active` is a network alias that `scripts/deploy-client.sh` attaches at run time to whichever blue/green slot is live, so a slot flip never strands the tunnel. See [Client slots](#client-slots-bluegreen) for how a flip moves it.
 
-Since the cutover on 2026-11-29 (system_3 #10829-A2), `the-aspirant.com` and `www.the-aspirant.com` are proxied DNS records of type Tunnel, and the client publishes no public port: `scripts/deploy-client.sh` puts only `127.0.0.1:8999` and `127.0.0.1:8098` on the live slot. The cell accepts no website connection from the internet. After a swap, `ss -Hltn 'sport = :80'` prints nothing.
+Since the cutover on 2026-11-29 (system_3 #10829-A2), `the-aspirant.com` and `www.the-aspirant.com` are proxied DNS records of type Tunnel, and the client publishes no public port: each slot publishes only its own loopback ports, blue `127.0.0.1:8999` and `127.0.0.1:8098`, green `127.0.0.1:8997` and `127.0.0.1:8096` (system_3 #13082). The cell accepts no website connection from the internet. After a swap, `ss -Hltn 'sport = :80'` prints nothing.
 
 `home.the-aspirant.com` is **not** on the tunnel and never should be. It is the SSH entry point (a tunnel carries HTTP only), and stays a DNS-only A record that DDNS keeps at the cell's IP.
 
@@ -249,14 +292,32 @@ docker inspect --format '{{json .Config.Env}}' aspirant-online-cloudflared-1   #
 # after a few minutes, and no "read-only file system" in its log.
 docker compose logs cloudflared | grep -ci "read-only file system"   # 0
 
-# The connector is on `tunnel` only, and the live slot carries the alias there.
+# The connector is on `tunnel` only.
 docker inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' aspirant-online-cloudflared-1   # aspirant-online_tunnel only
-docker inspect --format '{{json .NetworkSettings.Networks}}' "$(docker compose ps -q client-green client-blue | head -1)" | grep -o client-active
+```
+
+Then check the client slots. Run this block with **each** slot live: once, then after `./scripts/deploy-client.sh swap`, which brings the other slot up without a gap (system_3 #13082, security c82074 point 4).
+
+```bash
+# Exactly one slot is live, and it alone carries client-active on `tunnel`.
+./scripts/deploy-client.sh status                     # exit 0, "Active: client-<slot>"
+for s in client-blue client-green; do
+  printf '%s: ' "$s"
+  docker inspect --format '{{with index .NetworkSettings.Networks "aspirant-online_tunnel"}}{{.Aliases}}{{else}}off the tunnel{{end}}' "$(docker compose ps -a -q "$s")"
+done   # the live slot's aliases include client-active; the other slot is off the tunnel
 
 # From the tunnel, the client's break-glass port refuses (default.conf: 8098
 # answers the bridge gateway only). The connector has no shell, so ask from a
 # throwaway container on the same network. Expect 403.
 docker run --rm --network aspirant-online_tunnel curlimages/curl:8.11.1 -s -o /dev/null -w '%{http_code}\n' -X POST http://client-active:8098/admin/sign-in
+
+# From the cell, the live slot's own loopback break-glass port is NOT refused:
+# it arrives from the bridge gateway on either slot. 401 means the gate passed
+# and the made-up user's password was refused; 403 would mean the source check
+# refused it.
+curl -s -o /dev/null -w '%{http_code}\n' -X POST -H 'Content-Type: application/json' \
+  -d '{"username":"break-glass-probe","password":"x"}' \
+  "http://127.0.0.1:$(./scripts/deploy-client.sh port break-glass)/admin/sign-in"   # 401
 ```
 
 ### Rotate the token
@@ -276,10 +337,13 @@ docker compose up -d --force-recreate cloudflared
 Rollback means taking traffic back to the cell's own port. Until a week of tunnel traffic has run clean (#10829-V1), keep `cf-port80-firewall.service` and `cf-port80-refresh.timer` installed: they are what limit a re-opened `:80` to Cloudflare.
 
 ```bash
-# 1. Re-publish :80: add `- "80:80"` back to write_override's ports in
-#    scripts/deploy-client.sh (revert #10829-A2), then apply it with a bare
-#    `swap`, which toggles to the other slot and rewrites the override. NOT
-#    `swap <the active slot>`: that is a no-op by design and rewrites nothing.
+# 1. Re-publish :80. Since system_3 #13082 each slot owns its ports and no
+#    override file exists, so the way back is the old script: in this
+#    checkout, `git revert` #13082's commit, then add `- "80:80"` back to
+#    write_override's ports in scripts/deploy-client.sh (revert #10829-A2),
+#    and apply it with a bare `swap`, which writes the override again. NOT
+#    `swap <the active slot>`: in the old script that is a no-op and writes
+#    nothing. Every flip after this has the old gap of a few seconds.
 ./scripts/deploy-client.sh swap
 ss -Hltn 'sport = :80'                     # 0.0.0.0:80 and [::]:80 are back
 # 2. Dashboard, DNS → Records: delete the Tunnel records for the apex and www,
@@ -515,10 +579,11 @@ Key-based only (`PasswordAuthentication no`, `AllowUsers aspirant`), so the devi
 
 Since system_3 #8798, Access protects more than the paths: aspirant-server issues the Admin tier only through `POST /login/admin` (the browser's `/admin/sign-in`). While the gate is on (`/health` reads `"admin_second_factor": "enforced"`), that route needs a Cloudflare Access assertion or the break-glass token, and the ordinary `/login` gives an admin account Member. A tunnel to the cell's port 80 still reaches every page, but its sign-in can't pass the gate.
 
-The way in is the client nginx's break-glass listener, port 8098. It's published as `127.0.0.1:8098` only, by `scripts/deploy-client.sh`'s override. It's the same server block as the public hostname, so everything is behind it: `/admin/`, `/api/` (aspirant-server), `/browser-flows`, `/admin/penpot/`, `/admin/histoire/`. On this listener, and only for a connection that arrives through that loopback publish, nginx adds `X-Aspirant-Break-Glass` with the token to `/admin/sign-in`. The server accepts that in place of the assertion. The password is still required. Any other source on 8098 is refused (a compose sibling reaching the port directly), and so is a client that sends the header itself, on any port.
+The way in is the client nginx's break-glass listener, port 8098 inside the container. On the cell it's published on loopback only, as `127.0.0.1:8098` while blue is live and `127.0.0.1:8096` while green is (system_3 #13082). `deploy-client.sh port break-glass` prints the live one. It's the same server block as the public hostname, so everything is behind it: `/admin/`, `/api/` (aspirant-server), `/browser-flows`, `/admin/penpot/`, `/admin/histoire/`. On this listener, and only for a connection that arrives through that loopback publish, nginx adds `X-Aspirant-Break-Glass` with the token to `/admin/sign-in`. The server accepts that in place of the assertion. The password is still required. Any other source on 8098 is refused (a compose sibling reaching the port directly), and so is a client that sends the header itself, on any port.
 
 ```bash
-ssh -p 41922 -L 8080:127.0.0.1:8098 aspirant@home.the-aspirant.com
+P="$(ssh -p 41922 aspirant@home.the-aspirant.com '~/aspirant-deploy/scripts/deploy-client.sh port break-glass')"   # 8098 (blue) or 8096 (green)
+ssh -p 41922 -L 8080:127.0.0.1:"$P" aspirant@home.the-aspirant.com
 # then, in a browser on the laptop:
 #   http://localhost:8080/admin/login
 ```
@@ -569,11 +634,12 @@ Run this from the device you would use in a lockout. Repeat it whenever a device
 # sshd answers on the direct hostname (a key problem shows as "Permission denied (publickey)"; a stale record or a blocked port as a timeout)
 ssh -p 41922 -o BatchMode=yes -o ConnectTimeout=10 aspirant@home.the-aspirant.com 'hostname'   # aspirant-cell
 
-# 8098 is published on loopback only
-ssh -p 41922 aspirant@home.the-aspirant.com 'ss -Hltn "sport = :8098"'   # one line, 127.0.0.1:8098, and no [::] or 0.0.0.0
+# the live slot's break-glass port (8098 blue, 8096 green) is published on loopback only
+P="$(ssh -p 41922 aspirant@home.the-aspirant.com '~/aspirant-deploy/scripts/deploy-client.sh port break-glass')"
+ssh -p 41922 aspirant@home.the-aspirant.com "ss -Hltn 'sport = :$P'"   # one line, 127.0.0.1:$P, and no [::] or 0.0.0.0
 
 # the admin UI answers through the break-glass tunnel without Cloudflare
-ssh -p 41922 -f -N -o ExitOnForwardFailure=yes -L 8080:127.0.0.1:8098 aspirant@home.the-aspirant.com
+ssh -p 41922 -f -N -o ExitOnForwardFailure=yes -L 8080:127.0.0.1:"$P" aspirant@home.the-aspirant.com
 curl -s -o /dev/null -w '%{http_code}\n' http://localhost:8080/admin/login   # 200
 curl -s http://localhost:8080/api/health | grep -o '"admin_second_factor":"[a-z]*"'   # enforced (off before go-live)
 

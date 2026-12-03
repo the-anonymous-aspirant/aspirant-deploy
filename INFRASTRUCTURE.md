@@ -64,7 +64,7 @@ Full-stack web platform (Go + Vue.js + Python microservices) running on a single
 |---------|-----------|------|----------------|-----------|---------------|-------------|
 | **PostgreSQL** | — | pgvector/pgvector:pg16 | — (pgvector image) | 127.0.0.1:5432 | 5432 | — |
 | **Server** | aspirant-server | Go 1.23 + Gin + GORM | `ghcr.io/.../aspirant-server` | 127.0.0.1:8081 | 8080 | — |
-| **Client (blue/green)** | aspirant-client | Vue 3 + Vuetify + Nginx | `ghcr.io/.../aspirant-client` | 80, 127.0.0.1:8999, 127.0.0.1:8098 | 80, 8098 | — |
+| **Client (blue/green)** | aspirant-client | Vue 3 + Vuetify + Nginx | `ghcr.io/.../aspirant-client` | blue 127.0.0.1:8999, 127.0.0.1:8098; green 127.0.0.1:8997, 127.0.0.1:8096 | 80, 8098 | — |
 | **Transcriber** | aspirant-transcriber | Python 3.11 + FastAPI + Whisper | `ghcr.io/.../aspirant-transcriber` | 127.0.0.1:8082 | 8000 | 2 GB |
 | **Commander** | aspirant-commander | Python 3.11 + FastAPI + SQLAlchemy + dateparser | `ghcr.io/.../aspirant-commander` | 127.0.0.1:8083 | 8000 | — |
 | **Translator** | aspirant-translator | Python 3.11 + FastAPI + Argos Translate | `ghcr.io/.../aspirant-translator` | 127.0.0.1:8084 | 8000 | 2 GB |
@@ -310,8 +310,8 @@ The Cloudflare token is read from `~/.config/aspirant/ddns.env` (owner `aspirant
 | 8086 | Remarkable API | Local network only |
 | 8088 | Advisor API | Local network only |
 | 8089 | Browser API | Local network only |
-| 8999 | Client alt (blue/green) | Localhost only (post-deploy smoke checks) |
-| 8098 | Client break-glass listener | Localhost only, over SSH (OPERATIONS.md, break-glass) |
+| 8999 / 8997 | Client web, blue / green slot | Localhost only (post-deploy smoke checks) |
+| 8098 / 8096 | Client break-glass listener, blue / green slot | Localhost only, over SSH (OPERATIONS.md, break-glass) |
 | — | Lake skeleton (Garage S3, catalog) | **No host port.** Docker network only (§4 of the data-lake design forbids new public ports) |
 
 ### Internal Docker Network
@@ -379,20 +379,21 @@ Per-repo: Checkout → Test → Login to GHCR → Build & push Docker image
 ssh cell
 cd ~/aspirant-deploy
 
-# Backend services
-docker compose pull && docker compose up -d --force-recreate
+# Backend services: every service but the two client slots
+SERVICES="$(docker compose config --services | grep -vxE 'client-(blue|green)')"
+docker compose pull $SERVICES && docker compose up -d --force-recreate $SERVICES
 
-# Client (blue-green swap)
-./scripts/deploy-client.sh          # pull latest + swap to standby slot
-./scripts/deploy-client.sh status   # show which slot is active
-./scripts/deploy-client.sh swap     # swap without pulling (instant rollback)
+# Client (blue-green flip, no tunnel gap)
+./scripts/deploy-client.sh          # pull latest + flip to the standby slot
+./scripts/deploy-client.sh status   # show the live slot and its loopback ports
+./scripts/deploy-client.sh swap     # flip without pulling (instant rollback)
 ```
 
 The SSH alias `cell` is configured in `~/.ssh/config`. Some older docs may reference `ssh aspirant` — both work but `cell` is preferred.
 
 No automated deployment — manual pull after CI builds complete.
 
-**Important:** Always use `--force-recreate` to pick up new images. Use `./scripts/deploy-client.sh` for the frontend — it handles blue-green swap with health checks.
+**Important:** Always use `--force-recreate` to pick up new images, and never on the client slots. Use `./scripts/deploy-client.sh` for the frontend: it health-checks the new slot before it joins the tunnel, and recreates nothing that is serving (system_3 #13082; docs/OPERATIONS.md, Client slots).
 
 ---
 

@@ -259,8 +259,16 @@ services:
       postgres:
         condition: service_healthy
 
-  # Blue-green client: port 80 assigned via docker-compose.override.yml
-  # Deploy with: ./scripts/deploy-client.sh
+  # Blue-green client. Deploy with: ./scripts/deploy-client.sh
+  #
+  # Each slot owns its loopback ports (system_3 #13082, security c82074 point
+  # 3): blue 8999 (web) and 8098 (break-glass), green 8997 and 8096. Always
+  # an explicit 127.0.0.1, so docker starts no [::] proxy, and always the
+  # container ports 80 and 8098, so the client nginx's break-glass source
+  # check holds on either slot. Neither slot declares `tunnel`:
+  # deploy-client.sh attaches the live slot at run time, with the alias
+  # client-active, only after its health check, so nothing is recreated at a
+  # flip. tests/compose_network_scope_unit.sh keeps all of this so.
   client-blue:
     logging: *default-logging
     image: ghcr.io/the-anonymous-aspirant/aspirant-client:latest
@@ -288,6 +296,9 @@ services:
     networks:
       - default
       - explorer_api
+    ports:
+      - "127.0.0.1:8999:80"
+      - "127.0.0.1:8098:8098"
 
   client-green:
     logging: *default-logging
@@ -307,13 +318,17 @@ services:
     networks:
       - default
       - explorer_api
+    ports:
+      - "127.0.0.1:8997:80"
+      - "127.0.0.1:8096:8098"
 
   # Cloudflare Tunnel connector (system_3 #10829, operator yes c67416 on #9107):
   # every visitor request reaches the client over an outbound, encrypted tunnel
   # instead of plaintext :80. Remotely managed: the public hostnames and their
   # target, http://client-active:80, live in the Zero Trust dashboard. That
-  # alias follows the live blue/green slot (scripts/deploy-client.sh
-  # write_override), so a slot flip never strands the tunnel.
+  # alias follows the live blue/green slot: scripts/deploy-client.sh attaches
+  # the new slot after its health check and detaches the old one, so a slot
+  # flip never strands the tunnel (system_3 #13082).
   #
   # Token custody (docs/OPERATIONS.md, Cloudflare Tunnel): whoever holds the
   # connector token can attach a connector and take a share of the site's
@@ -1063,8 +1078,9 @@ networks:
   # it, or before anything loosens it beyond client-nginx's own admin login.
   explorer_api:
   # The Cloudflare Tunnel's bridge (system_3 #10829, security c69867): only
-  # cloudflared and the live client slot, which joins it with the alias
-  # client-active through scripts/deploy-client.sh write_override. Not
+  # cloudflared and the live client slot, which scripts/deploy-client.sh
+  # attaches at run time with the alias client-active, after its health
+  # check (system_3 #13082). No service declares it but cloudflared. Not
   # internal: cloudflared dials out to Cloudflare. Re-derive before any other
   # service joins it, because the dashboard can route to whatever is on it.
   tunnel:

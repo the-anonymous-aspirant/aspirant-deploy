@@ -763,6 +763,28 @@ assert_eq "running" "$(deploy_verdict yes none running)"   "health 'none' -> fal
 assert_eq "missing"     "$(strip_ws "$(printf '\nmissing')")"    "strip_ws drops docker's stray newline"
 assert_eq "not_running" "$(deploy_verdict no none "$(printf '\nmissing')")" "untrimmed status is still fail-safe"
 
+# --- deploy_service: the client's blue/green exit codes (#13082) -------------
+# deploy-client.sh exits 3 when it refuses an unclear slot state before
+# touching anything. That is not the image's fault: logged, never marked bad.
+# Any other failure still marks the image bad.
+CLIENT_STUB="$TMPDIR_TEST/deploy-client-stub.sh"
+printf '#!/usr/bin/env bash\nexit "${FAKE_CLIENT_RC:-0}"\n' > "$CLIENT_STUB"
+chmod +x "$CLIENT_STUB"
+run_client_deploy() {
+  : > "$DEPLOY_LOG"; : > "$KNOWN_BAD_FILE"
+  ( DECISIONS_LOG="$DEPLOY_LOG"; DEPLOY_CLIENT_SCRIPT="$CLIENT_STUB"
+    deploy_service client-blue aspirant-online-client-blue-1 "sha256:old" "sha256:new" )
+}
+FAKE_CLIENT_RC=0 run_client_deploy
+assert_eq "1" "$(grep -cF '"action":"deployed_blue_green"' "$DEPLOY_LOG")" "client exit 0 logs deployed_blue_green"
+assert_eq "0" "$(grep -c . "$KNOWN_BAD_FILE")" "client exit 0 marks nothing bad"
+FAKE_CLIENT_RC=3 run_client_deploy
+assert_eq "1" "$(grep -cF '"reason":"deploy_client_refused_state"' "$DEPLOY_LOG")" "client exit 3 logs deploy_client_refused_state"
+assert_eq "0" "$(grep -c . "$KNOWN_BAD_FILE")" "client exit 3 (a refused state) marks nothing bad"
+FAKE_CLIENT_RC=1 run_client_deploy
+assert_eq "1" "$(grep -cF '"action":"failed_blue_green"' "$DEPLOY_LOG")" "client exit 1 logs failed_blue_green"
+assert_eq "sha256:new" "$(cat "$KNOWN_BAD_FILE")" "client exit 1 marks the image bad"
+
 echo
 echo "Passed: $PASS  Failed: $FAIL"
 [[ "$FAIL" -eq 0 ]]
