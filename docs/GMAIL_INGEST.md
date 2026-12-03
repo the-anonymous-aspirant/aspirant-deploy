@@ -6,6 +6,9 @@ the mail without anything being pasted into a chat. This runbook grows with the
 epic: credentials (A1, this page), the pull (B1), the lake ingest (B2), the agent
 read path (C1).
 
+A WhatsApp chat export takes the same road into the lake, with a parser in
+place of the pull: `docs/WHATSAPP_INGEST.md` (system_3 #13303).
+
 ## What lives where
 
 | thing | where | mode | in git? |
