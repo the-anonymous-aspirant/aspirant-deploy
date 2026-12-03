@@ -39,7 +39,7 @@ cat > "$FAKE_BIN/docker" <<'SHIM'
 {
   echo "ARGV: $*"
   echo "CWD: $PWD"
-  for v in EXPLORER_API_RESTART LAKE_KEK_FILE_HOST LAKE_KEK_FINGERPRINT LAKE_KEK_HEX LAKE_KEK_FILE; do
+  for v in EXPLORER_API_RESTART LAKE_KEK_FILE_HOST LAKE_KEK_FINGERPRINT LAKE_KEK_HEX LAKE_KEK_FILE EXPLORER_DECRYPT; do
     echo "$v: ${!v:-}"
   done
   if flock -n "$FAKE_LOCK" true; then echo "LOCK: free"; else echo "LOCK: held"; fi
@@ -98,7 +98,7 @@ run_case() {
     FAKE_CALLS="$CALLS" FAKE_LOCK="$RUNTIME/explorer-api-decrypt.lock" FAKE_LOG="$LOG" \
     FAKE_CIDS=c1 \
     EXPLORER_API_RESTART=no LAKE_KEK_FILE_HOST=/dev/shm/lake_kek.x \
-    LAKE_KEK_FINGERPRINT=0123456789abcdef LAKE_KEK_HEX="$HEX" LAKE_KEK_FILE=/dev/fd/3 \
+    LAKE_KEK_FINGERPRINT=0123456789abcdef LAKE_KEK_HEX="$HEX" LAKE_KEK_FILE=/dev/fd/3 EXPLORER_DECRYPT=1 \
     PATH="$FAKE_BIN:$PATH" \
     "$@" bash "$script" >"$OUT" 2>&1 || RC=$?
 }
@@ -109,7 +109,7 @@ up_block() { awk '/^ARGV: compose --profile explorer up /{c=1} c{print} /^END$/{
 env_clean() {
   local b
   b="$(up_block)"
-  for v in EXPLORER_API_RESTART LAKE_KEK_FILE_HOST LAKE_KEK_FINGERPRINT LAKE_KEK_HEX LAKE_KEK_FILE; do
+  for v in EXPLORER_API_RESTART LAKE_KEK_FILE_HOST LAKE_KEK_FINGERPRINT LAKE_KEK_HEX LAKE_KEK_FILE EXPLORER_DECRYPT; do
     printf '%s\n' "$b" | grep -qx "$v: " || return 1
   done
 }
@@ -175,6 +175,18 @@ if diff -q "$SCRIPT" "$NO_UNSET" >/dev/null; then
 else
   run_case "$NO_UNSET" FAKE_STATE_c1='exited|3|no|on'
   check "negative control: a recreate without the env -u is caught (it sees the key's variables)" \
+    "$(! env_clean && echo yes || echo no)"
+fi
+
+# system_3 #12965: decrypt-on is EXPLORER_DECRYPT now, so a recovery that let
+# a caller's EXPLORER_DECRYPT through would recreate with decrypt on.
+NO_UNSET_DECRYPT="$TMPDIR_TEST/recover-no-unset-decrypt.sh"
+sed 's/ -u EXPLORER_DECRYPT / /' "$SCRIPT" > "$NO_UNSET_DECRYPT"
+if diff -q "$SCRIPT" "$NO_UNSET_DECRYPT" >/dev/null; then
+  check "negative control: the -u EXPLORER_DECRYPT cut matched something" no
+else
+  run_case "$NO_UNSET_DECRYPT" FAKE_STATE_c1='exited|3|no|on'
+  check "negative control: a recreate without -u EXPLORER_DECRYPT is caught" \
     "$(! env_clean && echo yes || echo no)"
 fi
 

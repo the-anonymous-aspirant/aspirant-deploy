@@ -187,8 +187,7 @@ With a `high` upload staged, the run needs the KEK. An upload is `high` if it
 went to `photos`, `finance` or `medical`, declares `high`, has no sensitivity,
 or names a bucket the runner does not know (`resolve_upload_sensitivity`
 always takes the stricter of the two). Type it in a
-subshell, the same way `docs/LAKE_SKELETON.md` gives `explorer-decrypt-up`, so
-it leaves no trace in your shell:
+subshell, so it leaves no trace in your shell:
 
 ```bash
 ( read -rs LAKE_KEK_HEX; export LAKE_KEK_HEX

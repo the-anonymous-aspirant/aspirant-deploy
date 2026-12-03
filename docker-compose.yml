@@ -891,20 +891,19 @@ services:
   explorer-api:
     logging: *default-logging
     image: ghcr.io/the-anonymous-aspirant/aspirant-explorer:latest
-    # `unless-stopped`, except the decrypt-on container (system_3 #12203,
-    # security c75726 on #12202): `explorer-decrypt-up` sets
-    # EXPLORER_API_RESTART=no on its one recreate. That container's key file
-    # is deleted once it is healthy, so dockerd could not restart it anyway
-    # (the bind source is gone). It stays exited instead, and a host-side
-    # unit recreates it with decrypt off. Every other recreate (a plain `up`,
-    # an auto-pull, the refused-key recovery) leaves the variable unset.
+    # `unless-stopped`, the decrypt-on container included (system_3 #12965,
+    # security c83183 on #13250): it restarts after a crash, a daemon
+    # restart or a reboot still decrypt-on but holding no key, and serves
+    # everything but encrypted objects until the operator runs
+    # `explorer-decrypt-up` again. The variable remains only for
+    # scripts/explorer-decrypt-off-recover.sh, which acts on policy `no`;
+    # nothing sets it now, so that unit is inert until it is retired.
     restart: ${EXPLORER_API_RESTART:-unless-stopped}
-    # What the host-side unit keys on, with the restart policy: `on` only
-    # when a key file is mounted, derived from the same variable as the
-    # mount below, so the label cannot say decrypt-on for a container that
-    # has no key. Empty on every plain recreate.
+    # `on` only when decrypt is on, derived from the same variable as
+    # LAKE_ENVELOPE_DECRYPT below, so the two cannot disagree. Empty on
+    # every plain recreate.
     labels:
-      aspirant.explorer.decrypt: ${LAKE_KEK_FILE_HOST:+on}
+      aspirant.explorer.decrypt: ${EXPLORER_DECRYPT:+on}
     # Opt-in: `docker compose --profile explorer up -d`. Until a host is
     # deliberately running the explorer, these two services are inert.
     profiles: ["explorer"]
@@ -926,47 +925,28 @@ services:
       LAKE_S3_STAGING_BUCKET: ${LAKE_S3_STAGING_BUCKET:-lake-skeleton-staging}
       LAKE_S3_STAGING_ACCESS_KEY_ID: ${EXPLORER_S3_STAGING_ACCESS_KEY:-}
       LAKE_S3_STAGING_SECRET_ACCESS_KEY: ${EXPLORER_S3_STAGING_SECRET_KEY:-}
-      # Decrypt-on-read for `sensitivity=high` objects (system_3 #10777; C1's
-      # read path, corpus/system_3_gmail_lake_read_path.md §1). On only when a
-      # key file was staged: `lake-skeleton.sh explorer-decrypt-up` stages the
-      # operator's KEK to a 0600 tmpfs file (`stage_real_kek`) and exports its
-      # path as LAKE_KEK_FILE_HOST for this one recreate. With nothing staged
-      # (any plain `up`, any auto-pull recreate), all three read empty and the
-      # service boots as before: decrypt off, encrypted objects refused.
-      # With decrypt on, the explorer loads the key at startup and refuses to
-      # boot without it (aspirant-explorer app/main.py, fail-closed).
+      # Decrypt-on-read for `sensitivity=high` objects (system_3 #10777;
+      # C1's read path, corpus/system_3_gmail_lake_read_path.md §1). On only
+      # when `lake-skeleton.sh explorer-decrypt-up` sets EXPLORER_DECRYPT for
+      # its one recreate; any plain `up` or auto-pull leaves it empty, and
+      # the service boots as before: decrypt off, encrypted objects refused.
       #
-      # Never LAKE_KEK_HEX here (security c64726/c64754 on system_3
-      # #8813/#8814): dockerd writes a container's environment to the
-      # unencrypted root disk, and `docker inspect` shows it to the docker
-      # group. Only the mount below carries the key. The fingerprint is a
-      # one-way hash and not secret; it makes a wrong key a refusal to boot.
-      LAKE_ENVELOPE_DECRYPT: ${LAKE_KEK_FILE_HOST:+1}
-      LAKE_KEK_FILE: ${LAKE_KEK_FILE_HOST:+/run/secrets/lake_kek}
+      # No key reaches this container through compose at all (system_3
+      # #12965, security c76709 on #12234). With decrypt on it starts with
+      # no key, and the verb pipes the key into `accept_key` inside it, which
+      # hands it over a socket on the tmpfs below. The explorer refuses to
+      # start with decrypt on if LAKE_KEK_HEX or LAKE_KEK_FILE is set or
+      # /run/secrets/lake_kek exists, so none of those may come back here,
+      # and no secret of any kind is mounted on this service. The
+      # fingerprint is a one-way hash and not secret: the explorer checks
+      # the key against it.
+      LAKE_ENVELOPE_DECRYPT: ${EXPLORER_DECRYPT:+1}
       LAKE_KEK_FINGERPRINT: ${LAKE_KEK_FINGERPRINT:-}
-    volumes:
-      # The staged key file, read-only; /dev/null when none is staged, which
-      # nothing reads because LAKE_KEK_FILE above is then empty. The verb
-      # deletes the host file once this service is healthy. The bind mount
-      # still holds the deleted file's inode, so the file stays readable
-      # inside this container until it stops; the key is not only in this
-      # process's memory. Taking the key on stdin instead (system_3 #12965)
-      # removes the file. A later restart of this container cannot read a
-      # key from disk; decrypt comes back only when the operator runs the
-      # verb again.
-      #
-      # Long syntax for `create_host_path: false`. The short form becomes a
-      # legacy bind, and on a restart after the file is deleted dockerd
-      # re-creates the missing path as an empty root-owned directory (seen on
-      # the #10777 rig). The restart still fails, but by a type mismatch. With
-      # this setting the restart fails because the file is absent, and
-      # nothing is created.
-      - type: bind
-        source: ${LAKE_KEK_FILE_HOST:-/dev/null}
-        target: /run/secrets/lake_kek
-        read_only: true
-        bind:
-          create_host_path: false
+    # The key socket's directory (system_3 #12965): a tmpfs of its own, so
+    # the socket is in no image layer and on no disk. The explorer refuses
+    # any other directory, and sets this one to 0700 itself as well.
+    tmpfs:
+      - /run/explorer-kek:mode=0700,size=65536,noexec,nosuid,nodev
     networks:
       # NOT `default` (system_3 #10353, the penpot pattern below): this has
       # no auth of its own ("No auth here on purpose" in nginx/explorer.conf —

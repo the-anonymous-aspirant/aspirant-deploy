@@ -253,7 +253,7 @@ check "not_moved_check: refuses only the default ROOT that is missing while the 
 check "the defaults: ROOT on /lake, the blocks on /data, the old tree on /scratch" \
   "/lake/lake-skeleton /data/lake-skeleton/garage-data 1 /scratch/lake-skeleton" "$(cat "$TMPDIR_TEST/def.out")"
 if grep -q '^  \*) placement_check || exit 1 ;;$' scripts/lake-skeleton.sh \
-   && [ "$(grep -n 'placement_check || exit 1' scripts/lake-skeleton.sh | cut -d: -f1)" -lt "$(grep -n '^if \[ "\${1:-}" != "seed" \]; then$' scripts/lake-skeleton.sh | cut -d: -f1)" ] \
+   && [ "$(grep -n 'placement_check || exit 1' scripts/lake-skeleton.sh | cut -d: -f1)" -lt "$(grep -n '^if \[ "\${1:-}" != "seed" \]' scripts/lake-skeleton.sh | cut -d: -f1)" ] \
    && [ "$(grep -n 'placement_check || exit 1' scripts/lake-skeleton.sh | cut -d: -f1)" -lt "$(grep -n '^promote_normal_only=0$' scripts/lake-skeleton.sh | cut -d: -f1)" ]; then
   ok "the dispatcher runs placement_check before the promotion lock and the KEK"
 else

@@ -21,7 +21,8 @@
 #   lake-skeleton.sh rotate-explorer-ro
 #                              give explorer_ro a new password (#11381)
 #   lake-skeleton.sh explorer-decrypt-up
-#                              recreate explorer-api with decrypt-on-read (#10777)
+#                              recreate explorer-api with decrypt-on-read and
+#                              type its key at the terminal (#10777, #12965)
 #   lake-skeleton.sh status    show containers, published ports, and disk use
 #   lake-skeleton.sh down      stop the stack, keep the scratch data
 #   lake-skeleton.sh destroy   stop the stack and delete every byte it owns,
@@ -1248,7 +1249,10 @@ fi
 # deliberate (its synthetic LAKE_KEK_HEX is tests-and-skeleton-only and must
 # keep reaching `compose`'s env interpolation unstaged). A no-op when
 # LAKE_KEK_HEX is unset.
-if [ "${1:-}" != "seed" ]; then
+# `explorer-decrypt-up` is the other exception (system_3 #12965): it reads
+# the key itself, at the terminal, and pipes it into the container, so it
+# stages no file; it refuses a key in the environment before anything runs.
+if [ "${1:-}" != "seed" ] && [ "${1:-}" != "explorer-decrypt-up" ]; then
   stage_real_kek
 fi
 
@@ -1454,85 +1458,129 @@ case "${1:-}" in
     ;;
 
   explorer-decrypt-up)
-    # Turn decrypt-on-read on for the deploy's explorer-api with the operator's
-    # KEK (system_3 #10777; security c64754 on #8814). `stage_real_kek`, called
-    # above for every verb but `seed`, has already written LAKE_KEK_HEX to a
-    # 0600 file on tmpfs, exported its path as LAKE_KEK_FILE_HOST, unset
-    # LAKE_KEK_HEX, and set the EXIT trap that deletes the file.
-    # docker-compose.yml's explorer-api reads only that path: decrypt on, the
-    # file mounted read-only, and no key in the container's environment.
-    if [ -z "${LAKE_KEK_FILE_HOST:-}" ]; then
-      echo "refusing: no key staged. Run it in a subshell, so the key leaves no trace" \
-           "in your terminal: ( read -rs LAKE_KEK_HEX; export LAKE_KEK_HEX;" \
-           "export LAKE_KEK_FINGERPRINT=<fingerprint>; $0 explorer-decrypt-up )" >&2
+    # Turn decrypt-on-read on for the deploy's explorer-api and hand it the
+    # operator's KEK (system_3 #12965; security c76709 on #12234). The key
+    # never sits in a file, an environment variable or an argv:
+    #   1. it is typed here, at a terminal, into an unexported variable;
+    #   2. it is checked against the ceremony fingerprint on a pipe;
+    #   3. explorer-api is recreated with decrypt on and NO key: it comes up
+    #      healthy, serving everything but encrypted objects;
+    #   4. the key is piped into `accept_key` inside the container, which
+    #      hands it over a container-private socket (aspirant-explorer's
+    #      app/key_intake.py);
+    #   5. it says "delivered" only when /health reads `loaded` with the
+    #      fingerprint's first 4 characters.
+    # The dispatcher above skips stage_real_kek for this verb, so no key file
+    # is staged, and the verb refuses a key in the environment outright.
+    for var in LAKE_KEK_HEX LAKE_KEK_FILE LAKE_KEK_FILE_HOST; do
+      if [ -n "${!var+set}" ]; then
+        echo "refusing: $var is set. This verb reads the key itself, at the" \
+             "terminal; it takes none from the environment. Unset it and run:" \
+             "LAKE_KEK_FINGERPRINT=<fingerprint> $0 explorer-decrypt-up" >&2
+        exit 1
+      fi
+    done
+    fpr="${LAKE_KEK_FINGERPRINT:-}"
+    fpr="${fpr,,}"
+    if ! [[ "$fpr" =~ ^[0-9a-f]{16}$ ]]; then
+      echo "refusing: LAKE_KEK_FINGERPRINT is not set to the ceremony fingerprint" \
+           "(sha256(KEK)[:16], 16 hex characters)" >&2
       exit 1
     fi
-    # Required, not optional: with the ceremony fingerprint, a mistyped or
-    # wrong key is a refusal to boot rather than a key that decrypts nothing.
-    if [ -z "${LAKE_KEK_FINGERPRINT:-}" ]; then
-      echo "refusing: LAKE_KEK_FINGERPRINT is not set (the ceremony fingerprint," \
-           "sha256(KEK)[:16])" >&2
+    export LAKE_KEK_FINGERPRINT="$fpr"
+    for tool in xxd sha256sum flock; do
+      if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "refusing: $tool is not installed; it checks the key against the" \
+             "fingerprint before explorer-api is touched" >&2
+        exit 1
+      fi
+    done
+    if [ ! -t 0 ]; then
+      echo "refusing: stdin is not a terminal. Type the key when asked; it is" \
+           "never taken from a pipe or a file." >&2
       exit 1
     fi
-    export LAKE_KEK_FINGERPRINT
+
+    # The key is held from here: no tracing, and unset on every way out.
+    set +x
+    _decrypt_hex=""
+    _decrypt_unset() { _decrypt_hex=""; unset _decrypt_hex; }
+    trap '_decrypt_unset' EXIT
+    trap '_decrypt_unset; exit 130' INT TERM
+    printf 'KEK (64 hex characters, grouped as written down; not echoed): ' >&2
+    IFS= read -rs _decrypt_hex || true
+    echo >&2
+    # The ceremony writes the key down as 16 groups of 4 (KEK_CEREMONY.md):
+    # the spaces between them go, and nothing else is forgiven.
+    _decrypt_hex="${_decrypt_hex//[[:space:]]/}"
+    if ! [[ "$_decrypt_hex" =~ ^[0-9a-fA-F]{64}$ ]]; then
+      _decrypt_unset
+      echo "refusing: the key is not 64 hex characters" >&2
+      exit 1
+    fi
+    # printf is a builtin: the key goes down the pipe, never into an argv.
+    got="$(printf '%s' "$_decrypt_hex" | xxd -r -p | sha256sum | cut -c1-16)"
+    if [ "$got" != "$fpr" ]; then
+      _decrypt_unset
+      echo "refusing: that key's fingerprint is $got, not $fpr. Nothing was changed." >&2
+      exit 1
+    fi
+
     # One writer of explorer-api at a time (system_3 #12203, security c75726
     # condition 3 on #12202): the host-side unit that brings an exited
-    # decrypt-on container back with decrypt off takes this same lock, so it
-    # never recreates the container under this verb's start or under the
-    # refused-key recovery below. Held until the verb exits. On the runtime
-    # tmpfs, beside the staged key, so a reboot leaves no stale lock.
+    # decrypt-on container back with decrypt off takes this same lock.
     lock_file="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/explorer-api-decrypt.lock"
     exec 8>"$lock_file"
     if ! flock -n 8; then
+      _decrypt_unset
       echo "refusing: $lock_file is held, so explorer-api is being brought back" \
            "with decrypt off right now. Run this verb again in a few minutes." >&2
       exit 1
     fi
-    # The deploy checkout's own compose run, as the operator's plain `up`, so
-    # its project name and override file apply. --wait returns once the
-    # service is healthy. uvicorn serves /health only after the startup hook
-    # loaded the key, so healthy means the key is in memory and the file may
-    # go. A wrong or unreadable key never reaches healthy.
-    #
-    # EXPLORER_API_RESTART=no on this one call, never exported (#12203): once
-    # the key file is deleted dockerd cannot restart this container anyway,
-    # so it stays exited, for the host-side unit to recreate with decrypt off
-    # (docker-compose.yml, explorer-api's `restart:`). The recovery below
-    # runs without it and gets `unless-stopped` back.
+
+    # Decrypt on, and no key: healthy means up and awaiting the key.
+    # EXPLORER_DECRYPT on this one call only, never exported. No
+    # EXPLORER_API_RESTART, not even a caller's: the compose default
+    # `unless-stopped` applies, so a crash, a daemon restart or a reboot
+    # brings explorer-api straight back decrypt-on and awaiting its key,
+    # holding none (security c83183 on system_3 #13250).
     deploy_dir="${ASPIRANT_DEPLOY_DIR:-$SRC_DIR}"
-    if ! (cd "$deploy_dir" && EXPLORER_API_RESTART=no docker compose --profile explorer up -d \
-          --wait --wait-timeout 180 --force-recreate --no-deps explorer-api); then
-      # A refused key must not leave the explorer down (system_3 #12202: a
-      # mistyped key stopped it for 18h, and every restart then failed on the
-      # deleted key file). Recover here, with decrypt off, under security's
-      # c75726 conditions: delete the key first, and recreate with neither
-      # LAKE_KEK_FILE_HOST nor LAKE_KEK_FINGERPRINT, so compose interpolates
-      # decrypt off and mounts /dev/null. The request still failed: exit 1.
-      # Nor EXPLORER_API_RESTART (#12203), should the caller's shell export
-      # it: the decrypt-off container restarts as `unless-stopped`.
-      echo "explorer-api did not become healthy with the key (a wrong key or" \
-           "fingerprint refuses to boot)." >&2
-      _cleanup_kek_file
-      if (cd "$deploy_dir" && env -u EXPLORER_API_RESTART -u LAKE_KEK_FILE_HOST -u LAKE_KEK_FINGERPRINT \
-            docker compose --profile explorer up -d --wait --wait-timeout 180 \
-            --force-recreate --no-deps explorer-api); then
-        echo "explorer-api is back up with decrypt off. Run this verb again with the right key." >&2
-      else
-        echo "explorer-api did not come back with decrypt off either. By hand:" \
-             "(cd $deploy_dir && docker compose --profile explorer up -d" \
-             "--force-recreate explorer-api)" >&2
-      fi
+    if ! (cd "$deploy_dir" && env -u EXPLORER_API_RESTART EXPLORER_DECRYPT=1 \
+          docker compose --profile explorer up -d --wait --wait-timeout 180 \
+          --force-recreate --no-deps explorer-api); then
+      _decrypt_unset
+      echo "explorer-api did not become healthy with decrypt on. Its key was not" \
+           "sent. Bring it back with decrypt off: (cd $deploy_dir && docker compose" \
+           "--profile explorer up -d --force-recreate explorer-api)" >&2
       exit 1
     fi
-    echo "explorer-api is up with decrypt-on-read. The staged key file is deleted on"
-    echo "the host; the mount keeps it readable inside explorer-api until it stops"
-    echo "(docs/LAKE_SKELETON.md). A recreate (a plain 'up', an"
-    echo "auto-pull) brings explorer-api back with decrypt off: run this verb again."
-    echo "A restart (a crash, a daemon restart, a reboot) leaves it stopped, because"
-    echo "the key file is gone. scripts/explorer-decrypt-off-recover.sh, if it is in"
-    echo "your crontab, brings it back with decrypt off within a few minutes, and adds"
-    echo "a line to ~/.local/state/aspirant/explorer-decrypt-off.log. Without it, by hand:"
-    echo "(cd $deploy_dir && docker compose --profile explorer up -d --force-recreate explorer-api)."
+
+    accept_rc=0
+    printf '%s' "$_decrypt_hex" |
+      (cd "$deploy_dir" && docker compose --profile explorer exec -T explorer-api accept_key) ||
+      accept_rc=$?
+    _decrypt_unset
+    if [ "$accept_rc" -ne 0 ]; then
+      echo "explorer-api refused the key (accept_key exit $accept_rc). It is up and" \
+           "serves everything but encrypted objects, which get a 503 until a key" \
+           "is delivered. Nothing was recreated; run this verb again." >&2
+      exit 1
+    fi
+
+    # Delivery is confirmed by the service's state, not by the exit code alone.
+    health="$(cd "$deploy_dir" && docker compose --profile explorer exec -T explorer-api \
+      python -c 'import json,urllib.request; d=json.load(urllib.request.urlopen("http://localhost:8000/health"))["decrypt"]; print(d.get("state",""), d.get("fingerprint_prefix",""))' \
+      2>/dev/null)" || health=""
+    if [ "$health" != "loaded ${fpr:0:4}" ]; then
+      echo "explorer-api did not confirm the key: /health reads '${health:-nothing}'," \
+           "expected 'loaded ${fpr:0:4}'. Run this verb again." >&2
+      exit 1
+    fi
+    echo "delivered: explorer-api decrypts with the key ${fpr:0:4}…; it holds it in"
+    echo "memory only. A crash, a daemon restart or a reboot brings explorer-api back"
+    echo "awaiting its key: it serves everything but encrypted objects, which get a"
+    echo "503. Run this verb again to recover. A plain recreate (an 'up', an"
+    echo "auto-pull) brings it back with decrypt off; run this verb again for that too."
     ;;
 
   status)
