@@ -446,6 +446,63 @@ check "rendered, EXPLORER_API_RESTART=no alone: the label and decrypt stay empty
 check "rendered, a stray LAKE_KEK_FILE_HOST: no longer turns decrypt on or mounts it (got $OLD)" \
   "$([ "$OLD" = "unless-stopped|||0|/run/explorer-kek" ] && echo yes || echo no)"
 
+# --- the healthcheck: the state word, and nothing else (system_3 #13259) ------
+# system_3's health row reads explorer-api's decrypt state from
+# `.State.Health.Log` (security c83231 on #13259), so the compose healthcheck
+# must print exactly `off`, `awaiting_key` or `loaded`, never the fingerprint
+# prefix, and stay healthy only on a 200. The real command runs here against
+# a local /health that also carries a prefix.
+healthcheck_cases() {
+  python3 - docker-compose.yml <<'EOF'
+import json, subprocess, sys, threading, yaml
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+test = yaml.safe_load(open(sys.argv[1]))["services"]["explorer-api"]["healthcheck"]["test"]
+assert test[:3] == ["CMD", "python", "-c"], test
+code = test[3]
+URL = "http://localhost:8000/health"
+if code.count(URL) != 1:
+    print("NOURL")
+    sys.exit(0)
+BODY = {}
+
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        status, body = BODY["v"]
+        raw = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(raw)
+    def log_message(self, *a):
+        pass
+
+srv = HTTPServer(("127.0.0.1", 0), H)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+local = code.replace(URL, f"http://127.0.0.1:{srv.server_port}/health")
+cases = [
+    ("loaded", 200, {"status": "ok", "decrypt": {"state": "loaded", "fingerprint_prefix": "630d"}}),
+    ("awaiting", 200, {"status": "ok", "decrypt": {"state": "awaiting_key"}}),
+    ("off", 200, {"status": "ok", "decrypt": {"state": "off"}}),
+    ("bogus", 200, {"status": "ok", "decrypt": {"state": "loaded 630d"}}),
+    ("olderimage", 200, {"status": "ok"}),
+]
+for name, status, body in cases:
+    BODY["v"] = (status, body)
+    r = subprocess.run([sys.executable, "-c", local], capture_output=True, text=True, timeout=20)
+    print(f"{name}|{r.returncode}|{r.stdout!r}")
+EOF
+}
+HC="$(healthcheck_cases 2>&1 || true)"
+hc() { printf '%s\n' "$HC" | grep -qxF "$1" && echo yes || echo no; }
+check "healthcheck names /health once" "$(printf '%s\n' "$HC" | grep -qx NOURL && echo no || echo yes)"
+check "healthcheck, loaded: prints 'loaded' only, no prefix, healthy" "$(hc "loaded|0|'loaded\\n'")"
+check "healthcheck, awaiting_key: prints 'awaiting_key', healthy" "$(hc "awaiting|0|'awaiting_key\\n'")"
+check "healthcheck, off: prints 'off', healthy" "$(hc "off|0|'off\\n'")"
+check "healthcheck, an unknown state: prints nothing" "$(hc "bogus|0|'\\n'")"
+check "healthcheck, an image without the decrypt block: prints nothing, healthy" "$(hc "olderimage|0|'\\n'")"
+check "the healthcheck never prints the fingerprint prefix" "$(printf '%s\n' "$HC" | grep -q 630d && echo no || echo yes)"
+
 # No core files from explorer-api (system_3 #12387): with decrypt on, a core
 # dump would hold the key. Read from the source, because `config --format json`
 # renders `core: 0` as `{}`.

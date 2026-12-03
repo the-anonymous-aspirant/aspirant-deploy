@@ -958,8 +958,14 @@ services:
       # this service itself — see that network's own comment below.
       - explorer_api
       - lake
+    # Healthy on a 200 from /health, as before. It also prints the decrypt
+    # state, one of `off`, `awaiting_key` or `loaded` and nothing else (no
+    # fingerprint prefix), so dockerd keeps it in `.State.Health.Log` and
+    # system_3's health row reads it with `docker inspect --format`, without
+    # running anything new in this container (system_3 #13259, security
+    # c83231). This overrides the image's own HEALTHCHECK.
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/health').status==200 else 1)"]
+      test: ["CMD", "python", "-c", "import json,sys,urllib.request; r=urllib.request.urlopen('http://localhost:8000/health'); d=json.load(r).get('decrypt'); s=d.get('state') if isinstance(d, dict) else None; print(s if s in ('off','awaiting_key','loaded') else ''); sys.exit(0 if r.status==200 else 1)"]
       interval: 30s
       timeout: 5s
       retries: 3
