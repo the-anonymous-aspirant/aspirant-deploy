@@ -18,7 +18,9 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 TMPDIR_TEST="$(mktemp -d)"
-trap 'rm -rf "$TMPDIR_TEST"' EXIT
+# chmod first: the unreadable-target cases make directories this user cannot
+# open, and rm -rf cannot clear those.
+trap 'chmod -R u+rwx "$TMPDIR_TEST" 2>/dev/null; rm -rf "$TMPDIR_TEST"' EXIT
 TMPDIR_TEST="$(realpath "$TMPDIR_TEST")"
 
 PASS=0
@@ -197,6 +199,54 @@ refused_clean "move the blocks into the old tree"
 run move LAKE_SKELETON_MOVE_FROM="$OLD" LAKE_SKELETON_ROOT="$NEW" LAKE_SKELETON_DATA_DIR="$NEW/blocks"
 refused_clean "move the blocks inside ROOT but not at garage/data"
 
+# A target this user cannot read is never missing or empty (system_3 #13118).
+# Two ways it used to pass with data in it: a directory this user cannot open
+# (find printed nothing), and a directory behind one this user cannot search
+# ([ -e ] was false, so it read as missing).
+rm -rf "$TMPDIR_TEST/lake" "$TMPDIR_TEST/data"
+mkdir -p "$DATA" && echo stray > "$DATA/stray" && chmod 000 "$DATA"
+run move LAKE_SKELETON_MOVE_FROM="$OLD" LAKE_SKELETON_ROOT="$NEW" LAKE_SKELETON_DATA_DIR="$DATA"
+chmod 700 "$DATA"
+refused_clean "move into a DATA_DIR this user cannot open, that holds something"
+if grep -q "$DATA cannot be read" "$TMPDIR_TEST/out.log"; then
+  ok "unopenable DATA_DIR: says it cannot be read"
+else
+  bad "unopenable DATA_DIR: $(cat "$TMPDIR_TEST/out.log")"
+fi
+# A fresh ROOT, so this case stands on its own even where the one above went
+# on to copy into it.
+rm -rf "$TMPDIR_TEST/lake"
+chmod 000 "$(dirname "$DATA")"
+run move LAKE_SKELETON_MOVE_FROM="$OLD" LAKE_SKELETON_ROOT="$NEW" LAKE_SKELETON_DATA_DIR="$DATA"
+chmod 700 "$(dirname "$DATA")"
+refused_clean "move into a DATA_DIR behind a directory this user cannot search"
+if grep -q "$DATA cannot be read" "$TMPDIR_TEST/out.log"; then
+  ok "unsearchable parent: says it cannot be read"
+else
+  bad "unsearchable parent: $(cat "$TMPDIR_TEST/out.log")"
+fi
+# Control: the check as it was before #13118 reads both of those as missing
+# or empty, so the two cases above can tell the fix from its absence.
+(
+  export ASPIRANT_LAKE_SKELETON_LIB=1
+  # shellcheck disable=SC1091
+  LAKE_SKELETON_ROOT="$NEW" source ./scripts/lake-skeleton.sh
+  before_13118() {
+    [ -e "$1" ] || return 0
+    [ -d "$1" ] && [ -z "$(find "$1" -mindepth 1 -print -quit 2>/dev/null)" ]
+  }
+  for lock in "$DATA" "$(dirname "$DATA")"; do
+    chmod 000 "$lock"
+    was=0; before_13118 "$DATA" || was=$?
+    now=0; missing_or_empty "$DATA" 2>/dev/null || now=$?
+    chmod 700 "$lock"
+    echo "was=$was now=$now"
+  done
+) > "$TMPDIR_TEST/moe.out" 2>&1
+check "control: before #13118 both read as missing or empty (0); now both are unreadable (2)" \
+  "was=0 now=2 was=0 now=2 " "$(tr '\n' ' ' < "$TMPDIR_TEST/moe.out")"
+rm -rf "$TMPDIR_TEST/data"
+
 # --- 5. data_dir_check ------------------------------------------------------------
 (
   export ASPIRANT_LAKE_SKELETON_LIB=1
@@ -211,6 +261,36 @@ refused_clean "move the blocks inside ROOT but not at garage/data"
 want="$NEW/garage/data=0 /data/lake-skeleton/garage-data=0 /data/lake-skeleton=0 /data=1 /=1 /lake=1 $NEW=1 $TMPDIR_TEST/lake=1 $NEW/garage=1 $NEW/blocks=1 $NEW/garage/data/x=1 "
 check "data_dir_check: ROOT/garage/data and a named directory pass; shallow, ROOT, above or inside ROOT refused" \
   "$want" "$(tr '\n' ' ' < "$TMPDIR_TEST/ddc.out")"
+# The depth guard on its own (system_3 #13118). /data, / and /lake above can be
+# mount points, and then the mount-point guard refuses them first, so the
+# depth guard could be removed with every case still green. A one-level path
+# that does not exist is no mount point, sits outside ROOT, and is refused by
+# the depth guard alone.
+SHALLOW=/lake-skeleton-move-unit-shallow
+if [ -e "$SHALLOW" ]; then
+  bad "depth guard: $SHALLOW exists on this host, so it cannot isolate the guard"
+else
+  rc=0
+  ( export ASPIRANT_LAKE_SKELETON_LIB=1
+    # shellcheck disable=SC1091
+    LAKE_SKELETON_ROOT="$NEW" source ./scripts/lake-skeleton.sh
+    data_dir_check "$NEW" "$SHALLOW" ) 2>"$TMPDIR_TEST/shallow.err" || rc=$?
+  check "data_dir_check: a one-level directory that is no mount point is refused" "1" "$rc"
+  if grep -q 'too near the filesystem root' "$TMPDIR_TEST/shallow.err"; then
+    ok "data_dir_check: the depth guard is what refuses it"
+  else
+    bad "data_dir_check: refused for another reason: $(cat "$TMPDIR_TEST/shallow.err")"
+  fi
+  # Control: a copy of the script with the guard cut accepts the same path.
+  sed 's/^  if \[ "\$depth" -lt 2 \]; then$/  if false; then/' scripts/lake-skeleton.sh > "$TMPDIR_TEST/no-depth.sh"
+  check "control: the copy has the depth guard cut" "1" "$(grep -c '^  if false; then$' "$TMPDIR_TEST/no-depth.sh" || true)"
+  rc=0
+  ( export ASPIRANT_LAKE_SKELETON_LIB=1
+    # shellcheck disable=SC1090
+    LAKE_SKELETON_ROOT="$NEW" source "$TMPDIR_TEST/no-depth.sh"
+    data_dir_check "$NEW" "$SHALLOW" ) 2>/dev/null || rc=$?
+  check "control: without the depth guard the one-level path passes" "0" "$rc"
+fi
 # A mount point is refused: / is one on every host, and is too shallow anyway,
 # so ask with a fake mountpoint that calls the directory a mount.
 mkdir -p "$TMPDIR_TEST/mnt/blocks"

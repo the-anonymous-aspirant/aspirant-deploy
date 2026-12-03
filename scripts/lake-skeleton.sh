@@ -1082,17 +1082,33 @@ tree_bytes() {
   sudo find "$1" -type f ! -path "$1/$MOVE_MARKER" -printf '%s\n' | awk '{ t += $1 } END { print t + 0 }'
 }
 
-# 0 when $1 does not exist or is an empty directory.
+# 0 when $1 does not exist or is an empty directory, 1 when it holds
+# something, 2 when this user cannot read enough of it to tell (system_3
+# #13118). An unreadable target is never "missing" or "empty": `[ -e ]` is
+# false for a path behind a directory this user cannot search, and a `find`
+# that cannot open the directory prints nothing. Read that way, a target
+# that holds data passes as empty, the copy lands on top of it, and only the
+# compare in step 6 notices, after the stack is down. Not sudo: the move's
+# refusals all come before any sudo or docker call.
 missing_or_empty() {
-  [ -e "$1" ] || return 0
-  [ -d "$1" ] && [ -z "$(find "$1" -mindepth 1 -print -quit 2>/dev/null)" ]
+  local err first
+  if [ ! -e "$1" ]; then
+    err="$(LC_ALL=C stat -- "$1" 2>&1 >/dev/null)" || true
+    case "$err" in
+      *"No such file or directory"*) return 0 ;;
+    esac
+    return 2
+  fi
+  [ -d "$1" ] || return 1
+  first="$(find "$1" -mindepth 1 -print -quit)" || return 2
+  [ -z "$first" ]
 }
 
 # Called as `move_lake || exit 1`, where bash ignores set -e, so every step
 # that can fail checks its own status: a failed copy or env rewrite must never
 # fall through to the start.
 move_lake() {
-  local from root data split=0 lock target running data_manifest
+  local from root data split=0 lock target rc running data_manifest
   local old_manifest new_manifest old_bytes new_bytes data_bytes old_files new_files
   from="$(realpath -m -- "${LAKE_SKELETON_MOVE_FROM:-$OLD_ROOT}")"
   root="$(realpath -m -- "$ROOT")"
@@ -1115,11 +1131,21 @@ move_lake() {
   esac
   data_dir_check "$root" "$data" || return 1
   for target in "$root" "$data"; do
-    if ! missing_or_empty "$target"; then
-      echo "refusing: $target already holds something; the move copies only into" \
-           "a missing or empty directory, so nothing was stopped or copied" >&2
-      return 1
-    fi
+    rc=0
+    missing_or_empty "$target" || rc=$?
+    case "$rc" in
+      0) ;;
+      1)
+        echo "refusing: $target already holds something; the move copies only into" \
+             "a missing or empty directory, so nothing was stopped or copied" >&2
+        return 1
+        ;;
+      *)
+        echo "refusing: $target cannot be read, so it cannot be shown missing or empty;" \
+             "nothing was stopped or copied" >&2
+        return 1
+        ;;
+    esac
   done
 
   # 2. The promotion lock, as `promote` takes it.
