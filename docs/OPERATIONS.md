@@ -56,7 +56,7 @@ Install on the cell:
 
 ```bash
 sudo install -d -o aspirant -g aspirant /var/log/aspirant-auto-pull /var/lib/aspirant-auto-pull
-( crontab -l 2>/dev/null; echo '*/5 * * * * /home/aspirant/aspirant-deploy/scripts/auto-pull.sh >> /var/log/aspirant-auto-pull/cron.log 2>&1' ) | crontab -
+( crontab -l 2>/dev/null | grep -vF '/home/aspirant/aspirant-deploy/scripts/auto-pull.sh'; echo '*/5 * * * * /home/aspirant/aspirant-deploy/scripts/auto-pull.sh >> /var/log/aspirant-auto-pull/cron.log 2>&1' ) | crontab -
 ```
 
 #### Deploy gates
@@ -474,7 +474,7 @@ install -d -m 0700 -o aspirant -g aspirant /data/aspirant/import-failures
 
 # 2. The backstop cron and its log directory.
 sudo install -d -o aspirant -g aspirant /var/log/aspirant-import-failures
-( crontab -l 2>/dev/null; echo '17 * * * * /home/aspirant/aspirant-deploy/scripts/import-failures-backstop.sh >> /var/log/aspirant-import-failures/backstop.log 2>&1' ) | crontab -
+( crontab -l 2>/dev/null | grep -vF '/home/aspirant/aspirant-deploy/scripts/import-failures-backstop.sh'; echo '17 * * * * /home/aspirant/aspirant-deploy/scripts/import-failures-backstop.sh >> /var/log/aspirant-import-failures/backstop.log 2>&1' ) | crontab -
 
 # 3. Merge the PR. auto-pull applies it at server's next image change, or now:
 cd ~/aspirant-deploy && git pull --ff-only && docker compose up -d server

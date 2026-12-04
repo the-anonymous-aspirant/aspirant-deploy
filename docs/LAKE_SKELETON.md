@@ -508,10 +508,12 @@ Install, as the `aspirant` user (an operator step, once):
 
 ```bash
 mkdir -p ~/.local/state/aspirant
-( crontab -l 2>/dev/null; echo '* * * * * /home/aspirant/aspirant-deploy/scripts/explorer-decrypt-off-recover.sh >> /home/aspirant/.local/state/aspirant/explorer-decrypt-off-recover.cron.log 2>&1' ) | crontab -
+( crontab -l 2>/dev/null | grep -vF '/home/aspirant/aspirant-deploy/scripts/explorer-decrypt-off-recover.sh'; echo '* * * * * /home/aspirant/aspirant-deploy/scripts/explorer-decrypt-off-recover.sh >> /home/aspirant/.local/state/aspirant/explorer-decrypt-off-recover.cron.log 2>&1' ) | crontab -
 ```
 
-Check: `crontab -l | grep explorer-decrypt-off-recover` shows the line. An
+Check: `crontab -l | grep -c explorer-decrypt-off-recover` prints `1`. The
+install drops any copy already there before adding the line, so running it
+again leaves one line, not two (system_3 #13272). An
 idle tick prints nothing, so the cron log stays empty until a recovery or an
 error.
 
