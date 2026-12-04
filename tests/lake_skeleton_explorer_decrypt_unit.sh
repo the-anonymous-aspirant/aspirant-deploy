@@ -1,17 +1,22 @@
 #!/usr/bin/env bash
 #
-# `lake-skeleton.sh explorer-decrypt-up` and explorer-api's key wiring
-# (system_3 #10777; security c64754 on #8814).
+# `lake-skeleton.sh explorer-decrypt-up` and explorer-api's decrypt wiring
+# (system_3 #12965, B1; security c76709 on #12234).
 #
-# The verb turns decrypt-on-read on for the deploy's explorer-api. The key must
-# reach the container only as a 0600 tmpfs file mounted read-only and named by
-# LAKE_KEK_FILE, never as LAKE_KEK_HEX in its environment: dockerd writes a
-# container's environment to the unencrypted root disk.
+# The verb reads the KEK at a terminal, checks it against the ceremony
+# fingerprint, recreates explorer-api with decrypt on, no key and the default
+# restart policy (so a crash restarts it awaiting its key), pipes the
+# key into `accept_key` inside the container, and says "delivered" only when
+# the service's /health reads `loaded`. No key reaches the container through
+# compose: no file, no environment variable, no argv.
 #
 # No real container starts. A fake `docker`, first on PATH, records for each
-# `docker compose` call: its argv, its working directory, whether LAKE_KEK_HEX
-# was still in its environment, and the staged file's path, mode and contents
-# at that moment. The static half reads docker-compose.yml itself.
+# call its argv, its working directory, the decrypt variables in its
+# environment, whether the verb's lock is held, and, for `accept_key`, what
+# arrived on its stdin. The verb runs under `script`, so its stdin is a real
+# terminal and the key is typed, as an operator types it. The static half
+# reads docker-compose.yml, and the rendered half runs the real
+# `docker compose config`.
 #
 # Usage: ./tests/lake_skeleton_explorer_decrypt_unit.sh
 
@@ -19,8 +24,6 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 TMPDIR_TEST="$(mktemp -d)"
-# The staging refuses a runtime dir that is not tmpfs (#10492), so the test
-# stages under /dev/shm, as a deploy does under /run/user/<uid>.
 RUNTIME_DIR="$(mktemp -d -p /dev/shm lake-explorer-decrypt-unit.XXXXXX)"
 trap 'rm -rf "$TMPDIR_TEST" "$RUNTIME_DIR"' EXIT
 
@@ -30,41 +33,47 @@ mkdir -p "$FAKE_BIN" "$DEPLOY_DIR"
 
 cat > "$FAKE_BIN/docker" <<'SHIM'
 #!/usr/bin/env bash
-# DOCKER_FAKE_RCS="1 0" gives each call in turn its own exit code.
+# DOCKER_FAKE_RCS="0 1" gives each call in turn its own exit code.
+# FAKE_HEALTH: what the /health exec prints (state and fingerprint prefix).
 n=$(( $(cat "$DOCKER_FAKE_LOG.n" 2>/dev/null || echo 0) + 1 ))
 echo "$n" > "$DOCKER_FAKE_LOG.n"
+stdin=""
+case "$*" in
+  *" accept_key") stdin="$(cat)" ;;
+esac
 {
   echo "CALL: $n"
-  echo "STAGED: $(find "$XDG_RUNTIME_DIR" -name 'lake_kek.*' | wc -l)"
   echo "ARGV: $*"
   echo "CWD: $PWD"
-  if [[ -n "${LAKE_KEK_HEX:-}" ]]; then echo "HEX: SET"; else echo "HEX: unset"; fi
-  echo "FILE_HOST: ${LAKE_KEK_FILE_HOST:-}"
-  echo "FINGERPRINT: ${LAKE_KEK_FINGERPRINT:-}"
-  echo "RESTART: ${EXPLORER_API_RESTART:-}"
-  # A new open of the lock file conflicts with the verb's flock, if it holds it.
+  for v in LAKE_KEK_HEX LAKE_KEK_FILE LAKE_KEK_FILE_HOST EXPLORER_DECRYPT EXPLORER_API_RESTART LAKE_KEK_FINGERPRINT; do
+    echo "$v: ${!v:-}"
+  done
   if flock -n "$XDG_RUNTIME_DIR/explorer-api-decrypt.lock" true; then
     echo "LOCK: free"
   else
     echo "LOCK: held"
   fi
-  if [[ -n "${LAKE_KEK_FILE_HOST:-}" && -f "$LAKE_KEK_FILE_HOST" ]]; then
-    echo "FILE_MODE: $(stat -c %a "$LAKE_KEK_FILE_HOST")"
-    echo "FILE_BODY: $(cat "$LAKE_KEK_FILE_HOST")"
-  else
-    echo "FILE_MODE: missing"
-  fi
+  case "$*" in *" accept_key") echo "STDIN: $stdin" ;; esac
+  echo "END"
 } >> "$DOCKER_FAKE_LOG"
+case "$*" in
+  *" python -c "*) printf '%s\n' "${FAKE_HEALTH-loaded 630d}" ;;
+esac
 if [[ -n "${DOCKER_FAKE_RCS:-}" ]]; then
   rc="$(echo "$DOCKER_FAKE_RCS" | cut -d' ' -f"$n")"
   exit "${rc:-0}"
 fi
-exit "${DOCKER_FAKE_RC:-0}"
+exit 0
 SHIM
 chmod +x "$FAKE_BIN/docker"
 
-HEX="feedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedface"
-FPR="0123456789abcdef"
+# A key and its ceremony fingerprint, sha256(KEK)[:16], computed by Python's
+# hashlib rather than by the verb's own pipe: bytes 0..31, the same test key
+# aspirant-explorer's tests/test_key_intake.py uses.
+HEX="000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+FPR="$(python3 -c 'import hashlib; print(hashlib.sha256(bytes(range(32))).hexdigest()[:16])')"
+[ "$FPR" = 630dcd2966c43366 ] || { echo "test key fingerprint is $FPR"; exit 1; }
+OTHER_HEX="ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"
 LOG="$TMPDIR_TEST/docker.log"
 OUT="$TMPDIR_TEST/out.log"
 
@@ -79,185 +88,254 @@ check() {
   fi
 }
 has() { grep -qF -- "$2" "$1" && echo yes || echo no; }
+calls() { grep -c '^CALL: ' "$LOG" || true; }
+# call_block <n>: the fake docker's record of call n.
+call_block() { awk -v n="$1" '$0=="CALL: "n{c=1} c{print} c&&/^END$/{exit}' "$LOG"; }
+no_key_in_output() { grep -qiF "$HEX" "$OUT" && echo no || echo yes; }
+no_key_in_argv() { grep '^ARGV: ' "$LOG" | grep -qiF "$HEX" && echo no || echo yes; }
 
-# run_verb <script> [VAR=value ...]: runs the verb with a fake docker; sets RC.
+# run_verb <script> <typed> [VAR=value ...]: runs the verb at a terminal,
+# types <typed> once it asks for the key (nothing, if empty), and sets RC.
 run_verb() {
-  local script="$1"
-  shift
-  : > "$LOG"
-  rm -f "$LOG.n"
+  local script="$1" typed="$2"
+  shift 2
+  : > "$LOG"; rm -f "$LOG.n"; : > "$OUT"
   RC=0
-  env -u LAKE_KEK_HEX -u LAKE_KEK_FINGERPRINT -u LAKE_KEK_FILE_HOST -u EXPLORER_API_RESTART \
-    LAKE_SKELETON_ROOT="$TMPDIR_TEST/root" \
-    XDG_RUNTIME_DIR="$RUNTIME_DIR" \
-    ASPIRANT_DEPLOY_DIR="$DEPLOY_DIR" \
-    DOCKER_FAKE_LOG="$LOG" \
-    PATH="$FAKE_BIN:$PATH" \
-    "$@" bash "$script" explorer-decrypt-up >"$OUT" 2>&1 || RC=$?
+  {
+    if [ -n "$typed" ]; then
+      for _ in $(seq 1 200); do
+        grep -q 'not echoed' "$OUT" 2>/dev/null && break
+        sleep 0.05
+      done
+      printf '%s\n' "$typed"
+    fi
+  } | env -u LAKE_KEK_HEX -u LAKE_KEK_FILE -u LAKE_KEK_FILE_HOST -u LAKE_KEK_FINGERPRINT \
+      -u EXPLORER_DECRYPT -u EXPLORER_API_RESTART \
+      SHELL=/bin/bash \
+      LAKE_SKELETON_ROOT="$TMPDIR_TEST/root" \
+      XDG_RUNTIME_DIR="$RUNTIME_DIR" \
+      ASPIRANT_DEPLOY_DIR="$DEPLOY_DIR" \
+      DOCKER_FAKE_LOG="$LOG" \
+      PATH="$FAKE_BIN:$PATH" \
+      "$@" script -qefc "bash $script explorer-decrypt-up" /dev/null >"$OUT" 2>&1 || RC=$?
 }
-# Key files only: the verb's lock file (#12203) sits in the same runtime dir.
-staged_files() { find "$RUNTIME_DIR" -mindepth 1 -name 'lake_kek.*' | wc -l; }
 
-# --- refusals: no key, or a key without its fingerprint ----------------------
+# --- delivered -------------------------------------------------------------
 
-run_verb ./scripts/lake-skeleton.sh
-check "no key: refuses (exit 1)" "$([ "$RC" = 1 ] && echo yes || echo no)"
-check "no key: docker is never called" "$([ ! -s "$LOG" ] && echo yes || echo no)"
-check "no key: says how to supply one without echoing it" "$(has "$OUT" "read -rs LAKE_KEK_HEX")"
+run_verb ./scripts/lake-skeleton.sh "$HEX" LAKE_KEK_FINGERPRINT="$FPR"
+check "delivered: exit 0" "$([ "$RC" = 0 ] && echo yes || echo no)"
+check "delivered: says so, with the fingerprint's first 4 characters" "$(has "$OUT" "delivered: explorer-api decrypts with the key 630d")"
+check "delivered: three docker calls (recreate, accept_key, health)" "$([ "$(calls)" = 3 ] && echo yes || echo no)"
+up="$(call_block 1)"
+check "call 1 recreates explorer-api, waiting on its health" \
+  "$(printf '%s\n' "$up" | grep -qx 'ARGV: compose --profile explorer up -d --wait --wait-timeout 180 --force-recreate --no-deps explorer-api' && echo yes || echo no)"
+check "the recreate runs from the deploy checkout" "$(printf '%s\n' "$up" | grep -qxF "CWD: $DEPLOY_DIR" && echo yes || echo no)"
+# security c83183 on system_3 #13250: no restart override, so the compose
+# default `unless-stopped` applies and a crash restarts it awaiting its key.
+check "the recreate has EXPLORER_DECRYPT=1 and no EXPLORER_API_RESTART" \
+  "$(printf '%s\n' "$up" | grep -qx 'EXPLORER_DECRYPT: 1' && printf '%s\n' "$up" | grep -qx 'EXPLORER_API_RESTART: ' && echo yes || echo no)"
+check "the recreate's environment carries no key and no key file" \
+  "$(printf '%s\n' "$up" | grep -qE '^LAKE_KEK_(HEX|FILE|FILE_HOST): .' && echo no || echo yes)"
+check "the recreate passes the fingerprint, lower-cased and checked" "$(printf '%s\n' "$up" | grep -qx "LAKE_KEK_FINGERPRINT: $FPR" && echo yes || echo no)"
+check "the recreate runs under the verb's lock" "$(printf '%s\n' "$up" | grep -qx 'LOCK: held' && echo yes || echo no)"
+acc="$(call_block 2)"
+check "call 2 is accept_key inside explorer-api, with no tty" \
+  "$(printf '%s\n' "$acc" | grep -qx 'ARGV: compose --profile explorer exec -T explorer-api accept_key' && echo yes || echo no)"
+check "accept_key receives the typed key on its stdin" "$(printf '%s\n' "$acc" | grep -qxF "STDIN: $HEX" && echo yes || echo no)"
+check "accept_key's environment has no EXPLORER_DECRYPT or restart override (never exported)" \
+  "$(printf '%s\n' "$acc" | grep -qx 'EXPLORER_DECRYPT: ' && printf '%s\n' "$acc" | grep -qx 'EXPLORER_API_RESTART: ' && echo yes || echo no)"
+check "call 3 reads /health inside explorer-api" "$(call_block 3 | grep -q '^ARGV: compose --profile explorer exec -T explorer-api python -c ' && echo yes || echo no)"
+check "the key is in no docker argv" "$(no_key_in_argv)"
+check "the key is not in the output (it is not echoed as typed)" "$(no_key_in_output)"
+check "nothing is staged in the runtime dir but the lock" \
+  "$([ "$(find "$RUNTIME_DIR" -mindepth 1 ! -name explorer-api-decrypt.lock | wc -l)" = 0 ] && echo yes || echo no)"
 
-run_verb ./scripts/lake-skeleton.sh LAKE_KEK_HEX="$HEX"
-check "no fingerprint: refuses (exit 1)" "$([ "$RC" = 1 ] && echo yes || echo no)"
-check "no fingerprint: docker is never called" "$([ ! -s "$LOG" ] && echo yes || echo no)"
-check "no fingerprint: the staged file is deleted on the refusal" "$([ "$(staged_files)" = 0 ] && echo yes || echo no)"
+# A caller's shell that exports EXPLORER_API_RESTART=no must not reach it.
+run_verb ./scripts/lake-skeleton.sh "$HEX" LAKE_KEK_FINGERPRINT="$FPR" EXPLORER_API_RESTART=no
+check "EXPLORER_API_RESTART=no exported by the caller: delivered" "$([ "$RC" = 0 ] && echo yes || echo no)"
+check "EXPLORER_API_RESTART=no exported by the caller: the recreate still has none" \
+  "$(call_block 1 | grep -qx 'EXPLORER_API_RESTART: ' && echo yes || echo no)"
 
-# --- the path that brings it up ----------------------------------------------
+# An upper-case fingerprint and key are the same key.
+run_verb ./scripts/lake-skeleton.sh "${HEX^^}" LAKE_KEK_FINGERPRINT="${FPR^^}"
+check "upper-case key and fingerprint: delivered" "$([ "$RC" = 0 ] && echo yes || echo no)"
 
-run_verb ./scripts/lake-skeleton.sh LAKE_KEK_HEX="$HEX" LAKE_KEK_FINGERPRINT="$FPR"
-check "with key and fingerprint: exit 0" "$([ "$RC" = 0 ] && echo yes || echo no)"
-check "one docker call" "$([ "$(grep -c '^ARGV:' "$LOG")" = 1 ] && echo yes || echo no)"
-check "the closing message says a restart leaves it stopped, and how to bring it back" \
-  "$(has "$OUT" "A restart (a crash, a daemon restart, a reboot) leaves it stopped")"
-check "it recreates explorer-api alone and waits for it to be healthy" \
-  "$(has "$LOG" "ARGV: compose --profile explorer up -d --wait --wait-timeout 180 --force-recreate --no-deps explorer-api")"
-check "it runs from the deploy checkout" "$(has "$LOG" "CWD: $DEPLOY_DIR")"
-check "LAKE_KEK_HEX is not in docker's environment" "$(has "$LOG" "HEX: unset")"
-check "the key is not in docker's argv" "$(grep '^ARGV:' "$LOG" | grep -qF "$HEX" && echo no || echo yes)"
-check "the fingerprint reaches compose" "$(has "$LOG" "FINGERPRINT: $FPR")"
-check "the staged file is on the runtime tmpfs" "$(has "$LOG" "FILE_HOST: $RUNTIME_DIR/lake_kek.")"
-check "the staged file is 0600 while compose runs" "$(has "$LOG" "FILE_MODE: 600")"
-check "the staged file holds the key while compose runs" "$(has "$LOG" "FILE_BODY: $HEX")"
-check "the staged file is deleted after the verb" "$([ "$(staged_files)" = 0 ] && echo yes || echo no)"
-# #12203: the decrypt-on container is created with restart "no", under the lock.
-check "the decrypt-on recreate sees EXPLORER_API_RESTART=no" "$(has "$LOG" "RESTART: no")"
-check "the decrypt-on recreate runs under the lock" "$(has "$LOG" "LOCK: held")"
-check "EXPLORER_API_RESTART is set on that call only, not left in the verb's environment" \
-  "$(grep -q 'EXPLORER_API_RESTART=no docker compose' ./scripts/lake-skeleton.sh \
-     && ! grep -qE 'export +EXPLORER_API_RESTART|^ *EXPLORER_API_RESTART=' ./scripts/lake-skeleton.sh \
-     && echo yes || echo no)"
+# The key as the ceremony writes it down: 16 groups of 4, space-separated.
+GROUPED="$(printf '%s' "$HEX" | sed 's/..../& /g; s/ $//')"
+run_verb ./scripts/lake-skeleton.sh "$GROUPED" LAKE_KEK_FINGERPRINT="$FPR"
+check "grouped key (16 groups of 4): delivered" "$([ "$RC" = 0 ] && echo yes || echo no)"
+check "grouped key: accept_key receives the 64 hex characters, ungrouped" \
+  "$(call_block 2 | grep -qxF "STDIN: $HEX" && echo yes || echo no)"
+check "grouped key: no group of it is in the output" "$(grep -qF "${GROUPED:0:19}" "$OUT" && echo no || echo yes)"
 
-# --- a start that never becomes healthy: non-zero, file deleted, way back ----
+# --- refusals before anything is touched ------------------------------------
 
-run_verb ./scripts/lake-skeleton.sh LAKE_KEK_HEX="$HEX" LAKE_KEK_FINGERPRINT="$FPR" DOCKER_FAKE_RC=1
-check "unhealthy start: exit 1" "$([ "$RC" = 1 ] && echo yes || echo no)"
-check "unhealthy start: the staged file is deleted" "$([ "$(staged_files)" = 0 ] && echo yes || echo no)"
-check "unhealthy start: names the decrypt-off way back" "$(has "$OUT" "up -d --force-recreate explorer-api")"
-
-# --- a refused key: the verb recovers with decrypt off (#12202, c75726) -----
-
-# call_block <n>: the fake docker's record of its n-th call.
-call_block() { awk -v n="$1" '/^CALL: /{c=($2==n)} c' "$LOG"; }
-# refused_key_checks <script> [VAR=value ...]: run the refused-key path; sets
-# OK_ENV (the recovery saw neither key variable) and OK_RESTART (it saw no
-# EXPLORER_API_RESTART, so the decrypt-off container is `unless-stopped`).
-refused_key_checks() {
-  local script="$1"
-  shift
-  run_verb "$script" LAKE_KEK_HEX="$HEX" LAKE_KEK_FINGERPRINT="$FPR" DOCKER_FAKE_RCS="1 0" "$@"
-  second="$(call_block 2)"
-  OK_ENV="$(printf '%s\n' "$second" | grep -qx 'FILE_HOST: ' && printf '%s\n' "$second" | grep -qx 'FINGERPRINT: ' && echo yes || echo no)"
-  OK_RESTART="$(printf '%s\n' "$second" | grep -qx 'RESTART: ' && echo yes || echo no)"
+# refused_before_docker <label> <typed> [VAR=value ...]: exit 1, docker never
+# called, the key never printed, and the message matched by $WANT.
+refused_before_docker() {
+  local label="$1" typed="$2"
+  shift 2
+  run_verb ./scripts/lake-skeleton.sh "$typed" "$@"
+  check "$label: refuses (exit 1)" "$([ "$RC" = 1 ] && echo yes || echo no)"
+  check "$label: docker is never called" "$([ ! -s "$LOG" ] && echo yes || echo no)"
+  check "$label: says why" "$(has "$OUT" "$WANT")"
+  check "$label: the key is not in the output" "$(no_key_in_output)"
 }
-refused_key_checks ./scripts/lake-skeleton.sh
-check "refused key: still exits 1, since decrypt-on failed" "$([ "$RC" = 1 ] && echo yes || echo no)"
-check "refused key: two docker calls, the start and the recovery" "$([ "$(grep -c '^ARGV:' "$LOG")" = 2 ] && echo yes || echo no)"
-check "refused key: the recovery sees neither LAKE_KEK_FILE_HOST nor LAKE_KEK_FINGERPRINT" "$OK_ENV"
-check "refused key: the key file is deleted before the recovery runs" \
-  "$(printf '%s\n' "$second" | grep -qx 'STAGED: 0' && echo yes || echo no)"
-check "refused key: the recovery recreates explorer-api alone and waits" \
-  "$(printf '%s\n' "$second" | grep -qxF 'ARGV: compose --profile explorer up -d --wait --wait-timeout 180 --force-recreate --no-deps explorer-api' && echo yes || echo no)"
-check "refused key: the recovery runs from the deploy checkout" \
-  "$(printf '%s\n' "$second" | grep -qxF "CWD: $DEPLOY_DIR" && echo yes || echo no)"
-check "refused key: one line says it is back up with decrypt off" "$(has "$OUT" "explorer-api is back up with decrypt off.")"
-check "refused key: no key text in the output" "$(grep -qF "$HEX" "$OUT" && echo no || echo yes)"
-check "refused key: the staged file is deleted after the verb" "$([ "$(staged_files)" = 0 ] && echo yes || echo no)"
-check "refused key: the decrypt-on start had EXPLORER_API_RESTART=no" \
-  "$(call_block 1 | grep -qx 'RESTART: no' && echo yes || echo no)"
-check "refused key: the recovery has no EXPLORER_API_RESTART, so it is unless-stopped again" "$OK_RESTART"
-check "refused key: the recovery runs under the verb's lock" \
-  "$(printf '%s\n' "$second" | grep -qx 'LOCK: held' && echo yes || echo no)"
+for var in LAKE_KEK_HEX LAKE_KEK_FILE LAKE_KEK_FILE_HOST; do
+  WANT="refusing: $var is set"
+  refused_before_docker "$var in the environment" "" LAKE_KEK_FINGERPRINT="$FPR" "$var=$HEX"
+done
+WANT="refusing: LAKE_KEK_HEX is set"
+refused_before_docker "LAKE_KEK_HEX set but empty" "" LAKE_KEK_FINGERPRINT="$FPR" LAKE_KEK_HEX=
+WANT="LAKE_KEK_FINGERPRINT is not set"
+refused_before_docker "no fingerprint" ""
+refused_before_docker "a 15-character fingerprint" "" LAKE_KEK_FINGERPRINT="${FPR:0:15}"
+WANT="the key is not 64 hex characters"
+refused_before_docker "a 63-character key" "${HEX:0:63}" LAKE_KEK_FINGERPRINT="$FPR"
+refused_before_docker "a 65-character key" "${HEX}0" LAKE_KEK_FINGERPRINT="$FPR"
+refused_before_docker "a key with a non-hex character" "${HEX:0:63}g" LAKE_KEK_FINGERPRINT="$FPR"
+refused_before_docker "an empty key" " " LAKE_KEK_FINGERPRINT="$FPR"
+refused_before_docker "a grouped key with a dash" "${GROUPED:0:4}-${GROUPED:5}" LAKE_KEK_FINGERPRINT="$FPR"
+WANT="that key's fingerprint is"
+run_verb ./scripts/lake-skeleton.sh "$OTHER_HEX" LAKE_KEK_FINGERPRINT="$FPR"
+check "the wrong key: refuses (exit 1)" "$([ "$RC" = 1 ] && echo yes || echo no)"
+check "the wrong key: docker is never called" "$([ ! -s "$LOG" ] && echo yes || echo no)"
+check "the wrong key: says why" "$(has "$OUT" "$WANT")"
+check "the wrong key: it is not in the output" "$(grep -qF "$OTHER_HEX" "$OUT" && echo no || echo yes)"
 
-# A caller's shell that exports EXPLORER_API_RESTART=no must not reach the
-# recovery: the decrypt-off container must restart on its own (#12203).
-refused_key_checks ./scripts/lake-skeleton.sh EXPLORER_API_RESTART=no
-check "refused key, EXPLORER_API_RESTART=no exported by the caller: the recovery still has none" "$OK_RESTART"
-NO_UNSET_RESTART="$TMPDIR_TEST/lake-skeleton-no-unset-restart.sh"
-sed 's/env -u EXPLORER_API_RESTART /env /' ./scripts/lake-skeleton.sh > "$NO_UNSET_RESTART"
-if diff -q ./scripts/lake-skeleton.sh "$NO_UNSET_RESTART" >/dev/null; then
-  check "negative control: the -u EXPLORER_API_RESTART cut matched something" no
-else
-  refused_key_checks "$NO_UNSET_RESTART" EXPLORER_API_RESTART=no
-  check "negative control: a recovery without -u EXPLORER_API_RESTART is caught" \
-    "$([ "$OK_RESTART" = no ] && echo yes || echo no)"
-fi
+# Not a terminal: the key is never read from a pipe or a file.
+: > "$LOG"; rm -f "$LOG.n"; RC=0
+printf '%s\n' "$HEX" | env -u LAKE_KEK_HEX -u LAKE_KEK_FILE -u LAKE_KEK_FILE_HOST \
+  XDG_RUNTIME_DIR="$RUNTIME_DIR" ASPIRANT_DEPLOY_DIR="$DEPLOY_DIR" LAKE_SKELETON_ROOT="$TMPDIR_TEST/root" \
+  DOCKER_FAKE_LOG="$LOG" PATH="$FAKE_BIN:$PATH" LAKE_KEK_FINGERPRINT="$FPR" \
+  bash ./scripts/lake-skeleton.sh explorer-decrypt-up >"$OUT" 2>&1 || RC=$?
+check "key on a pipe: refuses (exit 1)" "$([ "$RC" = 1 ] && echo yes || echo no)"
+check "key on a pipe: docker is never called" "$([ ! -s "$LOG" ] && echo yes || echo no)"
+check "key on a pipe: says stdin is not a terminal" "$(has "$OUT" "stdin is not a terminal")"
 
-# Negative control (c75726, condition 2): a recovery written without the
-# `env -u` of the key variables inherits the refused key, and the env check
-# above must catch it.
-NO_UNSET="$TMPDIR_TEST/lake-skeleton-no-unset.sh"
-sed 's/ -u LAKE_KEK_FILE_HOST -u LAKE_KEK_FINGERPRINT / /' ./scripts/lake-skeleton.sh > "$NO_UNSET"
-if diff -q ./scripts/lake-skeleton.sh "$NO_UNSET" >/dev/null; then
-  check "negative control: the env -u cut matched something" no
-else
-  refused_key_checks "$NO_UNSET"
-  check "negative control: a recovery without env -u is caught (it sees the key's variables)" \
-    "$([ "$OK_ENV" = no ] && echo yes || echo no)"
-fi
+# --- refusals after the recreate ---------------------------------------------
 
-# Negative control (#12203): a decrypt-on recreate without
-# EXPLORER_API_RESTART=no keeps `unless-stopped`, and the check must see it.
-NO_RESTART_NO="$TMPDIR_TEST/lake-skeleton-no-restart-no.sh"
-sed 's/EXPLORER_API_RESTART=no docker compose/docker compose/' ./scripts/lake-skeleton.sh > "$NO_RESTART_NO"
-if diff -q ./scripts/lake-skeleton.sh "$NO_RESTART_NO" >/dev/null; then
-  check "negative control: the EXPLORER_API_RESTART=no cut matched something" no
-else
-  run_verb "$NO_RESTART_NO" LAKE_KEK_HEX="$HEX" LAKE_KEK_FINGERPRINT="$FPR"
-  check "negative control: a decrypt-on recreate without EXPLORER_API_RESTART=no is caught" \
-    "$(grep -qx 'RESTART: no' "$LOG" && echo no || echo yes)"
-fi
+run_verb ./scripts/lake-skeleton.sh "$HEX" LAKE_KEK_FINGERPRINT="$FPR" DOCKER_FAKE_RCS="1"
+check "recreate fails: refuses (exit 1)" "$([ "$RC" = 1 ] && echo yes || echo no)"
+check "recreate fails: the key is never sent" "$([ "$(calls)" = 1 ] && echo yes || echo no)"
+check "recreate fails: says how to bring it back with decrypt off" "$(has "$OUT" "Its key was not sent")"
+
+run_verb ./scripts/lake-skeleton.sh "$HEX" LAKE_KEK_FINGERPRINT="$FPR" DOCKER_FAKE_RCS="0 1"
+check "accept_key refuses: exit 1" "$([ "$RC" = 1 ] && echo yes || echo no)"
+check "accept_key refuses: says so, with its exit code" "$(has "$OUT" "explorer-api refused the key (accept_key exit 1)")"
+check "accept_key refuses: no further docker call" "$([ "$(calls)" = 2 ] && echo yes || echo no)"
+check "accept_key refuses: the key is not in the output" "$(no_key_in_output)"
+
+run_verb ./scripts/lake-skeleton.sh "$HEX" LAKE_KEK_FINGERPRINT="$FPR" FAKE_HEALTH="awaiting_key "
+check "accept_key exits 0 but /health reads awaiting_key: exit 1" "$([ "$RC" = 1 ] && echo yes || echo no)"
+check "awaiting_key: says delivery was not confirmed" "$(has "$OUT" "did not confirm the key")"
+check "awaiting_key: never says delivered" "$(grep -q '^delivered' "$OUT" && echo no || echo yes)"
+run_verb ./scripts/lake-skeleton.sh "$HEX" LAKE_KEK_FINGERPRINT="$FPR" FAKE_HEALTH="loaded beef"
+check "/health loaded with another key's prefix: exit 1" "$([ "$RC" = 1 ] && echo yes || echo no)"
 
 # --- the lock: the verb refuses while the host-side unit holds it (#12203) ---
 
 LOCK_PATH="$RUNTIME_DIR/explorer-api-decrypt.lock"
-# run_verb_locked <script>: run the verb while this shell holds the lock.
 run_verb_locked() {
   exec 9>"$LOCK_PATH"
   flock -n 9
-  run_verb "$1" LAKE_KEK_HEX="$HEX" LAKE_KEK_FINGERPRINT="$FPR"
+  run_verb "$1" "$HEX" LAKE_KEK_FINGERPRINT="$FPR"
   flock -u 9
   exec 9>&-
 }
 run_verb_locked ./scripts/lake-skeleton.sh
 check "lock held: refuses (exit 1)" "$([ "$RC" = 1 ] && echo yes || echo no)"
 check "lock held: docker is never called" "$([ ! -s "$LOG" ] && echo yes || echo no)"
-check "lock held: says the explorer is being brought back with decrypt off" "$(has "$OUT" "is held, so explorer-api is being brought back")"
-check "lock held: the staged file is deleted on the refusal" "$([ "$(staged_files)" = 0 ] && echo yes || echo no)"
-check "lock held: no key text in the output" "$(grep -qF "$HEX" "$OUT" && echo no || echo yes)"
-check "the lock is on the runtime tmpfs, at the path the unit takes" "$([ -e "$LOCK_PATH" ] && echo yes || echo no)"
+check "lock held: says the explorer is being brought back" "$(has "$OUT" "is held, so explorer-api is being brought back")"
+check "lock held: the key is not in the output" "$(no_key_in_output)"
 
-# Negative control: a verb without the flock runs while the lock is held.
-NO_FLOCK="$TMPDIR_TEST/lake-skeleton-no-flock.sh"
-sed 's/if ! flock -n 8; then/if false; then/' ./scripts/lake-skeleton.sh > "$NO_FLOCK"
-if diff -q ./scripts/lake-skeleton.sh "$NO_FLOCK" >/dev/null; then
-  check "negative control: the flock cut matched something" no
-else
-  run_verb_locked "$NO_FLOCK"
-  check "negative control: a verb without the flock is caught (it calls docker under a held lock)" \
-    "$([ -s "$LOG" ] && echo yes || echo no)"
+# --- the verb's text: how the key is held -------------------------------------
+
+VERB="$TMPDIR_TEST/verb.sh"
+sed -n '/^  explorer-decrypt-up)$/,/^    ;;$/p' ./scripts/lake-skeleton.sh | grep -vE '^[[:space:]]*#' > "$VERB"
+check "the verb block was found" "$([ -s "$VERB" ] && echo yes || echo no)"
+check "the verb turns tracing off before it reads the key" \
+  "$([ "$(grep -n '^ *set +x$' "$VERB" | head -1 | cut -d: -f1)" -lt "$(grep -n 'read -rs _decrypt_hex' "$VERB" | cut -d: -f1)" ] && echo yes || echo no)"
+check "the verb traps EXIT, INT and TERM to unset the key" \
+  "$(grep -q "trap '_decrypt_unset' EXIT" "$VERB" && grep -q "trap '_decrypt_unset; exit 130' INT TERM" "$VERB" && echo yes || echo no)"
+check "the verb has no here-string or here-doc" "$(grep -qE '<<' "$VERB" && echo no || echo yes)"
+check "the verb never exports the key" "$(grep -qE 'export[^#]*_decrypt_hex|declare -x' "$VERB" && echo no || echo yes)"
+check "the dispatcher stages no key file for this verb" \
+  "$(grep -qxF 'if [ "${1:-}" != "seed" ] && [ "${1:-}" != "explorer-decrypt-up" ]; then' ./scripts/lake-skeleton.sh && echo yes || echo no)"
+
+# --- negative controls: each cut must turn a check above red ------------------
+
+# cut_copy <name> <sed expression>: prints a copy of the script with the cut,
+# or nothing (and a failed check) if the cut matched nothing.
+cut_copy() {
+  local name="$1" expr="$2" copy="$TMPDIR_TEST/lake-skeleton-$1.sh"
+  sed "$expr" ./scripts/lake-skeleton.sh > "$copy"
+  if diff -q ./scripts/lake-skeleton.sh "$copy" >/dev/null; then
+    echo "[FAIL] negative control: the $name cut matched something" >&2
+    echo ""
+  else
+    echo "$copy"
+  fi
+}
+# cut_found <copy>: counts a cut that matched nothing as a failure.
+cut_found() {
+  if [ -z "$1" ]; then FAIL=$((FAIL + 1)); return 1; fi
+}
+
+c="$(cut_copy no-env-refusal 's/for var in LAKE_KEK_HEX LAKE_KEK_FILE LAKE_KEK_FILE_HOST; do/for var in; do/')"
+if cut_found "$c"; then
+  run_verb "$c" "$HEX" LAKE_KEK_FINGERPRINT="$FPR" LAKE_KEK_FILE=/run/secrets/lake_kek
+  check "negative control: a verb without the environment refusal goes on to call docker" "$([ -s "$LOG" ] && echo yes || echo no)"
 fi
 
-# --- negative control: a copy whose verb skips the staging must fail above ---
-
-UNSTAGED="$TMPDIR_TEST/lake-skeleton-unstaged.sh"
-sed '/^# Structural, not per-verb (#10492):/,/^fi$/d' ./scripts/lake-skeleton.sh > "$UNSTAGED"
-if diff -q ./scripts/lake-skeleton.sh "$UNSTAGED" >/dev/null; then
-  check "negative control: the staging-removal cut matched something" no
-else
-  run_verb "$UNSTAGED" LAKE_KEK_HEX="$HEX" LAKE_KEK_FINGERPRINT="$FPR"
-  check "negative control: without the staging, the verb refuses rather than run with LAKE_KEK_HEX set" \
-    "$([ "$RC" = 1 ] && [ ! -s "$LOG" ] && echo yes || echo no)"
+c="$(cut_copy no-fpr-check 's/if \[ "\$got" != "\$fpr" \]; then/if false; then/')"
+if cut_found "$c"; then
+  run_verb "$c" "$OTHER_HEX" LAKE_KEK_FINGERPRINT="$FPR"
+  check "negative control: a verb without the fingerprint check calls docker with the wrong key" "$([ -s "$LOG" ] && echo yes || echo no)"
 fi
 
-# --- docker-compose.yml: explorer-api carries the key only by its mount -------
+c="$(cut_copy no-health 's/if \[ "\$health" != "loaded \${fpr:0:4}" \]; then/if false; then/')"
+if cut_found "$c"; then
+  run_verb "$c" "$HEX" LAKE_KEK_FINGERPRINT="$FPR" FAKE_HEALTH="awaiting_key "
+  check "negative control: a verb that trusts accept_key's exit alone says delivered" "$([ "$RC" = 0 ] && echo yes || echo no)"
+fi
+
+c="$(cut_copy restart-leaks 's/env -u EXPLORER_API_RESTART EXPLORER_DECRYPT=1 \\$/EXPLORER_DECRYPT=1 \\/')"
+if cut_found "$c"; then
+  run_verb "$c" "$HEX" LAKE_KEK_FINGERPRINT="$FPR" EXPLORER_API_RESTART=no
+  check "negative control: a recreate that lets the caller's EXPLORER_API_RESTART through is caught" \
+    "$(call_block 1 | grep -qx 'EXPLORER_API_RESTART: ' && echo no || echo yes)"
+fi
+c="$(cut_copy restart-no 's/env -u EXPLORER_API_RESTART EXPLORER_DECRYPT=1 \\$/EXPLORER_DECRYPT=1 EXPLORER_API_RESTART=no \\/')"
+if cut_found "$c"; then
+  run_verb "$c" "$HEX" LAKE_KEK_FINGERPRINT="$FPR"
+  check "negative control: a recreate with EXPLORER_API_RESTART=no is caught" \
+    "$(call_block 1 | grep -qx 'EXPLORER_API_RESTART: ' && echo no || echo yes)"
+fi
+
+c="$(cut_copy no-flock 's/if ! flock -n 8; then/if false; then/')"
+if cut_found "$c"; then
+  run_verb_locked "$c"
+  check "negative control: a verb without the flock calls docker under a held lock" "$([ -s "$LOG" ] && echo yes || echo no)"
+fi
+
+c="$(cut_copy key-in-argv 's/explorer-api accept_key) ||$/explorer-api accept_key "$_decrypt_hex") ||/')"
+if cut_found "$c"; then
+  run_verb "$c" "$HEX" LAKE_KEK_FINGERPRINT="$FPR"
+  check "negative control: a key passed as an argument is caught" "$([ "$(no_key_in_argv)" = no ] && echo yes || echo no)"
+fi
+
+c="$(cut_copy no-tty-check 's/if \[ ! -t 0 \]; then/if false; then/')"
+if cut_found "$c"; then
+  : > "$LOG"; rm -f "$LOG.n"
+  printf '%s\n' "$HEX" | env -u LAKE_KEK_HEX -u LAKE_KEK_FILE -u LAKE_KEK_FILE_HOST \
+    XDG_RUNTIME_DIR="$RUNTIME_DIR" ASPIRANT_DEPLOY_DIR="$DEPLOY_DIR" LAKE_SKELETON_ROOT="$TMPDIR_TEST/root" \
+    DOCKER_FAKE_LOG="$LOG" PATH="$FAKE_BIN:$PATH" LAKE_KEK_FINGERPRINT="$FPR" \
+    bash "$c" explorer-decrypt-up >"$OUT" 2>&1 || true
+  check "negative control: a verb without the terminal check takes the key from a pipe" "$([ -s "$LOG" ] && echo yes || echo no)"
+fi
+
+# --- docker-compose.yml: no key reaches explorer-api through compose ----------
 
 static_check() {
   python3 - "$1" <<'EOF'
@@ -267,36 +345,37 @@ env = svc.get("environment") or {}
 if isinstance(env, list):
     env = dict(e.split("=", 1) if "=" in e else (e, "") for e in env)
 problems = []
-if "LAKE_KEK_HEX" in env or any("LAKE_KEK_HEX" in str(v) for v in env.values()):
-    problems.append("LAKE_KEK_HEX in environment")
-want = {
-    "LAKE_ENVELOPE_DECRYPT": "${LAKE_KEK_FILE_HOST:+1}",
-    "LAKE_KEK_FILE": "${LAKE_KEK_FILE_HOST:+/run/secrets/lake_kek}",
-}
-for k, v in want.items():
-    if env.get(k) != v:
-        problems.append(f"{k} is {env.get(k)!r}, want {v!r}")
-# #12203: restart "no" only on the verb's say-so, and a label derived from the
-# key mount's own variable.
+for k in ("LAKE_KEK_HEX", "LAKE_KEK_FILE"):
+    if k in env or any(k + "}" in str(v) or k + ":" in str(v) for v in env.values()):
+        problems.append(f"{k} in environment")
+if any("LAKE_KEK_FILE_HOST" in str(v) for v in env.values()):
+    problems.append("LAKE_KEK_FILE_HOST read by the environment")
+if env.get("LAKE_ENVELOPE_DECRYPT") != "${EXPLORER_DECRYPT:+1}":
+    problems.append(f"LAKE_ENVELOPE_DECRYPT is {env.get('LAKE_ENVELOPE_DECRYPT')!r}")
+# security c83176 on #13249 and c83183 on #13250: no secrets on this
+# service at all, no bind mount, and no volume of any kind under
+# /run/secrets, so no copy of a key can sit at rest at any path.
+if svc.get("secrets"):
+    problems.append(f"secrets: {svc.get('secrets')!r}")
+for v in svc.get("volumes") or []:
+    if isinstance(v, str) or (isinstance(v, dict) and v.get("type") in ("bind", None)):
+        problems.append(f"bind mount {v!r}")
+    target = v.split(":")[1] if isinstance(v, str) and ":" in v else (v.get("target", "") if isinstance(v, dict) else "")
+    if target == "/run/secrets" or target.startswith("/run/secrets/"):
+        problems.append(f"a volume under /run/secrets {v!r}")
+tmpfs = svc.get("tmpfs") or []
+if isinstance(tmpfs, str):
+    tmpfs = [tmpfs]
+sock = [t for t in tmpfs if t.split(":", 1)[0] == "/run/explorer-kek"]
+if not sock or "mode=0700" not in sock[0]:
+    problems.append(f"no 0700 tmpfs at /run/explorer-kek: {tmpfs!r}")
 if svc.get("restart") != "${EXPLORER_API_RESTART:-unless-stopped}":
     problems.append(f"restart is {svc.get('restart')!r}")
 labels = svc.get("labels") or {}
 if isinstance(labels, list):
     labels = dict(l.split("=", 1) if "=" in l else (l, "") for l in labels)
-if labels.get("aspirant.explorer.decrypt") != "${LAKE_KEK_FILE_HOST:+on}":
+if labels.get("aspirant.explorer.decrypt") != "${EXPLORER_DECRYPT:+on}":
     problems.append(f"label aspirant.explorer.decrypt is {labels.get('aspirant.explorer.decrypt')!r}")
-vols = svc.get("volumes") or []
-want_mount = {
-    "type": "bind",
-    "source": "${LAKE_KEK_FILE_HOST:-/dev/null}",
-    "target": "/run/secrets/lake_kek",
-    "read_only": True,
-    "bind": {"create_host_path": False},
-}
-# Long form only: the short form is a legacy bind, which re-creates a deleted
-# key file's path as a root-owned directory on restart.
-if want_mount not in vols:
-    problems.append(f"no read-only, non-creating key mount {want_mount!r}; volumes are {vols!r}")
 for p in problems:
     print(p)
 sys.exit(1 if problems else 0)
@@ -304,45 +383,44 @@ EOF
 }
 
 rc=0; static_check docker-compose.yml > "$TMPDIR_TEST/static.out" 2>&1 || rc=$?
-check "compose: decrypt and LAKE_KEK_FILE only when a file is staged, key only by a read-only non-creating bind, no LAKE_KEK_HEX" \
+check "compose: decrypt keyed on EXPLORER_DECRYPT, the socket tmpfs, no key variable, no secret, no bind mount" \
   "$([ "$rc" = 0 ] && echo yes || echo no)"
 [ "$rc" = 0 ] || sed 's/^/       /' "$TMPDIR_TEST/static.out"
 
-# Negative control: the static check must catch LAKE_KEK_HEX on the service.
-BAD="$TMPDIR_TEST/compose-bad.yml"
-python3 - docker-compose.yml "$BAD" <<'EOF'
+# bad_compose <label> <python statement on svc>: the static check must fail it.
+bad_compose() {
+  local label="$1" stmt="$2" bad="$TMPDIR_TEST/compose-bad.yml" rc=0
+  python3 - docker-compose.yml "$bad" "$stmt" <<'EOF'
 import sys, yaml
 d = yaml.safe_load(open(sys.argv[1]))
-d["services"]["explorer-api"]["environment"]["LAKE_KEK_HEX"] = "${LAKE_KEK_HEX:-}"
+svc = d["services"]["explorer-api"]
+exec(sys.argv[3])
 yaml.safe_dump(d, open(sys.argv[2], "w"))
 EOF
-rc=0; static_check "$BAD" >/dev/null 2>&1 || rc=$?
-check "negative control: the static check fails a compose that adds LAKE_KEK_HEX" \
-  "$([ "$rc" = 1 ] && echo yes || echo no)"
-
-# Negative control (#12203): a fixed `restart: unless-stopped` is caught.
-BAD_RESTART="$TMPDIR_TEST/compose-bad-restart.yml"
-python3 - docker-compose.yml "$BAD_RESTART" <<'EOF'
-import sys, yaml
-d = yaml.safe_load(open(sys.argv[1]))
-d["services"]["explorer-api"]["restart"] = "unless-stopped"
-yaml.safe_dump(d, open(sys.argv[2], "w"))
-EOF
-rc=0; static_check "$BAD_RESTART" >/dev/null 2>&1 || rc=$?
-check "negative control: the static check fails a compose with a fixed restart policy" \
-  "$([ "$rc" = 1 ] && echo yes || echo no)"
+  static_check "$bad" >/dev/null 2>&1 || rc=$?
+  check "negative control: the static check fails a compose with $label" "$([ "$rc" = 1 ] && echo yes || echo no)"
+}
+bad_compose "LAKE_KEK_HEX" 'svc["environment"]["LAKE_KEK_HEX"] = "${LAKE_KEK_HEX:-}"'
+bad_compose "LAKE_KEK_FILE" 'svc["environment"]["LAKE_KEK_FILE"] = "/run/secrets/lake_kek"'
+bad_compose "a key file bind mount" 'svc["volumes"] = [{"type": "bind", "source": "/dev/shm/k", "target": "/run/secrets/other", "read_only": True}]'
+bad_compose "a short-form volume" 'svc["volumes"] = ["/dev/shm/k:/run/k:ro"]'
+bad_compose "a secret" 'svc["secrets"] = ["lake_kek"]'
+bad_compose "a named volume under /run/secrets" 'svc["volumes"] = [{"type": "volume", "source": "keys", "target": "/run/secrets/other"}]'
+bad_compose "a tmpfs volume at /run/secrets" 'svc["volumes"] = [{"type": "tmpfs", "target": "/run/secrets"}]'
+bad_compose "no socket tmpfs" 'svc.pop("tmpfs")'
+bad_compose "a fixed restart policy" 'svc["restart"] = "unless-stopped"'
+bad_compose "decrypt keyed on the old variable" 'svc["environment"]["LAKE_ENVELOPE_DECRYPT"] = "${LAKE_KEK_FILE_HOST:+1}"'
 
 # --- the rendered config, through the real compose (#12203) ------------------
-# What dockerd is given, not only the source text: with a key staged, restart
-# "no" and the label `on`; without one, `unless-stopped` and an empty label,
-# even when EXPLORER_API_RESTART=no leaks in alone (the unit then still leaves
-# it, since it needs both). Needs `docker compose` on the host; a missing one
-# fails the check rather than skipping it.
+# What dockerd is given: with EXPLORER_DECRYPT, `unless-stopped`, the label
+# `on` and decrypt on; without it, `unless-stopped`, an empty label and
+# decrypt off, even when EXPLORER_API_RESTART=no leaks in alone. Needs `docker
+# compose` on the host; a missing one fails the check rather than skipping.
 RENDER_DIR="$TMPDIR_TEST/render"
 mkdir -p "$RENDER_DIR"
 cp docker-compose.yml "$RENDER_DIR/"
 : > "$RENDER_DIR/.env"
-# render <VAR=value ...>: prints "<restart>|<label>|<mount source>".
+# render <VAR=value ...>: prints "<restart>|<label>|<decrypt>|<volumes>|<tmpfs>".
 render() {
   (cd "$RENDER_DIR" && env -i PATH="$PATH" HOME="$HOME" \
      DB_PASSWORD=x JWT_SECRET=x PENPOT_DB_PASSWORD=x PENPOT_SECRET_KEY=x "$@" \
@@ -350,19 +428,80 @@ render() {
   python3 -c '
 import json, sys
 s = json.load(sys.stdin)["services"]["explorer-api"]
-src = [v.get("source") for v in s.get("volumes", []) if v.get("target") == "/run/secrets/lake_kek"]
-print("%s|%s|%s" % (s.get("restart"), (s.get("labels") or {}).get("aspirant.explorer.decrypt"), src[0] if src else None))
+print("%s|%s|%s|%d|%s" % (s.get("restart"), (s.get("labels") or {}).get("aspirant.explorer.decrypt"),
+      (s.get("environment") or {}).get("LAKE_ENVELOPE_DECRYPT"), len(s.get("volumes") or []),
+      ",".join(t.split(":")[0] for t in (s.get("tmpfs") or []))))
 ' 2>/dev/null || echo "render failed"
 }
-KEYED="$(render LAKE_KEK_FILE_HOST=/dev/shm/lake_kek.test LAKE_KEK_FINGERPRINT="$FPR" EXPLORER_API_RESTART=no)"
+KEYED="$(render EXPLORER_DECRYPT=1 LAKE_KEK_FINGERPRINT="$FPR")"
 PLAIN="$(render)"
 STRAY="$(render EXPLORER_API_RESTART=no)"
-check "rendered, key staged: restart no, label on, the key file mounted (got $KEYED)" \
-  "$([ "$KEYED" = "no|on|/dev/shm/lake_kek.test" ] && echo yes || echo no)"
-check "rendered, plain recreate: unless-stopped, empty label, /dev/null mounted (got $PLAIN)" \
-  "$([ "$PLAIN" = "unless-stopped||/dev/null" ] && echo yes || echo no)"
-check "rendered, EXPLORER_API_RESTART=no without a key: the label stays empty (got $STRAY)" \
-  "$([ "$STRAY" = "no||/dev/null" ] && echo yes || echo no)"
+OLD="$(render LAKE_KEK_FILE_HOST=/dev/shm/lake_kek.test)"
+check "rendered, decrypt on: unless-stopped, label on, decrypt 1, no volume, the socket tmpfs (got $KEYED)" \
+  "$([ "$KEYED" = "unless-stopped|on|1|0|/run/explorer-kek" ] && echo yes || echo no)"
+check "rendered, plain recreate: unless-stopped, empty label, decrypt off (got $PLAIN)" \
+  "$([ "$PLAIN" = "unless-stopped|||0|/run/explorer-kek" ] && echo yes || echo no)"
+check "rendered, EXPLORER_API_RESTART=no alone: the label and decrypt stay empty (got $STRAY)" \
+  "$([ "$STRAY" = "no|||0|/run/explorer-kek" ] && echo yes || echo no)"
+check "rendered, a stray LAKE_KEK_FILE_HOST: no longer turns decrypt on or mounts it (got $OLD)" \
+  "$([ "$OLD" = "unless-stopped|||0|/run/explorer-kek" ] && echo yes || echo no)"
+
+# --- the healthcheck: the state word, and nothing else (system_3 #13259) ------
+# system_3's health row reads explorer-api's decrypt state from
+# `.State.Health.Log` (security c83231 on #13259), so the compose healthcheck
+# must print exactly `off`, `awaiting_key` or `loaded`, never the fingerprint
+# prefix, and stay healthy only on a 200. The real command runs here against
+# a local /health that also carries a prefix.
+healthcheck_cases() {
+  python3 - docker-compose.yml <<'EOF'
+import json, subprocess, sys, threading, yaml
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+test = yaml.safe_load(open(sys.argv[1]))["services"]["explorer-api"]["healthcheck"]["test"]
+assert test[:3] == ["CMD", "python", "-c"], test
+code = test[3]
+URL = "http://localhost:8000/health"
+if code.count(URL) != 1:
+    print("NOURL")
+    sys.exit(0)
+BODY = {}
+
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        status, body = BODY["v"]
+        raw = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(raw)
+    def log_message(self, *a):
+        pass
+
+srv = HTTPServer(("127.0.0.1", 0), H)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+local = code.replace(URL, f"http://127.0.0.1:{srv.server_port}/health")
+cases = [
+    ("loaded", 200, {"status": "ok", "decrypt": {"state": "loaded", "fingerprint_prefix": "630d"}}),
+    ("awaiting", 200, {"status": "ok", "decrypt": {"state": "awaiting_key"}}),
+    ("off", 200, {"status": "ok", "decrypt": {"state": "off"}}),
+    ("bogus", 200, {"status": "ok", "decrypt": {"state": "loaded 630d"}}),
+    ("olderimage", 200, {"status": "ok"}),
+]
+for name, status, body in cases:
+    BODY["v"] = (status, body)
+    r = subprocess.run([sys.executable, "-c", local], capture_output=True, text=True, timeout=20)
+    print(f"{name}|{r.returncode}|{r.stdout!r}")
+EOF
+}
+HC="$(healthcheck_cases 2>&1 || true)"
+hc() { printf '%s\n' "$HC" | grep -qxF "$1" && echo yes || echo no; }
+check "healthcheck names /health once" "$(printf '%s\n' "$HC" | grep -qx NOURL && echo no || echo yes)"
+check "healthcheck, loaded: prints 'loaded' only, no prefix, healthy" "$(hc "loaded|0|'loaded\\n'")"
+check "healthcheck, awaiting_key: prints 'awaiting_key', healthy" "$(hc "awaiting|0|'awaiting_key\\n'")"
+check "healthcheck, off: prints 'off', healthy" "$(hc "off|0|'off\\n'")"
+check "healthcheck, an unknown state: prints nothing" "$(hc "bogus|0|'\\n'")"
+check "healthcheck, an image without the decrypt block: prints nothing, healthy" "$(hc "olderimage|0|'\\n'")"
+check "the healthcheck never prints the fingerprint prefix" "$(printf '%s\n' "$HC" | grep -q 630d && echo no || echo yes)"
 
 # No core files from explorer-api (system_3 #12387): with decrypt on, a core
 # dump would hold the key. Read from the source, because `config --format json`

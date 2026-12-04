@@ -3,13 +3,18 @@
 # Bring an exited decrypt-on explorer-api back with decrypt off
 # (system_3 #12207, under #12203; security c75726 on #12202, option (a)).
 #
-# `lake-skeleton.sh explorer-decrypt-up` starts explorer-api with the
-# operator's key as a tmpfs file, and deletes the file once the service is
-# healthy. dockerd cannot restart that container after a crash, a daemon
-# restart or a reboot, because its bind source is gone, so the verb creates it
-# with restart policy `no` and the label `aspirant.explorer.decrypt=on`. This
-# script, run every minute from the operator's own crontab, finds it exited
-# and runs the plain recreate, which comes back with decrypt off:
+# `lake-skeleton.sh explorer-decrypt-up` starts explorer-api with decrypt on
+# and hands it the operator's key over a container-private socket (system_3
+# #12965); the key is only in that process's memory. Until #12965 the verb
+# created that container with restart policy `no` and the label
+# `aspirant.explorer.decrypt=on`, because a restart could not find its key.
+# Now the verb leaves the policy `unless-stopped`: a restarted container
+# comes back decrypt-on and awaiting its key, holding none (security c83183
+# on system_3 #13250). Nothing creates policy `no` any more, so this script
+# is inert; it stays installed until no older explorer image can run, then
+# it is retired. Until then it does what it always did: run every minute
+# from the operator's own crontab, it finds such a container exited and runs
+# the plain recreate, which comes back with decrypt off:
 #
 #   * * * * * /home/aspirant/aspirant-deploy/scripts/explorer-decrypt-off-recover.sh \
 #       >> /home/aspirant/.local/state/aspirant/explorer-decrypt-off-recover.cron.log 2>&1
@@ -76,9 +81,10 @@ mkdir -p "$(dirname "$LOG_FILE")"
 printf '%s exit=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$exit_code" >>"$LOG_FILE"
 
 # The plain recreate, as a plain `up` would run it: none of the key's
-# variables, and no EXPLORER_API_RESTART, so compose gives decrypt off,
-# /dev/null for the key mount, `unless-stopped` and an empty label.
+# variables, no EXPLORER_DECRYPT (system_3 #12965) and no
+# EXPLORER_API_RESTART, so compose gives decrypt off, `unless-stopped` and
+# an empty label.
 env -u EXPLORER_API_RESTART -u LAKE_KEK_FILE_HOST -u LAKE_KEK_FINGERPRINT \
-    -u LAKE_KEK_HEX -u LAKE_KEK_FILE \
+    -u LAKE_KEK_HEX -u LAKE_KEK_FILE -u EXPLORER_DECRYPT \
   docker compose --profile explorer up -d --wait --wait-timeout 180 \
     --force-recreate --no-deps explorer-api
