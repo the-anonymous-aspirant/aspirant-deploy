@@ -49,7 +49,7 @@ Central hub for the Aspirant platform — deployment configuration, development 
 
 | Service | Repository | Port | Tech | Database | Volumes |
 |---------|-----------|------|------|----------|---------|
-| **client** | [aspirant-client](https://github.com/the-anonymous-aspirant/aspirant-client) | 80, 8999, 8098 | Vue.js 3, Nginx | - | - |
+| **client** | [aspirant-client](https://github.com/the-anonymous-aspirant/aspirant-client) | 8999/8098 (blue), 8997/8096 (green), loopback | Vue.js 3, Nginx | - | - |
 | **server** | [aspirant-server](https://github.com/the-anonymous-aspirant/aspirant-server) | 8081→8080 | Go, Gin, GORM | users, roles, messages, game_scores, ludde_feeding_times | filedata |
 | **transcriber** | [aspirant-transcriber](https://github.com/the-anonymous-aspirant/aspirant-transcriber) | 8082→8000 | Python, FastAPI, Whisper | voice_messages | audiodata |
 | **commander** | [aspirant-commander](https://github.com/the-anonymous-aspirant/aspirant-commander) | 8083→8000 | Python, FastAPI | tasks, notes | - |
@@ -198,8 +198,10 @@ Creates two fresh test users, exercises the full goal mapper user flow (tree CRU
 | 8084 | translator | Both |
 | 8085 | monitor | Both |
 | 8086 | remarkable | Both |
-| 8999 | client (alt) | Both |
-| 8098 | client (break-glass, loopback only) | Production |
+| 8999 | client (alt; blue slot in production) | Both |
+| 8997 | client (green slot, loopback only) | Production |
+| 8098 | client (break-glass, blue slot, loopback only) | Production |
+| 8096 | client (break-glass, green slot, loopback only) | Production |
 
 ## Environment Variables
 
@@ -221,8 +223,10 @@ See `.env.example` for the full list. Key variables:
 ```bash
 ssh aspirant
 cd ~/aspirant-deploy
-docker compose pull
-docker compose up -d --force-recreate
+SERVICES="$(docker compose config --services | grep -vxE 'client-(blue|green)')"
+docker compose pull $SERVICES
+docker compose up -d --force-recreate $SERVICES   # never the client slots
+./scripts/deploy-client.sh                        # the client: pull + flip, no tunnel gap
 docker compose logs -f  # verify startup
 ```
 
@@ -231,18 +235,20 @@ docker compose logs -f  # verify startup
 1. **Nginx caches Docker DNS at startup.** The client container's Nginx resolves `server` to a container IP once, at process start. If you restart a backend service (e.g., `docker compose restart server`), it gets a new IP, but Nginx still points at the old one — resulting in `502 Bad Gateway` on all `/api/` requests. **Always restart the client container when restarting backend services:**
 
    ```bash
-   # Correct: restart both together
-   docker compose restart server client
-
-   # Or use --force-recreate which handles it
-   docker compose up -d --force-recreate
+   # Correct: restart the server, then flip the client to its other slot,
+   # whose nginx starts fresh (never restart or recreate the live slot: that
+   # leaves the tunnel without an origin, system_3 #13082)
+   docker compose restart server
+   ./scripts/deploy-client.sh swap
    ```
 
 2. **`docker compose up -d` does not recreate running containers.** If you pulled new images, running `docker compose up -d` will say "Running" for containers whose config hasn't changed — even if the image is newer. Use `--force-recreate` to ensure new images are picked up:
 
    ```bash
-   docker compose pull
-   docker compose up -d --force-recreate
+   SERVICES="$(docker compose config --services | grep -vxE 'client-(blue|green)')"
+   docker compose pull $SERVICES
+   docker compose up -d --force-recreate $SERVICES
+   ./scripts/deploy-client.sh                        # the client
    ```
 
 3. **Image naming follows the polyrepo.** Each service has its own repository and produces `ghcr.io/the-anonymous-aspirant/aspirant-{service}:latest`. For example, `aspirant-server`, `aspirant-client`, `aspirant-transcriber`, `aspirant-commander`, `aspirant-translator`, `aspirant-remarkable`, `aspirant-monitor`.

@@ -61,13 +61,15 @@ See `_template/README.md` for the full pre/post-implementation checklist.
 ## Common Commands
 
 ```bash
-# Production (backend services)
-docker compose pull && docker compose up -d --force-recreate
+# Production (every service but the two client slots: an untargeted up
+# would start the standby slot, and a recreated live slot leaves the tunnel)
+SERVICES="$(docker compose config --services | grep -vxE 'client-(blue|green)')"
+docker compose pull $SERVICES && docker compose up -d --force-recreate $SERVICES
 
-# Client deploy (blue-green swap)
-./scripts/deploy-client.sh          # pull + swap to standby slot
-./scripts/deploy-client.sh status   # show which slot is active
-./scripts/deploy-client.sh swap     # swap without pulling (rollback)
+# Client deploy (blue-green flip, no tunnel gap; docs/OPERATIONS.md, Client slots)
+./scripts/deploy-client.sh          # pull + flip to the standby slot
+./scripts/deploy-client.sh status   # show the live slot and its loopback ports
+./scripts/deploy-client.sh swap     # flip without pulling (rollback)
 
 # Development (requires sibling repos)
 docker compose -f docker-compose.dev.yml up -d

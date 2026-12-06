@@ -51,6 +51,8 @@ IMAGE_PREFIX="${ASPIRANT_AUTO_PULL_IMAGE_PREFIX:-ghcr.io/the-anonymous-aspirant/
 # The one-shot compose service that runs server's AutoMigrate (system_3
 # #9324-B1). deploy_service runs it as its own step before recreating server.
 SERVER_MIGRATE_SERVICE="server-migrate"
+# The blue/green client deploy (tests point it at a stub).
+DEPLOY_CLIENT_SCRIPT="./scripts/deploy-client.sh"
 HEALTH_WAIT_SECONDS="${ASPIRANT_AUTO_PULL_HEALTH_WAIT:-30}"
 # Extra budget for a healthcheck still reporting `starting` once
 # HEALTH_WAIT_SECONDS has elapsed — a `start_period` longer than the wait is
@@ -535,13 +537,22 @@ deploy_service() {
   # client is blue/green; defer to the existing deploy-client.sh which
   # handles slot swap + rollback. Match the *image* (client-blue and
   # client-green share aspirant-client:latest) so we only trigger once.
+  # Exit 3 is deploy-client.sh refusing an unclear slot state before it
+  # touched anything (system_3 #13082, security c82074 point 2): two slots
+  # running, none, or a stopped one left on the tunnel. That is not the
+  # image's fault, so it is logged and not marked bad; the next tick tries
+  # again, and the decision line is the signal that someone must look.
   if [[ "$svc" == "client-blue" || "$svc" == "client-green" ]]; then
-    if ./scripts/deploy-client.sh deploy >/dev/null 2>&1; then
-      log_decision "$svc" "deployed_blue_green" "$old_sha" "$new_sha" "deploy_client_ok"
-    else
-      mark_known_bad "$new_sha"
-      log_decision "$svc" "failed_blue_green" "$old_sha" "$new_sha" "deploy_client_failed_marked_bad"
-    fi
+    local client_rc=0
+    "$DEPLOY_CLIENT_SCRIPT" deploy >/dev/null 2>&1 || client_rc=$?
+    case "$client_rc" in
+      0) log_decision "$svc" "deployed_blue_green" "$old_sha" "$new_sha" "deploy_client_ok" ;;
+      3) log_decision "$svc" "refused_blue_green" "$old_sha" "$new_sha" "deploy_client_refused_state" ;;
+      *)
+        mark_known_bad "$new_sha"
+        log_decision "$svc" "failed_blue_green" "$old_sha" "$new_sha" "deploy_client_failed_marked_bad"
+        ;;
+    esac
     return 0
   fi
 
