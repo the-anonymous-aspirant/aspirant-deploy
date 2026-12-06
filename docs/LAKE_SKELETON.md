@@ -153,7 +153,7 @@ scripts/lake-skeleton.sh up       # start + bootstrap bucket, key, catalog
 scripts/lake-skeleton.sh verify   # acceptance checks
 scripts/lake-skeleton.sh explorer-env sync  # copy the explorer's credentials into .env
 scripts/lake-skeleton.sh rotate-explorer-ro  # new explorer_ro password (see "Rotating")
-scripts/lake-skeleton.sh explorer-decrypt-up  # recreate explorer-api able to decrypt (needs the KEK)
+LAKE_KEK_FINGERPRINT=<fp> scripts/lake-skeleton.sh explorer-decrypt-up  # decrypt on; asks for the KEK
 scripts/lake-skeleton.sh status   # containers, published ports, disk use
 scripts/lake-skeleton.sh down     # stop, keep data
 scripts/lake-skeleton.sh destroy  # stop and delete every byte it owns; refuses real data (see Teardown)
@@ -392,9 +392,8 @@ agent's process may read that file (security ruling C, system_3 c61658 on #9979)
 ```bash
 scripts/lake-skeleton.sh rotate-explorer-ro   # new password: catalog + skeleton env
 scripts/lake-skeleton.sh explorer-env sync    # operator only: copy it into this checkout's .env
-( read -rs LAKE_KEK_HEX; export LAKE_KEK_HEX   # recreate explorer-api, decrypt on
-  export LAKE_KEK_FINGERPRINT=<ceremony fingerprint, sha256(KEK)[:16]>
-  scripts/lake-skeleton.sh explorer-decrypt-up )
+LAKE_KEK_FINGERPRINT=<ceremony fingerprint> scripts/lake-skeleton.sh explorer-decrypt-up
+                                              # recreate explorer-api, decrypt on; asks for the KEK
 ```
 
 Without decrypt-on-read, the last step is
@@ -415,70 +414,75 @@ key can read and cannot write.
 `explorer-api` serves a `sensitivity=high` object's contents only while it
 holds the lake KEK. Without it, it shows the object's metadata and refuses
 `/content`. That is how every recreate brings it up. To turn decrypt-on-read
-on:
+on, at a terminal on the host:
 
 ```bash
-( read -rs LAKE_KEK_HEX; export LAKE_KEK_HEX   # type the grouped hex; not echoed
-  export LAKE_KEK_FINGERPRINT=<ceremony fingerprint, sha256(KEK)[:16]>
-  scripts/lake-skeleton.sh explorer-decrypt-up )
+LAKE_KEK_FINGERPRINT=<ceremony fingerprint, sha256(KEK)[:16]> \
+  scripts/lake-skeleton.sh explorer-decrypt-up
 ```
 
-Run it as written, in parentheses. The subshell is the point: the verb's own
-`unset LAKE_KEK_HEX` clears only its copy, so a bare `export` would leave the
-real key in your terminal. A later `seed` from that terminal, the one verb that
-skips the tmpfs staging, would then pass it into a container's environment,
-which dockerd keeps on the unencrypted root disk (security review on system_3
-#10777).
+The verb asks for the key and reads it without echoing it. Type it as it is
+written down, in 16 groups of 4; the spaces are dropped. The key is never in a
+file, an environment variable or a command line, at any step (system_3
+#12965, security c76709 on #12234):
 
-The verb uses the same staging as `ingest` (`stage_real_kek`):
-1. It writes the key to a 0600 file under `$XDG_RUNTIME_DIR`, and refuses if
-   that directory is not tmpfs.
-2. It unsets `LAKE_KEK_HEX`.
-3. It recreates `explorer-api` from this checkout with
-   `up -d --wait --force-recreate --no-deps`.
-4. Once the service is healthy, it deletes the file.
+1. It refuses before it asks if `LAKE_KEK_HEX`, `LAKE_KEK_FILE` or
+   `LAKE_KEK_FILE_HOST` is set, if the fingerprint is missing, or if its stdin
+   is not a terminal. It takes the key from no pipe and no file.
+2. It checks the typed key: exactly 64 hex characters, and its sha256 must
+   start with the fingerprint. A typo is refused here, before `explorer-api`
+   is touched.
+3. It recreates `explorer-api` from this checkout with decrypt on and **no
+   key** (`EXPLORER_DECRYPT=1` on that one compose call), and waits for it to
+   be healthy. Healthy here means up and awaiting its key: it serves
+   everything but encrypted objects, which get a 503.
+4. It pipes the key into `accept_key` inside the container
+   (`docker compose exec -T`). `accept_key` hands it to the service over a
+   socket on a container-private tmpfs (`/run/explorer-kek`). The service
+   checks it again: 64 hex, the fingerprint, and, if a key is already loaded,
+   that it is the same key.
+5. It says `delivered` only when the service's `/health` reads `loaded` with
+   the fingerprint's first 4 characters.
 
-The container sees:
-- `LAKE_ENVELOPE_DECRYPT=1`;
-- `LAKE_KEK_FILE=/run/secrets/lake_kek`, a read-only mount of that file;
-- the fingerprint.
+The verb turns tracing off while it holds the key, and unsets it on every way
+out. If `accept_key` refuses, the container stays up and awaiting a key, and
+nothing is recreated: run the verb again.
 
-The key is never in the container's environment: dockerd writes a container's
-environment to the unencrypted root disk, and `docker inspect` shows it to the
-docker group (security c64754 on system_3 #8814).
-
-Healthy means the key is loaded. The explorer loads it in its startup hook,
-before it serves `/health`. A wrong key or fingerprint refuses to boot. The
-verb then deletes the key file and recreates `explorer-api` with decrypt off,
-with neither the key file nor the fingerprint in compose's environment. It
-prints one line saying the explorer is back with decrypt off, and still exits
-non-zero, because decrypt-on failed (system_3 #12202, security c75726). Before
-this, a mistyped key left the service stopped.
+The container sees `LAKE_ENVELOPE_DECRYPT=1` and the fingerprint, and nothing
+else of the key. No secret is mounted on `explorer-api` at all, and with
+decrypt on it refuses to start if `LAKE_KEK_HEX` or `LAKE_KEK_FILE` is set or
+`/run/secrets/lake_kek` exists. The key is never in the container's
+environment: dockerd writes a container's environment to the unencrypted root
+disk, and `docker inspect` shows it to the docker group (security c64754 on
+system_3 #8814).
 
 **Decrypt does not survive a recreate.** After the verb, the key is only in the
-running container, never on the cell's disks, which is the custody rule of
-`docs/data-lake-design/KEK_CEREMONY.md` §3. Any `up` without the verb, including an auto-pull of a new
-`explorer-api` image, recreates the service with decrypt off: it keeps serving
-metadata and refusing contents. Turning decrypt back on is always the operator
-running the verb again with the key. A restart of the same container cannot
-start either: its mount names the deleted file, and the mount uses
-`create_host_path: false`, so the restart fails with "no such file or
-directory" and creates nothing. The service then stays stopped (`Exited`) until
-a recreate: `docker compose --profile explorer up -d --force-recreate
-explorer-api` brings it back with decrypt off (system_3 #12202).
+running process's memory, never on the cell's disks, which is the custody rule
+of `docs/data-lake-design/KEK_CEREMONY.md` §3. Any `up` without the verb,
+including an auto-pull of a new `explorer-api` image, recreates the service
+with decrypt off: it keeps serving metadata and refusing contents. Turning
+decrypt back on is always the operator running the verb again with the key.
 
-So the verb creates the decrypt-on container with restart policy `no`
-(`EXPLORER_API_RESTART=no` on its one compose call) and the label
-`aspirant.explorer.decrypt=on`, which compose derives from the key mount's
-own variable (system_3 #12203, security c75726). After a crash or a reboot it
-stays exited rather than failing to restart, and a host-side unit can tell
-it apart from the plain container by the policy and the label together.
-Every other recreate, the verb's own recovery included, gets
-`unless-stopped` and an empty label. The verb holds
+**A restart keeps decrypt on, without the key.** The decrypt-on container has
+restart policy `unless-stopped`, like every other: the verb passes no
+`EXPLORER_API_RESTART`, and clears one inherited from your shell (system_3
+#12965, security c83183 on #13250). After a crash, a daemon restart or a
+reboot, explorer-api comes straight back decrypt-on and `awaiting_key`. It
+holds no key and has no key source, serves everything but encrypted objects,
+and answers those with a 503 until you run the verb again. That is the
+recovery. A health row goes red when it has waited for its key for over an
+hour (system_3 #13259).
+
+compose derives the label `aspirant.explorer.decrypt=on` from
+`EXPLORER_DECRYPT`, the same variable that turns decrypt on. Every other
+recreate gets an empty label. The verb holds
 `$XDG_RUNTIME_DIR/explorer-api-decrypt.lock` for its whole run, and refuses
 if something else holds it.
 
-**Coming back with decrypt off on its own** (system_3 #12207).
+**Coming back with decrypt off on its own** (system_3 #12207). *Inert since
+#12965:* nothing creates a container with policy `no` any more, so the
+condition below no longer arises. The script stays installed until no older
+explorer image can run, and is then retired.
 `scripts/explorer-decrypt-off-recover.sh` runs every minute from the
 operator's own crontab, on the host. It takes the verb's lock, and does
 nothing while the verb holds it. It reads four fields of `explorer-api` with
@@ -489,9 +493,9 @@ is `no` and its label is `on`. Then:
    `~/.local/state/aspirant/explorer-decrypt-off.log`, which the weekly
    cell-health review reads. If the line cannot be written, it stops there,
    so decrypt never goes off unrecorded.
-2. It runs the plain recreate, with none of the key's variables and no
-   `EXPLORER_API_RESTART`, so the service comes back with decrypt off and
-   `unless-stopped`.
+2. It runs the plain recreate, with none of the key's variables, no
+   `EXPLORER_DECRYPT` and no `EXPLORER_API_RESTART`, so the service comes
+   back with decrypt off and `unless-stopped`.
 
 It never reads, stages or names a key, never calls `docker logs`, and runs no
 container of its own. Decrypt comes back only when the operator runs
@@ -499,10 +503,10 @@ container of its own. Decrypt comes back only when the operator runs
 container. A tick that comes before dockerd or `/run/user/<uid>` is up exits
 non-zero, and the next one retries.
 
-A decrypt-on container stopped by hand (`docker stop`) looks the same to
-docker, so it too comes back with decrypt off at the next tick. To keep it
-down, remove it (`docker compose --profile explorer rm -s -f explorer-api`)
-or take the line out of the crontab.
+A decrypt-on container stopped by hand (`docker stop`) stays stopped:
+`unless-stopped` does not restart it, and its policy is not `no`, so this
+script leaves it alone. `docker start` brings it back `awaiting_key`; a
+recreate brings it back with decrypt off.
 
 Install, as the `aspirant` user (an operator step, once):
 
