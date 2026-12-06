@@ -952,9 +952,11 @@ Requires `docker/setup-buildx-action@v3` in the build job.
 ```bash
 ssh aspirant
 cd ~/aspirant-deploy
-docker compose pull
-docker compose up -d --force-recreate
+SERVICES="$(docker compose config --services | grep -vxE 'client-(blue|green)')"
+docker compose pull $SERVICES
+docker compose up -d --force-recreate $SERVICES   # never the client slots
+./scripts/deploy-client.sh                        # the client: pull + flip, no tunnel gap
 ```
 
-No blue/green, no rolling updates — pull and restart. Acceptable for a single-user home server.
+Every service but the client is pulled and restarted. The client is two slots, `client-blue` and `client-green`, and `scripts/deploy-client.sh` keeps exactly one of them on the tunnel. Never recreate them by hand. An untargeted `up -d --force-recreate` starts both slots off the tunnel, so the tunnel has no origin, and `deploy-client.sh` refuses that state with exit 3. See `docs/OPERATIONS.md`, "Client slots (blue/green)", and its "An unclear state" table for the repair.
 
