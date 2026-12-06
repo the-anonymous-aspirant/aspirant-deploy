@@ -265,6 +265,37 @@ copies the citation here):
 
 ---
 
+## whatsapp — the operator's WhatsApp chat (system_3 #13064, #13303)
+
+**Status: `PROPOSED`.** The operator asked for this dataset on #13064 and
+answered three of its questions on 2026-12-03:
+- seal the chat as `high` (c83462);
+- build the parser and the search (c83463);
+- keep the media in the zip on `/data` for now (c83464).
+
+The rest of the affirmation block below is still open. Until it is answered,
+manifests from `scripts/whatsapp/whatsapp_parse.py` are for `--dry-run` only.
+
+| field | value |
+|---|---|
+| `dataset_id` | `whatsapp` |
+| `source` | `whatsapp:export <chat text sha256, 12 hex> run <run_id>`: a chat export the operator copies to `/data/whatsapp/`, parsed into `/data/whatsapp/runs/<run_id>/`. The chat's name is not in the source string, because the run ledger is not sealed. |
+| volume / shape | One `messages.json` per run (`whatsapp-message-export/1`). Each message has `id, date, from, text, attachments, kind, edited`; attachments are names only. The media stays in the zip, outside the lake (c83464). Each run is one `message_export` object. |
+| sensitivity | **`high`** on every record, declared in the manifest. Affirmed: c83462. |
+| third-party personal data | **Yes**: everyone in the chat other than the operator. |
+| jurisdiction | `EU` (2026-07-18 ruling) |
+| retention | `keep-forever` proposed, per the standing ruling. |
+| preconditions | The KEK in custody, the zip on `/data/whatsapp`, and security review of the parser (#13303). |
+
+**Operator affirmation** (fill in, or answer on #13064, and an agent copies the
+citation here):
+
+- [x] Named as a dataset: yes (#13064)
+- [x] Sensitivity `high` affirmed for every record (c83462)
+- [ ] Contains third-party personal data: acknowledged (everyone in the chat)
+- [ ] `keep-forever` affirmed for this dataset (or narrowed to: ___ )
+- Affirmed by: ___ on ___ (comment link: ___ )
+
 ## Deferred and declined
 
 Recorded so the reasoning is not re-derived. Each becomes its own section, with
