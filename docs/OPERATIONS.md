@@ -334,24 +334,7 @@ docker compose up -d --force-recreate cloudflared
 
 ### Rollback
 
-Rollback means taking traffic back to the cell's own port. Until a week of tunnel traffic has run clean (#10829-V1), keep `cf-port80-firewall.service` and `cf-port80-refresh.timer` installed: they are what limit a re-opened `:80` to Cloudflare.
-
-```bash
-# 1. Re-publish :80. Since system_3 #13082 each slot owns its ports and no
-#    override file exists, so the way back is the old script: in this
-#    checkout, `git revert` #13082's commit, then add `- "80:80"` back to
-#    write_override's ports in scripts/deploy-client.sh (revert #10829-A2),
-#    and apply it with a bare `swap`, which writes the override again. NOT
-#    `swap <the active slot>`: in the old script that is a no-op and writes
-#    nothing. Every flip after this has the old gap of a few seconds.
-./scripts/deploy-client.sh swap
-ss -Hltn 'sport = :80'                     # 0.0.0.0:80 and [::]:80 are back
-# 2. Dashboard, DNS → Records: delete the Tunnel records for the apex and www,
-#    and add proxied A records for both at the cell's IP.
-# 3. Put the new apex record's id back in ROOT_RECORD_ID in
-#    ~/.config/aspirant/ddns.env, so DDNS keeps the apex current again.
-# 4. Leave cloudflared running or stop it: `docker compose stop cloudflared`.
-```
+There is no rollback to the cell's own port any more. The rollback-ready week (#10829-V1) ended on 2026-12-07 with the tunnel carrying the site, and system_3 #13608 retired the `:80` rollback together with `cf-port80-firewall.service` and `cf-port80-refresh.timer`, the units that limited a re-opened `:80` to Cloudflare's ranges. Without them a re-published `:80` would have no Cloudflare-only filter in front of it, so do not re-publish it. If the tunnel ever has to be replaced, plan the way back as its own change, with its own filter.
 
 ## Per-service database roles
 
@@ -590,7 +573,7 @@ ssh -p 41922 -L 8080:127.0.0.1:"$P" aspirant@home.the-aspirant.com
 
 Sign in there with the admin password. No second port needs forwarding. Each break-glass use is logged by aspirant-server with its route and time. The token value is never logged.
 
-Traffic that arrives this way never meets Access. The DOCKER-USER firewall that limits the public `:80` to Cloudflare's ranges doesn't apply either: it filters forwarded traffic, and a connection from the cell itself isn't forwarded (checked 2026-10-25 on `:80`).
+Traffic that arrives this way never meets Access.
 
 #### The break-glass token
 
