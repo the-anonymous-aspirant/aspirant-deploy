@@ -29,10 +29,19 @@ import catalog  # noqa: E402
 # past the phase-0 fixtures (#12521). The encrypted-object header comes from the
 # envelope format itself (mounted at /work/kek), not a copy of its bytes.
 import skeleton_content  # noqa: E402
+import layout  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "kek"))
 from dek_envelope import AOBJ_MAGIC  # noqa: E402
 
-BUCKET = os.environ["LAKE_S3_BUCKET"]
+try:
+    BUCKETS = layout.buckets_from_env(os.environ)
+except layout.LegacyLayoutError as exc:
+    sys.exit(f"refusing to verify: {exc}")
+# Raw files; the four buckets that hold the lake; and landing, where uploads
+# wait (system_3 #12991).
+BUCKET = BUCKETS["raw"]
+LAYER_BUCKETS = [BUCKETS[layer] for layer in ("raw", "staging", "intermediate", "curated")]
+LANDING_BUCKET = BUCKETS["landing"]
 ENDPOINT = os.environ["LAKE_S3_ENDPOINT"]
 REGION = os.environ["LAKE_S3_REGION"]
 DSN = os.environ["LAKE_CATALOG_DSN"]
@@ -85,15 +94,16 @@ con.execute(
     """
 )
 
-# --- 1. bucket round-trip -------------------------------------------------
-probe = f"s3://{BUCKET}/_probe/round_trip.parquet"
-con.execute(f"COPY (SELECT 42 AS answer, 'synthetic probe' AS note) TO '{probe}'")
-row = con.execute(f"SELECT answer, note FROM read_parquet('{probe}')").fetchone()
-check(
-    "Garage bucket round-trips an object",
-    row == (42, "synthetic probe"),
-    f"read back {row!r} from {probe}",
-)
+# --- 1. bucket round-trip, in each layer bucket -----------------------------
+for _bucket in LAYER_BUCKETS:
+    probe = f"s3://{_bucket}/_probe/round_trip.parquet"
+    con.execute(f"COPY (SELECT 42 AS answer, 'synthetic probe' AS note) TO '{probe}'")
+    row = con.execute(f"SELECT answer, note FROM read_parquet('{probe}')").fetchone()
+    check(
+        f"Garage bucket {_bucket} round-trips an object",
+        row == (42, "synthetic probe"),
+        f"read back {row!r} from {probe}",
+    )
 
 # --- 2. DuckLake catalog is queryable ------------------------------------
 # DATA_INLINING_ROW_LIMIT 0 is load-bearing, not tidiness. DuckLake inlines
@@ -106,9 +116,28 @@ check(
 # true rather than usually-true.
 con.execute(
     f"ATTACH 'ducklake:postgres:{DSN}' AS lake "
-    f"(DATA_PATH 's3://{BUCKET}/bronze/', DATA_INLINING_ROW_LIMIT 0)"
+    f"(DATA_PATH '{layout.data_path(BUCKETS['staging'])}', DATA_INLINING_ROW_LIMIT 0)"
 )
 con.execute("USE lake")
+
+# Each layer schema writes into its own bucket (system_3 #12991). The path is
+# held in the catalog's own schema row, not by a DuckLake option, so a
+# DuckLake upgrade that changed that column would show here, at the next
+# verify, rather than as a table written into the wrong bucket.
+_paths = layout.layer_schema_paths(con)
+_want = {schema: (layout.schema_path(BUCKETS[layer]), False) for schema, layer in layout.SCHEMA_LAYERS.items()}
+_wrong = {s: _paths.get(s) for s, w in _want.items() if _paths.get(s) != w}
+check(
+    "Each layer schema's data path is its own bucket",
+    not _wrong,
+    f"wrong: {_wrong}" if _wrong else ", ".join(f"{s} -> {w[0]}" for s, w in _want.items()),
+)
+_main = _paths.get("main")
+check(
+    "The main schema (the staging layer) writes under the staging bucket",
+    _main is not None and _main[1] is True,
+    f"main: {_main!r}, under {layout.data_path(BUCKETS['staging'])}",
+)
 con.execute("DROP TABLE IF EXISTS synthetic_people")
 con.execute(
     """
@@ -137,10 +166,10 @@ check(
 )
 
 # --- 3. the catalog's data really lives in Garage -------------------------
-objects = [r[0] for r in con.execute(f"SELECT file FROM glob('s3://{BUCKET}/bronze/**')").fetchall()]
+objects = [r[0] for r in con.execute(f"SELECT file FROM glob('{layout.data_path(BUCKETS['staging'])}main/**')").fetchall()]
 parquet = [o for o in objects if o.endswith(".parquet")]
 check(
-    "DuckLake wrote parquet into the Garage bucket",
+    "DuckLake wrote parquet into the staging bucket",
     bool(parquet),
     f"{len(parquet)} parquet object(s), e.g. {parquet[0] if parquet else '—'}",
 )
@@ -183,10 +212,12 @@ check("DuckLake snapshots are recorded", snapshots > 0, f"{snapshots} snapshot(s
 # stay meaningful on a bare stack, which is what the teardown drill exercises.
 # A DuckLake attachment exposes no information_schema, so enumerate through
 # DuckDB's own catalog view instead.
+# A table in `main` (the staging layer) by its bare name; one in another
+# schema as `<schema>.<table>`, e.g. `curated.timeline` (#12991).
 tables = {
-    r[0]
-    for r in con.execute(
-        "SELECT table_name FROM duckdb_tables() WHERE database_name = 'lake'"
+    name if schema == "main" else f"{schema}.{name}"
+    for schema, name in con.execute(
+        "SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = 'lake'"
     ).fetchall()
 }
 seeded = "asset_inventory" in tables
@@ -202,14 +233,14 @@ else:
         "messages",             # unified across channels (§2)
         "finance_transactions",  # typed table export
         "ingest_runs",          # connector ledger (§8.6)
-        "gold_finance_monthly",
-        "gold_timeline",
-        "gold_source_freshness",
+        "curated.finance_monthly",
+        "curated.timeline",
+        "curated.source_freshness",
     ]
     missing = [t for t in EXPECTED if t not in tables]
     check("Every fixture table exists", not missing, f"missing: {missing}" if missing else f"{len(EXPECTED)} tables")
 
-    empty = [t for t in EXPECTED if t in tables and con.execute(f"SELECT count(*) FROM lake.main.{t}").fetchone()[0] == 0]
+    empty = [t for t in EXPECTED if t in tables and con.execute(f"SELECT count(*) FROM lake.{t if '.' in t else 'main.' + t}").fetchone()[0] == 0]
     check("No fixture table is empty", not empty, f"empty: {empty}" if empty else "all populated")
 
     kinds = {r[0] for r in con.execute("SELECT DISTINCT kind FROM asset_inventory").fetchall()}
@@ -334,30 +365,32 @@ else:
         region_name=REGION,
     )
 
-    # It must still be able to READ, or "read-only" has become "no access" and
-    # the explorer is broken in a way that looks like security working.
-    try:
-        ro.list_objects_v2(Bucket=BUCKET, MaxKeys=1)
-        can_read = True
-        read_detail = "list_objects_v2 succeeded"
-    except Exception as exc:  # noqa: BLE001 — any failure is a failure to read
-        can_read = False
-        read_detail = f"{type(exc).__name__}: {exc}"
-    check("Explorer key can READ the bronze bucket", can_read, read_detail)
-
-    try:
-        ro.put_object(Bucket=BUCKET, Key=".readonly-probe", Body=b"probe")
-        denied = False
-        write_detail = "PUT SUCCEEDED — the key is read-write, the bridge is not bounded"
+    # It must still be able to READ every layer bucket, or "read-only" has
+    # become "no access" and the explorer is broken in a way that looks like
+    # security working. And it must write none of them.
+    for _bucket in LAYER_BUCKETS:
         try:
-            ro.delete_object(Bucket=BUCKET, Key=".readonly-probe")
-        except Exception:  # noqa: BLE001 — cleanup is best-effort
-            pass
-    except Exception as exc:  # noqa: BLE001
-        code = getattr(exc, "response", {}).get("Error", {}).get("Code", type(exc).__name__)
-        denied = True
-        write_detail = f"PUT denied ({code})"
-    check("Explorer key CANNOT write to the bronze bucket", denied, write_detail)
+            ro.list_objects_v2(Bucket=_bucket, MaxKeys=1)
+            can_read = True
+            read_detail = "list_objects_v2 succeeded"
+        except Exception as exc:  # noqa: BLE001 — any failure is a failure to read
+            can_read = False
+            read_detail = f"{type(exc).__name__}: {exc}"
+        check(f"Explorer key can READ {_bucket}", can_read, read_detail)
+
+        try:
+            ro.put_object(Bucket=_bucket, Key=".readonly-probe", Body=b"probe")
+            ro_denied = False
+            write_detail = "PUT SUCCEEDED — the key is read-write, the bridge is not bounded"
+            try:
+                ro.delete_object(Bucket=_bucket, Key=".readonly-probe")
+            except Exception:  # noqa: BLE001 — cleanup is best-effort
+                pass
+        except Exception as exc:  # noqa: BLE001
+            code = getattr(exc, "response", {}).get("Error", {}).get("Code", type(exc).__name__)
+            ro_denied = True
+            write_detail = f"PUT denied ({code})"
+        check(f"Explorer key CANNOT write to {_bucket}", ro_denied, write_detail)
 
 # The catalog role gets the same treatment: SELECT must work, write must not.
 RO_DSN = os.environ.get("LAKE_CATALOG_RO_DSN", "")
@@ -397,11 +430,13 @@ else:
 # --- 7. the explorer's staging key is WRITE-ONLY, on staging only (#9601) ----
 #
 # The upload path's key (#4121-B). Same discipline as section 4: every bound is
-# proven by an attempt, not asserted. It must be able to WRITE staging, by the
+# proven by an attempt, not asserted. It must be able to WRITE landing, by the
 # multipart sequence the upload API uses, or the upload path is broken in a way
-# that looks like security working. It must not READ staging, where sensitive
-# uploads wait unwrapped until promotion, and it must not touch bronze at all.
-STAGING_BUCKET = os.environ.get("LAKE_S3_STAGING_BUCKET", "")
+# that looks like security working. It must not READ landing, where sensitive
+# uploads wait unwrapped until promotion, and it must not touch any layer
+# bucket at all. (The variable names below still say STAGING, as the key's
+# env names do: stored names from before landing was renamed, #12991.)
+STAGING_BUCKET = LANDING_BUCKET
 STAGING_KEY = os.environ.get("EXPLORER_S3_STAGING_ACCESS_KEY", "")
 STAGING_SECRET = os.environ.get("EXPLORER_S3_STAGING_SECRET_KEY", "")
 
@@ -428,9 +463,9 @@ def denied(fn):
 
 if not STAGING_BUCKET or not STAGING_KEY or not STAGING_SECRET:
     check(
-        "Explorer staging write key is provisioned",
+        "Explorer upload key is provisioned",
         False,
-        "LAKE_S3_STAGING_BUCKET / EXPLORER_S3_STAGING_* absent — run 'lake-skeleton.sh up'",
+        "EXPLORER_S3_STAGING_* absent — run 'lake-skeleton.sh up'",
     )
 else:
     wo = boto3.client(
@@ -455,16 +490,17 @@ else:
         wrote, write_detail = True, "create/upload_part/complete succeeded"
     except Exception as exc:  # noqa: BLE001
         wrote, write_detail = False, f"{type(exc).__name__}: {exc}"
-    check("Explorer staging key can WRITE staging (multipart)", wrote, write_detail)
+    check("Explorer upload key can WRITE landing (multipart)", wrote, write_detail)
 
     ok, detail = denied(lambda: wo.get_object(Bucket=STAGING_BUCKET, Key=probe))
-    check("Explorer staging key CANNOT read staging", ok, detail)
+    check("Explorer upload key CANNOT read landing", ok, detail)
     ok, detail = denied(lambda: wo.list_objects_v2(Bucket=STAGING_BUCKET, MaxKeys=1))
-    check("Explorer staging key CANNOT list staging", ok, detail)
-    ok, detail = denied(lambda: wo.list_objects_v2(Bucket=BUCKET, MaxKeys=1))
-    check("Explorer staging key CANNOT read bronze", ok, detail)
-    ok, detail = denied(lambda: wo.put_object(Bucket=BUCKET, Key=".staging-key-probe", Body=b"x"))
-    check("Explorer staging key CANNOT write bronze", ok, detail)
+    check("Explorer upload key CANNOT list landing", ok, detail)
+    for _bucket in LAYER_BUCKETS:
+        ok, detail = denied(lambda: wo.list_objects_v2(Bucket=_bucket, MaxKeys=1))
+        check(f"Explorer upload key CANNOT read {_bucket}", ok, detail)
+        ok, detail = denied(lambda: wo.put_object(Bucket=_bucket, Key=".staging-key-probe", Body=b"x"))
+        check(f"Explorer upload key CANNOT write {_bucket}", ok, detail)
 
     # Write-only is not append-only, and this records which it is rather than
     # assuming (security review, #9601 c59052). If the staging key can delete
@@ -495,17 +531,21 @@ else:
         runner_ok, runner_detail = got == b"probe", f"read {len(got)} bytes, then deleted"
     except Exception as exc:  # noqa: BLE001
         runner_ok, runner_detail = False, f"{type(exc).__name__}: {exc}"
-    check("Ingest runner key can read and delete staging", runner_ok, runner_detail)
+    check("Ingest runner key can read and delete landing", runner_ok, runner_detail)
 
     if EXPLORER_KEY and EXPLORER_SECRET:
         ok, detail = denied(lambda: ro.put_object(Bucket=STAGING_BUCKET, Key=".ro-probe", Body=b"x"))
-        check("Explorer read-only key CANNOT write staging", ok, detail)
+        check("Explorer read-only key CANNOT write landing", ok, detail)
+        # New with #12991: the read-only key reads the lake, not the uploads
+        # waiting to come into it.
+        ok, detail = denied(lambda: ro.list_objects_v2(Bucket=STAGING_BUCKET, MaxKeys=1))
+        check("Explorer read-only key CANNOT read landing", ok, detail)
 
-# --- 8. the staging lister's key and role are bounded (system_3 #11615) -----
+# --- 8. the landing lister's key and role are bounded (system_3 #11615) -----
 #
 # Security's conditions (c71659 on #11611, c71693 on #11615), each proven by an
-# attempt: the key can list staging and is refused a write there and any read
-# of bronze; the role is refused an insert into any other catalog table; the
+# attempt: the key can list landing and is refused a write there and any read
+# of a layer bucket; the role is refused an insert into any other catalog table; the
 # explorer's role can read both new tables; and the lister's role owns neither,
 # so it cannot ALTER them or GRANT on them.
 LISTER_KEY = os.environ.get("LAKE_S3_STAGING_LISTER_ACCESS_KEY", "")
@@ -515,7 +555,7 @@ LISTER_TABLES = ("staged_uploads", "staged_uploads_read")
 
 if not (STAGING_BUCKET and LISTER_KEY and LISTER_SECRET and LISTER_DSN):
     check(
-        "Staging lister is provisioned",
+        "Landing lister is provisioned",
         False,
         "LAKE_S3_STAGING_LISTER_* / LAKE_CATALOG_STAGING_LISTER_DSN absent — run 'lake-skeleton.sh up'",
     )
@@ -530,17 +570,18 @@ else:
         region_name=os.environ.get("LAKE_S3_REGION", "garage"),
     )
     try:
-        li.list_objects_v2(Bucket=STAGING_BUCKET, Prefix="bronze/staging/", Delimiter="/", MaxKeys=1)
-        listed, list_detail = True, "list_objects_v2 on staging succeeded"
+        li.list_objects_v2(Bucket=STAGING_BUCKET, Prefix=layout.LANDING_UPLOAD_PREFIX, Delimiter="/", MaxKeys=1)
+        listed, list_detail = True, "list_objects_v2 on landing succeeded"
     except Exception as exc:  # noqa: BLE001
         listed, list_detail = False, f"{type(exc).__name__}: {exc}"
-    check("Staging lister key can LIST staging", listed, list_detail)
+    check("Landing lister key can LIST landing", listed, list_detail)
     ok, detail = denied(lambda: li.put_object(Bucket=STAGING_BUCKET, Key=".lister-probe", Body=b"x"))
-    check("Staging lister key CANNOT write staging", ok, detail)
-    ok, detail = denied(lambda: li.list_objects_v2(Bucket=BUCKET, MaxKeys=1))
-    check("Staging lister key CANNOT read bronze (list)", ok, detail)
-    ok, detail = denied(lambda: li.get_object(Bucket=BUCKET, Key="bronze/.lister-probe"))
-    check("Staging lister key CANNOT read bronze (get)", ok, detail)
+    check("Landing lister key CANNOT write landing", ok, detail)
+    for _bucket in LAYER_BUCKETS:
+        ok, detail = denied(lambda: li.list_objects_v2(Bucket=_bucket, MaxKeys=1))
+        check(f"Landing lister key CANNOT read {_bucket} (list)", ok, detail)
+        ok, detail = denied(lambda: li.get_object(Bucket=_bucket, Key=".lister-probe"))
+        check(f"Landing lister key CANNOT read {_bucket} (get)", ok, detail)
 
     lic = duckdb.connect()
     lic.execute("LOAD postgres")

@@ -229,7 +229,7 @@ for fn_key in bootstrap_catalog_role:LAKE_CATALOG_RO_PASSWORD \
               bootstrap_staging_lister_role:LAKE_CATALOG_STAGING_LISTER_PASSWORD; do
   fn="${fn_key%%:*}"; key="${fn_key#*:}"
   ENV_FILE="$TMPDIR_TEST/no-$key.env"
-  printf 'LAKE_S3_BUCKET=lake-skeleton-bronze\n' > "$ENV_FILE"
+  printf 'LAKE_S3_RAW_BUCKET=lake-raw\n' > "$ENV_FILE"
   chmod 600 "$ENV_FILE"
   rc=0
   ( catalog_psql() { cat > /dev/null; }; "$fn" ) > /dev/null 2>&1 || rc=$?
@@ -263,11 +263,12 @@ assert_eq "the read-only key name is the one the bootstrap issues" \
 assert_eq "the read-only catalog role name is the one the bootstrap issues" \
   "explorer_ro" "$CATALOG_RO_ROLE"
 
-# The staging pair (#9601): both compose files must read the names the
+# The upload pair (#9601): both compose files must read the names the
 # bootstrap writes, the main one for explorer-api and the skeleton one so that
 # verify can prove the key's bounds. Each with an inert :- default, so a host
-# that has not issued it still renders the whole file.
-for key in LAKE_S3_STAGING_BUCKET EXPLORER_S3_STAGING_ACCESS_KEY EXPLORER_S3_STAGING_SECRET_KEY; do
+# that has not issued it still renders the whole file. Since #12991 the bucket
+# the pair writes is landing, under a name of its own.
+for key in LAKE_S3_LANDING_BUCKET EXPLORER_S3_STAGING_ACCESS_KEY EXPLORER_S3_STAGING_SECRET_KEY; do
   for f in docker-compose.yml docker-compose.lake-skeleton.yml; do
     if grep -q "\${$key:-" "$f"; then
       PASS=$((PASS + 1)); echo "[PASS] $f reads $key with an inert default"
@@ -276,24 +277,128 @@ for key in LAKE_S3_STAGING_BUCKET EXPLORER_S3_STAGING_ACCESS_KEY EXPLORER_S3_STA
     fi
   done
 done
-assert_eq "the staging key name is the one the bootstrap issues" \
+# The writers (duckdb client, promoter) read every layer's bucket, and nothing
+# reads a name from before #12991: an old name read by a new writer is the
+# silent wrong-bucket case layout_check exists to refuse.
+for key in LAKE_S3_RAW_BUCKET LAKE_S3_STAGING_LAYER_BUCKET LAKE_S3_INTERMEDIATE_BUCKET LAKE_S3_CURATED_BUCKET; do
+  if grep -q "\${$key:-" docker-compose.lake-skeleton.yml; then
+    PASS=$((PASS + 1)); echo "[PASS] docker-compose.lake-skeleton.yml reads $key with an inert default"
+  else
+    FAIL=$((FAIL + 1)); echo "[FAIL] docker-compose.lake-skeleton.yml does not read $key with an inert :- default"
+  fi
+done
+for key in LAKE_S3_BUCKET LAKE_S3_STAGING_BUCKET; do
+  for f in docker-compose.yml docker-compose.dev.yml docker-compose.lake-skeleton.yml; do
+    if grep -q "\b$key\b" "$f"; then
+      FAIL=$((FAIL + 1)); echo "[FAIL] $f still reads the pre-#12991 name $key"
+    else
+      PASS=$((PASS + 1)); echo "[PASS] $f does not read the pre-#12991 name $key"
+    fi
+  done
+done
+assert_eq "the upload key name is the one the bootstrap issues" \
   "lake-skeleton-explorer-staging-wo" "$STAGING_KEY_NAME"
-assert_eq "the staging bucket defaults to the name compose defaults to" \
-  "lake-skeleton-staging" "$STAGING_BUCKET"
+assert_eq "the five layer buckets default to the lake-<layer> names" \
+  "lake-landing lake-raw lake-staging lake-intermediate lake-curated" \
+  "$LANDING_BUCKET $RAW_BUCKET $STAGING_LAYER_BUCKET $INTERMEDIATE_BUCKET $CURATED_BUCKET"
+assert_eq "the layer buckets every non-upload grant loops over exclude landing" \
+  "lake-raw lake-staging lake-intermediate lake-curated" "${LAYER_BUCKETS[*]}"
 
-# A staging bucket that IS bronze would hand the explorer's write key bronze.
-# bootstrap_garage must refuse before it makes a single Garage call (#9601,
-# security review c59052). garage_cli is stubbed to record that it was reached.
+# Two layers on one bucket would hand a key a bucket and take it back, safe
+# only by the order of two lines; with landing equal to raw the explorer's
+# write key reaches the raw files. bootstrap_garage must refuse before it
+# makes a single Garage call (#9601, security review c59052; #12991).
+# garage_cli is stubbed to record that it was reached.
 GARAGE_CALLS="$TMPDIR_TEST/garage-calls"
+for case in "LANDING_BUCKET=lake-raw:landing equals raw" \
+            "CURATED_BUCKET=lake-staging:curated equals staging"; do
+  : > "$GARAGE_CALLS"
+  assign="${case%%:*}"; label="${case#*:}"
+  rc=0
+  (
+    garage_cli() { echo "$*" >> "$GARAGE_CALLS"; }
+    eval "$assign"
+    LAYER_BUCKETS=("$RAW_BUCKET" "$STAGING_LAYER_BUCKET" "$INTERMEDIATE_BUCKET" "$CURATED_BUCKET")
+    bootstrap_garage 2>/dev/null
+  ) || rc=$?
+  assert_eq "bootstrap refuses when $label" "1" "$rc"
+  assert_eq "and makes no Garage call at all ($label)" "0" "$(wc -l < "$GARAGE_CALLS")"
+done
+
+# The grants themselves, on a stubbed garage_cli that records every call and
+# answers `key info` as if each key already exists and `bucket info` as if
+# no bucket does. What matters is which key
+# reaches which bucket: the upload key writes landing and is denied each layer,
+# the read-only key reads the layers and is denied landing, the lister reads
+# landing and is denied each layer.
 : > "$GARAGE_CALLS"
-rc=0
+ENV_FILE="$TMPDIR_TEST/grants.env"
+: > "$ENV_FILE"; chmod 600 "$ENV_FILE"
 (
-  garage_cli() { echo "$*" >> "$GARAGE_CALLS"; }
-  STAGING_BUCKET="$BUCKET"
-  bootstrap_garage 2>/dev/null
-) || rc=$?
-assert_eq "bootstrap refuses when the staging bucket equals bronze" "1" "$rc"
-assert_eq "and makes no Garage call at all" "0" "$(wc -l < "$GARAGE_CALLS")"
+  garage_cli() {
+    echo "$*" >> "$GARAGE_CALLS"
+    case "$*" in
+      "status") echo "0123456789abcdef  host  dc1  50G" ;;
+      "key info "*) printf 'Key ID: GKstub\nSecret key: stubsecret\n' ;;
+      "bucket info "*) return 1 ;;
+    esac
+  }
+  bootstrap_garage > /dev/null 2>&1
+) || true
+for b in lake-landing lake-raw lake-staging lake-intermediate lake-curated; do
+  assert_eq "bootstrap creates bucket $b" "1" "$(grep -cx "bucket create $b" "$GARAGE_CALLS")"
+done
+assert_eq "the upload key is allowed to write landing" "1" \
+  "$(grep -cx "bucket allow --write lake-landing --key $STAGING_KEY_NAME" "$GARAGE_CALLS")"
+assert_eq "the upload key is granted nothing else" "1" \
+  "$(grep -c "bucket allow .*--key $STAGING_KEY_NAME\$" "$GARAGE_CALLS")"
+assert_eq "the read-only key is granted no landing access" "0" \
+  "$(grep -c "bucket allow .* lake-landing --key $RO_KEY_NAME\$" "$GARAGE_CALLS")"
+assert_eq "the lister is granted landing only" "1" \
+  "$(grep -c "bucket allow .*--key $LISTER_KEY_NAME\$" "$GARAGE_CALLS")"
+for b in lake-raw lake-staging lake-intermediate lake-curated; do
+  assert_eq "the upload key is denied $b" "1" \
+    "$(grep -cx "bucket deny --read --write $b --key $STAGING_KEY_NAME" "$GARAGE_CALLS")"
+  assert_eq "the lister is denied $b" "1" \
+    "$(grep -cx "bucket deny --read --write $b --key $LISTER_KEY_NAME" "$GARAGE_CALLS")"
+done
+for key in LAKE_S3_LANDING_BUCKET LAKE_S3_RAW_BUCKET LAKE_S3_STAGING_LAYER_BUCKET \
+           LAKE_S3_INTERMEDIATE_BUCKET LAKE_S3_CURATED_BUCKET; do
+  assert_eq "bootstrap writes $key to the env file" "1" "$(grep -c "^$key=lake-" "$ENV_FILE")"
+done
+
+# layout_check (#12991): a stack still in the single-bucket layout is refused
+# by every verb that reaches the lake, with the verb that moves it named.
+LC_ENV="$TMPDIR_TEST/layout.env"
+rc=0; ( ENV_FILE="$TMPDIR_TEST/absent-layout.env"; layout_check ) 2>/dev/null || rc=$?
+assert_rc "layout_check passes when there is no env file yet (a fresh up)" "0" "$rc"
+printf 'LAKE_S3_BUCKET=lake-skeleton-bronze\nLAKE_S3_STAGING_BUCKET=lake-skeleton-staging\n' > "$LC_ENV"
+rc=0; out="$( ENV_FILE="$LC_ENV"; layout_check 2>&1 )" || rc=$?
+assert_rc "layout_check refuses an env file in the single-bucket layout" "1" "$rc"
+assert_eq "and the refusal names move-layers" "1" "$(grep -c 'move-layers' <<<"$out")"
+printf 'LAKE_S3_BUCKET=lake-skeleton-bronze\nLAKE_S3_RAW_BUCKET=lake-raw\n' > "$LC_ENV"
+rc=0; ( ENV_FILE="$LC_ENV"; layout_check ) 2>/dev/null || rc=$?
+assert_rc "layout_check passes once the raw bucket is named (a moved stack keeps the old name)" "0" "$rc"
+printf 'LAKE_S3_RAW_BUCKET=lake-raw\n' > "$LC_ENV"
+rc=0; ( ENV_FILE="$LC_ENV"; layout_check ) 2>/dev/null || rc=$?
+assert_rc "layout_check passes an env file in the layer layout" "0" "$rc"
+# The verbs that never reach a lake object stay usable on an unmoved stack,
+# and move-layers must, since it is the way out.
+exempt="$(grep -B1 -F 'layout_check || exit 1' scripts/lake-skeleton.sh | head -n 1)"
+for verb in move-layers status down destroy; do
+  if grep -qE "(^|[|\" ])$verb(\||\))" <<<"$exempt"; then
+    PASS=$((PASS + 1)); echo "[PASS] '$verb' is exempt from layout_check"
+  else
+    FAIL=$((FAIL + 1)); echo "[FAIL] '$verb' is not exempt from layout_check: $exempt"
+  fi
+done
+for verb in up seed verify; do
+  if grep -qE "(^|[|\" ])$verb(\||\))" <<<"$exempt"; then
+    FAIL=$((FAIL + 1)); echo "[FAIL] '$verb' is exempt from layout_check: $exempt"
+  else
+    PASS=$((PASS + 1)); echo "[PASS] '$verb' runs layout_check"
+  fi
+done
 
 
 # --- layer1_check (#4273-B1) --------------------------------------------------
@@ -339,7 +444,11 @@ cat > "$SKEL_ENV" <<EOF
 EXPLORER_S3_ACCESS_KEY=GKnewkey
 EXPLORER_S3_SECRET_KEY=newsecret0123
 LAKE_CATALOG_RO_DSN=$NEW_DSN
-LAKE_S3_STAGING_BUCKET=lake-skeleton-staging
+LAKE_S3_LANDING_BUCKET=lake-landing
+LAKE_S3_RAW_BUCKET=lake-raw
+LAKE_S3_STAGING_LAYER_BUCKET=lake-staging
+LAKE_S3_INTERMEDIATE_BUCKET=lake-intermediate
+LAKE_S3_CURATED_BUCKET=lake-curated
 EXPLORER_S3_STAGING_ACCESS_KEY=GKnewstaging
 EXPLORER_S3_STAGING_SECRET_KEY=newstagingsecret0123
 EOF
@@ -359,7 +468,7 @@ chmod 644 "$DEPLOY_ENV"  # the mode the cell's deploy .env was found at
 rc=0; out="$(explorer_env_check)" || rc=$?
 assert_rc "check fails when the deploy .env holds the previous credentials" "1" "$rc"
 assert_eq "and names each drifted key" "3" "$(grep -c 'differs from' <<<"$out")"
-assert_eq "and each staging key the deploy .env lacks" "3" "$(grep -c 'is missing from' <<<"$out")"
+assert_eq "and each upload key and bucket name the deploy .env lacks" "7" "$(grep -c 'is missing from' <<<"$out")"
 if grep -qE 'oldsecret|newsecret|oldpw|newpw|stagingsecret' <<<"$out"; then
   FAIL=$((FAIL + 1)); echo "[FAIL] check output contains a credential value"
 else
@@ -376,8 +485,11 @@ assert_eq "sync copies the secret key" \
 assert_eq "sync adds the staging secret key the deploy .env lacked" \
   "EXPLORER_S3_STAGING_SECRET_KEY=newstagingsecret0123" \
   "$(grep '^EXPLORER_S3_STAGING_SECRET_KEY=' "$DEPLOY_ENV")"
-assert_eq "sync adds the staging bucket name" \
-  "LAKE_S3_STAGING_BUCKET=lake-skeleton-staging" "$(grep '^LAKE_S3_STAGING_BUCKET=' "$DEPLOY_ENV")"
+for pair in LAKE_S3_LANDING_BUCKET=lake-landing LAKE_S3_RAW_BUCKET=lake-raw \
+            LAKE_S3_STAGING_LAYER_BUCKET=lake-staging \
+            LAKE_S3_INTERMEDIATE_BUCKET=lake-intermediate LAKE_S3_CURATED_BUCKET=lake-curated; do
+  assert_eq "sync adds the bucket name ${pair%%=*}" "$pair" "$(grep "^${pair%%=*}=" "$DEPLOY_ENV")"
+done
 assert_eq "sync leaves other keys alone" "UNRELATED=keep-me" "$(grep '^UNRELATED=' "$DEPLOY_ENV")"
 # The backup exists only while a sync is in flight (#11381, security c69938):
 # after a sync whose check passes, no copy of the old served secrets is left,

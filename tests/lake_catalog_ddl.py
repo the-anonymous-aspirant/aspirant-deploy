@@ -39,10 +39,10 @@ check("Both tables' DDL is valid SQL", True, "asset_inventory + ingest_runs crea
 base = dict(source_path="/synthetic/x.pdf", mime="application/pdf", size_bytes=11,
             kind="document", ingest_run_id="FAKE-RUN-001", dataset_id="SYNTHETIC — FAKE-DATASET-000")
 rows = [
-    catalog.asset_row(sha256="a" * 64, object_key="bronze/blobs/sha256/aa/aa/" + "a" * 64,
+    catalog.asset_row(sha256="a" * 64, object_key="synthetic-fixtures/2999/01/01/" + "a" * 64,
                       sensitivity="normal", sensitivity_source=catalog.SOURCE_DECLARED,
                       wrapped_dek=None, ingested_at="2999-01-01 01:11:11", **base),
-    catalog.asset_row(sha256="b" * 64, object_key="bronze/blobs/sha256/bb/bb/" + "b" * 64,
+    catalog.asset_row(sha256="b" * 64, object_key="synthetic-fixtures/2999/01/01/" + "b" * 64,
                       sensitivity="high", sensitivity_source=catalog.SOURCE_DEFAULTED,
                       wrapped_dek="d2Rlaw==", kek_version=1,
                       ingested_at="2999-01-01 22:11:11", **base),

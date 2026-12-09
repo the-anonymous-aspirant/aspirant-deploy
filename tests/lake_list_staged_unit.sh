@@ -59,7 +59,7 @@ fi
 
 echo "static: the job reads listings and manifests only:"
 gets="$(grep -cE 'get_object\(' "$JOB")"
-if [ "$gets" = 1 ] && grep -qE 'get_object\(Bucket=staging_bucket, Key=manifest_key\(upload_id\)\)' "$JOB"; then
+if [ "$gets" = 1 ] && grep -qE 'get_object\(Bucket=landing_bucket, Key=manifest_key\(upload_id\)\)' "$JOB"; then
   pass "its one get_object reads manifest_key(upload_id)"
 else
   fail "the job has exactly one get_object, on the manifest key" "found $gets"
@@ -71,17 +71,28 @@ else
 fi
 
 echo "static: lake-skeleton.sh issues the key, the tables and the role as ruled:"
-if grep -qE 'bucket allow --read "\$STAGING_BUCKET" --key "\$LISTER_KEY_NAME"' "$SKEL" &&
-   grep -qE 'bucket deny --write "\$STAGING_BUCKET" --key "\$LISTER_KEY_NAME"' "$SKEL" &&
-   grep -qE 'bucket deny --read --write "\$BUCKET" --key "\$LISTER_KEY_NAME"' "$SKEL"; then
-  pass "the lister key: read on staging, write denied there, nothing on bronze"
+if grep -qE 'bucket allow --read "\$LANDING_BUCKET" --key "\$LISTER_KEY_NAME"' "$SKEL" &&
+   grep -qE 'bucket deny --write "\$LANDING_BUCKET" --key "\$LISTER_KEY_NAME"' "$SKEL" &&
+   grep -qE 'bucket deny --read --write "\$b" --key "\$LISTER_KEY_NAME"' "$SKEL"; then
+  pass "the lister key: read on landing, write denied there, nothing on any layer bucket"
 else
   fail "the lister key's grants and denials are all asserted"
 fi
-if grep -qE 'bucket allow [^"]*--write[^"]*"\$STAGING_BUCKET" --key "\$LISTER_KEY_NAME"|allow[^"]*"\$BUCKET" --key "\$LISTER_KEY_NAME"' "$SKEL"; then
-  fail "the lister key is granted a write or bronze"
+allows="$(grep -E 'bucket allow .*--key "\$LISTER_KEY_NAME"' "$SKEL")"
+if [ "$(printf '%s\n' "$allows" | grep -c .)" = 1 ] &&
+   grep -qE 'bucket allow --read "\$LANDING_BUCKET" --key' <<<"$allows"; then
+  pass "the lister key's only grant is read on landing"
 else
-  pass "the lister key is granted no write and nothing on bronze"
+  fail "the lister key is granted a write or a layer bucket" "$allows"
+fi
+# The lister is mounted alone, so it cannot import scripts/lake/layout.py; its
+# own copy of the landing prefix must be the one layout gives the promoter.
+job_prefix="$(sed -nE 's/^LANDING_PREFIX = "([^"]*)".*/\1/p' "$JOB")"
+layout_prefix="$(sed -nE 's/^LANDING_UPLOAD_PREFIX = "([^"]*)".*/\1/p' scripts/lake/layout.py)"
+if [ -n "$job_prefix" ] && [ "$job_prefix" = "$layout_prefix" ]; then
+  pass "the lister's landing prefix is layout.py's ($job_prefix)"
+else
+  fail "the lister's landing prefix matches layout.py's" "lister '$job_prefix', layout '$layout_prefix'"
 fi
 fn="$(awk '/^bootstrap_staging_lister_role\(\)/{f=1} f; f&&/^}/{exit}' "$SKEL")"
 if printf '%s\n' "$fn" | grep -qE 'CREATE TABLE IF NOT EXISTS public.staged_uploads \(' &&

@@ -5,12 +5,12 @@
 #   lake-skeleton.sh up        bring the stack up and bootstrap bucket + key
 #   lake-skeleton.sh seed      generate the obviously-synthetic fixture set
 #   lake-skeleton.sh ingest M  load REAL records from source manifest M (#4271)
-#   lake-skeleton.sh promote   promote verified staged uploads into bronze (#9546-A2)
+#   lake-skeleton.sh promote   promote verified uploads from landing into raw (#9546-A2)
 #   lake-skeleton.sh promote --normal-only
 #                              the same for uploads that need no key, loading
 #                              none (system_3 #12233; run every 5 minutes by cron)
 #   lake-skeleton.sh list-staged
-#                              mirror what waits in staging into the catalog
+#                              mirror what waits in landing into the catalog
 #                              (system_3 #11615; run every 5 minutes by cron)
 #   lake-skeleton.sh verify    run the acceptance checks (bucket + catalog)
 #   lake-skeleton.sh verify-at-rest
@@ -61,7 +61,20 @@ else
   DATA_DIR="${LAKE_SKELETON_DATA_DIR:-/data/lake-skeleton/garage-data}"
 fi
 PROJECT="aspirant-lake-skeleton"
-BUCKET="${LAKE_S3_BUCKET:-lake-skeleton-bronze}"
+# One bucket per layer (system_3 #12991; scripts/lake/layout.py says why).
+# Garage grants per key per bucket with no prefix ACL, so a bucket is the only
+# fence a key respects: the explorer's write key reaches landing and nothing
+# else. The env names are new on purpose. The old LAKE_S3_STAGING_BUCKET meant
+# the upload area, and an old name with a new meaning would let a stack that
+# was never moved read the wrong bucket without an error (layout_check).
+LANDING_BUCKET="${LAKE_S3_LANDING_BUCKET:-lake-landing}"
+RAW_BUCKET="${LAKE_S3_RAW_BUCKET:-lake-raw}"
+STAGING_LAYER_BUCKET="${LAKE_S3_STAGING_LAYER_BUCKET:-lake-staging}"
+INTERMEDIATE_BUCKET="${LAKE_S3_INTERMEDIATE_BUCKET:-lake-intermediate}"
+CURATED_BUCKET="${LAKE_S3_CURATED_BUCKET:-lake-curated}"
+# The four buckets that hold the lake itself: what the runner writes and the
+# explorer's read-only key reads. Landing is apart: uploads, not the lake.
+LAYER_BUCKETS=("$RAW_BUCKET" "$STAGING_LAYER_BUCKET" "$INTERMEDIATE_BUCKET" "$CURATED_BUCKET")
 KEY_NAME="lake-skeleton-rw"
 
 # The explorer's read-only credentials (#2409-D4, system_3 #2542).
@@ -80,27 +93,30 @@ KEY_NAME="lake-skeleton-rw"
 RO_KEY_NAME="lake-skeleton-explorer-ro"
 CATALOG_RO_ROLE="explorer_ro"
 
-# The upload staging bucket and the explorer's WRITE-ONLY key on it (system_3
-# #4121-B, #9601).
+# The landing bucket and the explorer's WRITE-ONLY key on it (system_3
+# #4121-B, #9601; the bucket was called "staging" before #12991).
 #
 # Uploads need a key that can write, and Garage grants per key per BUCKET with
-# no prefix ACL: a write key on bronze could overwrite any sealed blob. So the
+# no prefix ACL: a write key on raw could overwrite any sealed blob. So the
 # fence is a separate bucket. The explorer can write only there, and the ingest
-# runner stays the only writer to bronze (#4121 c55765 F2, operator c57337).
+# runner stays the only writer to the layer buckets (#4121 c55765 F2, operator
+# c57337).
 #
-# Write-only, not read-write: sensitivity=high uploads wait in staging,
+# Write-only, not read-write: sensitivity=high uploads wait in landing,
 # unwrapped, until the operator-attended promotion run (#4121-E). A key that
-# cannot read staging cannot hand them back out of a compromised explorer-api.
+# cannot read landing cannot hand them back out of a compromised explorer-api.
 # Measured on Garage v2.3.0 (2026-11-02): such a key can create, upload,
 # complete and abort a multipart upload, and is denied ListParts, so resume
 # keeps its own part ledger (#9547 c59028).
-STAGING_BUCKET="${LAKE_S3_STAGING_BUCKET:-lake-skeleton-staging}"
+# The key's name still says "staging": a stored name from before #12991, kept
+# so that moving a running lake re-issues no key.
 STAGING_KEY_NAME="lake-skeleton-explorer-staging-wo"
 
-# The staging lister's key and catalog role (system_3 #11615; security c71659
-# on #11611, c71693 on #11615). An unattended job lists staging every few
+# The landing lister's key and catalog role (system_3 #11615; security c71659
+# on #11611, c71693 on #11615). An unattended job lists landing every few
 # minutes into two catalog tables, so the explorer can show what is waiting.
-# It gets a key of its own, READ on staging only: Garage has no list-only
+# It gets a key of its own, READ on landing only (its names still say
+# "staging", as above): Garage has no list-only
 # grant, and the promotion runner's key could write the whole lake. Its
 # catalog role can write the two tables and nothing else; the tables are
 # created here, by the catalog owner, so that role owns neither and
@@ -246,6 +262,25 @@ placement_check() {
     echo "refusing: $ROOT/garage/meta holds Garage's metadata, but its data" \
          "directory $DATA_DIR does not exist (is its volume mounted?)." \
          "Garage would start a lake with its blocks missing." >&2
+    return 1
+  fi
+  return 0
+}
+
+# The layer buckets (system_3 #12991). A stack whose env file names the old
+# single bucket (LAKE_S3_BUCKET) and no raw bucket still holds its files in
+# the old layout. A writer on the new layout would put the new key shape into
+# it, or read buckets that do not exist yet. So every verb that reaches the
+# lake refuses until `move-layers` has moved it; `status`, `down` and
+# `destroy` stay usable, since they read or stop the stack and write no lake
+# object.
+layout_check() {
+  [ -f "$ENV_FILE" ] || return 0
+  if [ -n "$(env_file_value "$ENV_FILE" LAKE_S3_BUCKET)" ] &&
+     [ -z "$(env_file_value "$ENV_FILE" LAKE_S3_RAW_BUCKET)" ]; then
+    echo "refusing: $ENV_FILE is still in the single-bucket layout (LAKE_S3_BUCKET," \
+         "no layer buckets). Move it first, in a stop window:" \
+         "'lake-skeleton.sh move-layers' (system_3 #12991, docs/LAKE_SKELETON.md)." >&2
     return 1
   fi
   return 0
@@ -403,7 +438,12 @@ EOF
     cat > "$ENV_FILE" <<EOF
 LAKE_SKELETON_ROOT=$ROOT
 LAKE_SKELETON_DATA_DIR=$DATA_DIR
-LAKE_S3_BUCKET=$BUCKET
+# One bucket per layer (system_3 #12991).
+LAKE_S3_LANDING_BUCKET=$LANDING_BUCKET
+LAKE_S3_RAW_BUCKET=$RAW_BUCKET
+LAKE_S3_STAGING_LAYER_BUCKET=$STAGING_LAYER_BUCKET
+LAKE_S3_INTERMEDIATE_BUCKET=$INTERMEDIATE_BUCKET
+LAKE_S3_CURATED_BUCKET=$CURATED_BUCKET
 LAKE_CATALOG_PASSWORD=$(openssl rand -hex 24)
 # Filled in by 'up' once Garage issues the keys.
 LAKE_S3_ACCESS_KEY=pending
@@ -411,11 +451,10 @@ LAKE_S3_SECRET_KEY=pending
 # The explorer's read-only pair — read by docker-compose.yml's explorer-api.
 EXPLORER_S3_ACCESS_KEY=pending
 EXPLORER_S3_SECRET_KEY=pending
-# The explorer's write-only pair on the staging bucket (#9601).
-LAKE_S3_STAGING_BUCKET=$STAGING_BUCKET
+# The explorer's write-only pair on the landing bucket (#9601).
 EXPLORER_S3_STAGING_ACCESS_KEY=pending
 EXPLORER_S3_STAGING_SECRET_KEY=pending
-# The staging lister's read-on-staging pair and catalog role (#11615).
+# The landing lister's read-on-landing pair and catalog role (#11615).
 LAKE_S3_STAGING_LISTER_ACCESS_KEY=pending
 LAKE_S3_STAGING_LISTER_SECRET_KEY=pending
 LAKE_CATALOG_STAGING_LISTER_PASSWORD=pending
@@ -440,20 +479,21 @@ wait_healthy() {
 }
 
 bootstrap_garage() {
-  # The staging bucket must never BE bronze. With the two names equal, the
-  # grants below would give the explorer's write key bronze and then take it
-  # back, safe only by the order of two lines. Refuse instead (security review,
-  # #9601 c59052).
-  if [ "$STAGING_BUCKET" = "$BUCKET" ]; then
-    echo "refusing: LAKE_S3_STAGING_BUCKET equals LAKE_S3_BUCKET ('$BUCKET'); staging must be its own bucket" >&2
+  # Five distinct buckets. With two names equal, the grants below would give
+  # a key a bucket and then take it back, safe only by the order of two lines:
+  # with landing equal to raw, the explorer's write key would reach the raw
+  # files. Refuse instead (security review, #9601 c59052; #12991).
+  local all=("$LANDING_BUCKET" "${LAYER_BUCKETS[@]}") dup
+  dup="$(printf '%s\n' "${all[@]}" | sort | uniq -d | head -n 1)"
+  if [ -n "$dup" ]; then
+    echo "refusing: bucket '$dup' is named for two layers; each layer must be its own bucket" >&2
     return 1
   fi
 
   # A fresh Garage node has no layout, and without a layout the S3 API answers
   # nothing. Assigning it is idempotent-by-check rather than by nature: applying
   # a layout twice bumps the version, so only do it when there are no roles yet.
-  if ! garage_cli layout show 2>/dev/null | grep -q "$BUCKET" && \
-     ! garage_cli status 2>/dev/null | grep -qE '^\s*[0-9a-f]{16}\s+.*\s(dc1)\s'; then
+  if ! garage_cli status 2>/dev/null | grep -qE '^\s*[0-9a-f]{16}\s+.*\s(dc1)\s'; then
     local node_id
     node_id="$(garage_cli node id -q 2>/dev/null | cut -d@ -f1)"
     if [ -n "$node_id" ] && ! garage_cli layout show 2>/dev/null | grep -q "$node_id"; then
@@ -462,50 +502,59 @@ bootstrap_garage() {
     fi
   fi
 
-  garage_cli bucket info "$BUCKET" >/dev/null 2>&1 || garage_cli bucket create "$BUCKET" >/dev/null
+  local b
+  for b in "$LANDING_BUCKET" "${LAYER_BUCKETS[@]}"; do
+    garage_cli bucket info "$b" >/dev/null 2>&1 || garage_cli bucket create "$b" >/dev/null
+  done
 
+  # Every grant below is re-asserted on every run, in BOTH directions: what a
+  # key may do and what it must not. Creation and permission are separate
+  # operations in Garage, so a key that exists proves nothing about what it
+  # is allowed to do, and re-asserting closes the window where a key was
+  # created here and widened elsewhere. A deny on a grant the key never held
+  # is a no-op, hence `|| true`.
+
+  # The runner's key: read and write on the four layer buckets, and read and
+  # delete in landing, because it promotes out of there (#4121-E).
   if ! garage_cli key info "$KEY_NAME" >/dev/null 2>&1; then
     garage_cli key create "$KEY_NAME" >/dev/null
-    garage_cli bucket allow --read --write "$BUCKET" --key "$KEY_NAME" >/dev/null
   fi
+  for b in "$LANDING_BUCKET" "${LAYER_BUCKETS[@]}"; do
+    garage_cli bucket allow --read --write "$b" --key "$KEY_NAME" >/dev/null
+  done
 
-  # The explorer's key: --read, and deliberately no --write.
-  #
-  # Re-granted on every run even when the key already exists. Creation and
-  # permission are separate operations in Garage, so a key that exists proves
-  # nothing about what it is allowed to do — and `--read` is idempotent, so
-  # asserting it costs nothing and closes the window where a key was created
-  # here and widened elsewhere.
+  # The explorer's key: --read on the layer buckets, and deliberately no
+  # --write anywhere and nothing on landing.
   if ! garage_cli key info "$RO_KEY_NAME" >/dev/null 2>&1; then
     garage_cli key create "$RO_KEY_NAME" >/dev/null
   fi
-  garage_cli bucket allow --read "$BUCKET" --key "$RO_KEY_NAME" >/dev/null
-  garage_cli bucket deny --write "$BUCKET" --key "$RO_KEY_NAME" >/dev/null 2>&1 || true
+  for b in "${LAYER_BUCKETS[@]}"; do
+    garage_cli bucket allow --read "$b" --key "$RO_KEY_NAME" >/dev/null
+    garage_cli bucket deny --write "$b" --key "$RO_KEY_NAME" >/dev/null 2>&1 || true
+  done
+  garage_cli bucket deny --read --write "$LANDING_BUCKET" --key "$RO_KEY_NAME" >/dev/null 2>&1 || true
 
-  # The staging bucket and its write-only explorer key. Grants are re-asserted
-  # every run for the same reason as above, in BOTH directions: what it may do
-  # (--write on staging) and what it must not (--read on staging, anything on
-  # bronze). A deny on a grant the key never held is a no-op, hence `|| true`.
-  garage_cli bucket info "$STAGING_BUCKET" >/dev/null 2>&1 ||
-    garage_cli bucket create "$STAGING_BUCKET" >/dev/null
+  # The explorer's upload key: --write on landing only. No --read there, and
+  # nothing on any layer bucket.
   if ! garage_cli key info "$STAGING_KEY_NAME" >/dev/null 2>&1; then
     garage_cli key create "$STAGING_KEY_NAME" >/dev/null
   fi
-  garage_cli bucket allow --write "$STAGING_BUCKET" --key "$STAGING_KEY_NAME" >/dev/null
-  garage_cli bucket deny --read "$STAGING_BUCKET" --key "$STAGING_KEY_NAME" >/dev/null 2>&1 || true
-  garage_cli bucket deny --read --write "$BUCKET" --key "$STAGING_KEY_NAME" >/dev/null 2>&1 || true
-  # The ingest runner promotes out of staging (#4121-E), so it reads and deletes
-  # there. It already writes bronze; this adds no new reach to bronze.
-  garage_cli bucket allow --read --write "$STAGING_BUCKET" --key "$KEY_NAME" >/dev/null
+  garage_cli bucket allow --write "$LANDING_BUCKET" --key "$STAGING_KEY_NAME" >/dev/null
+  garage_cli bucket deny --read "$LANDING_BUCKET" --key "$STAGING_KEY_NAME" >/dev/null 2>&1 || true
+  for b in "${LAYER_BUCKETS[@]}"; do
+    garage_cli bucket deny --read --write "$b" --key "$STAGING_KEY_NAME" >/dev/null 2>&1 || true
+  done
 
-  # The staging lister (#11615): READ on staging, nothing on bronze, no write
-  # anywhere. Re-asserted in both directions every run, as above (c71659 1).
+  # The landing lister (#11615): READ on landing, nothing on any layer
+  # bucket, no write anywhere (c71659 1).
   if ! garage_cli key info "$LISTER_KEY_NAME" >/dev/null 2>&1; then
     garage_cli key create "$LISTER_KEY_NAME" >/dev/null
   fi
-  garage_cli bucket allow --read "$STAGING_BUCKET" --key "$LISTER_KEY_NAME" >/dev/null
-  garage_cli bucket deny --write "$STAGING_BUCKET" --key "$LISTER_KEY_NAME" >/dev/null 2>&1 || true
-  garage_cli bucket deny --read --write "$BUCKET" --key "$LISTER_KEY_NAME" >/dev/null 2>&1 || true
+  garage_cli bucket allow --read "$LANDING_BUCKET" --key "$LISTER_KEY_NAME" >/dev/null
+  garage_cli bucket deny --write "$LANDING_BUCKET" --key "$LISTER_KEY_NAME" >/dev/null 2>&1 || true
+  for b in "${LAYER_BUCKETS[@]}"; do
+    garage_cli bucket deny --read --write "$b" --key "$LISTER_KEY_NAME" >/dev/null 2>&1 || true
+  done
 
   local key_id secret ro_key_id ro_secret
   key_id="$(garage_cli key info "$KEY_NAME" --show-secret | awk '/Key ID:/ {print $3}')"
@@ -525,7 +574,11 @@ bootstrap_garage() {
   local st_key_id st_secret
   st_key_id="$(garage_cli key info "$STAGING_KEY_NAME" --show-secret | awk '/Key ID:/ {print $3}')"
   st_secret="$(garage_cli key info "$STAGING_KEY_NAME" --show-secret | awk '/Secret key:/ {print $3}')"
-  env_set LAKE_S3_STAGING_BUCKET "$STAGING_BUCKET"
+  env_set LAKE_S3_LANDING_BUCKET "$LANDING_BUCKET"
+  env_set LAKE_S3_RAW_BUCKET "$RAW_BUCKET"
+  env_set LAKE_S3_STAGING_LAYER_BUCKET "$STAGING_LAYER_BUCKET"
+  env_set LAKE_S3_INTERMEDIATE_BUCKET "$INTERMEDIATE_BUCKET"
+  env_set LAKE_S3_CURATED_BUCKET "$CURATED_BUCKET"
   env_set EXPLORER_S3_STAGING_ACCESS_KEY "$st_key_id"
   env_set EXPLORER_S3_STAGING_SECRET_KEY "$st_secret"
 
@@ -829,7 +882,11 @@ EXPLORER_ENV_MAP=(
   "EXPLORER_S3_ACCESS_KEY=EXPLORER_S3_ACCESS_KEY"
   "EXPLORER_S3_SECRET_KEY=EXPLORER_S3_SECRET_KEY"
   "LAKE_CATALOG_DSN=LAKE_CATALOG_RO_DSN"
-  "LAKE_S3_STAGING_BUCKET=LAKE_S3_STAGING_BUCKET"
+  "LAKE_S3_LANDING_BUCKET=LAKE_S3_LANDING_BUCKET"
+  "LAKE_S3_RAW_BUCKET=LAKE_S3_RAW_BUCKET"
+  "LAKE_S3_STAGING_LAYER_BUCKET=LAKE_S3_STAGING_LAYER_BUCKET"
+  "LAKE_S3_INTERMEDIATE_BUCKET=LAKE_S3_INTERMEDIATE_BUCKET"
+  "LAKE_S3_CURATED_BUCKET=LAKE_S3_CURATED_BUCKET"
   "EXPLORER_S3_STAGING_ACCESS_KEY=EXPLORER_S3_STAGING_ACCESS_KEY"
   "EXPLORER_S3_STAGING_SECRET_KEY=EXPLORER_S3_STAGING_SECRET_KEY"
 )
@@ -1231,6 +1288,10 @@ case "${1:-}" in
   ""|move) ;;
   *) placement_check || exit 1 ;;
 esac
+case "${1:-}" in
+  ""|move|move-layers|status|down|destroy) ;;
+  *) layout_check || exit 1 ;;
+esac
 
 # The promotion lock (system_3 #12233; security c80736 C1 and C4 on #12233).
 # One promotion run at a time, whichever mode. Taken here, ABOVE
@@ -1300,10 +1361,16 @@ case "${1:-}" in
     bootstrap_catalog_role
     bootstrap_staging_lister_role
     bootstrap_gmail_linker_role
-    echo "lake skeleton up — bucket '$BUCKET' on $ROOT, blocks in $DATA_DIR (credentials in $ENV_FILE)"
-    echo "explorer read-only credentials issued: '$RO_KEY_NAME' + catalog role '$CATALOG_RO_ROLE'"
-    echo "explorer write-only staging key issued: '$STAGING_KEY_NAME' on bucket '$STAGING_BUCKET'"
-    echo "staging lister issued: '$LISTER_KEY_NAME' (read on staging) + catalog role '$CATALOG_LISTER_ROLE'"
+    # The intermediate and curated schemas, each with its own bucket as its
+    # data path (scripts/lake/layout.py). Refuses, and so stops `up`, if one
+    # already holds tables under another path.
+    compose --profile client run --rm duckdb /work/lake/layout.py ensure-schemas
+    echo "lake skeleton up on $ROOT, blocks in $DATA_DIR (credentials in $ENV_FILE)"
+    echo "buckets: landing '$LANDING_BUCKET', raw '$RAW_BUCKET', staging '$STAGING_LAYER_BUCKET'," \
+         "intermediate '$INTERMEDIATE_BUCKET', curated '$CURATED_BUCKET'"
+    echo "explorer read-only credentials issued: '$RO_KEY_NAME' (read on the four layer buckets) + catalog role '$CATALOG_RO_ROLE'"
+    echo "explorer write-only upload key issued: '$STAGING_KEY_NAME' on bucket '$LANDING_BUCKET'"
+    echo "landing lister issued: '$LISTER_KEY_NAME' (read on landing) + catalog role '$CATALOG_LISTER_ROLE'"
     echo "gmail linker issued: catalog role '$CATALOG_GMAIL_LINKER_ROLE' (INSERT on gmail_attachment_links only)"
     echo "their read-only-ness is PROVEN by 'verify', not asserted here — run it next"
     echo "explorer credentials in $DEPLOY_ENV_FILE:"

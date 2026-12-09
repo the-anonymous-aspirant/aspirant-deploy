@@ -25,7 +25,7 @@ from moto import mock_aws
 
 from envelope_store import decrypt_from_storage, storage_body_and_wrapped_dek
 
-BUCKET = "lake-skeleton-bronze"
+BUCKET = "lake-test-raw"
 
 
 def _put_get(sensitivity: str, payload: bytes, kek: bytes):
@@ -36,7 +36,7 @@ def _put_get(sensitivity: str, payload: bytes, kek: bytes):
     )
     s3 = boto3.client("s3", region_name="us-east-1")
     s3.create_bucket(Bucket=BUCKET)
-    key = "bronze/blobs/sha256/de/ad/deadbeef"
+    key = "synthetic-fixtures/2999/01/01/deadbeef"
     s3.put_object(Bucket=BUCKET, Key=key, Body=stored_body)
     raw = s3.get_object(Bucket=BUCKET, Key=key)["Body"].read()
     return raw, wrapped_dek

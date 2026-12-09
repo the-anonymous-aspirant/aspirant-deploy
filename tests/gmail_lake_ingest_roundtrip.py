@@ -34,6 +34,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import sys
 import tempfile
 from datetime import datetime, timezone
@@ -126,7 +127,8 @@ def test_encrypted_write_and_verify(manifest: dict, run_dir: Path, kek: bytes):
     objects = harness.stored(s3, bucket)
     check("exactly one object was PUT", len(objects) == 1, sorted(objects))
     key, body = next(iter(objects.items()))
-    check("the key sits under bronze/blobs/sha256/", key.startswith(lake_ingest.BLOB_PREFIX + "/"), key)
+    check("the key is gmail/<yyyy>/<mm>/<dd>/<sha256> (#12991)",
+          re.fullmatch(r"gmail/\d{4}/\d{2}/\d{2}/[0-9a-f]{64}", key) is not None, key)
     check("the stored bytes start with the AOBJ magic", body[:4] == b"AOBJ", body[:8])
     check("no plaintext sniff recognises the stored object", at_rest.describe_plaintext(body) is None, at_rest.describe_plaintext(body))
     check("the export itself IS readable JSON (so check 3 would name a plaintext write)",

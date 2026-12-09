@@ -1,22 +1,24 @@
-"""List what is waiting in the staging bucket into the catalog, every few minutes.
+"""List what is waiting in the landing bucket into the catalog, every few minutes.
 
 system_3 #11615 (#11558-D1). Security's rulings: c71659 on #11611 (conditions
 1-6) and c71693 on #11615 (the two tables, who creates them, the grants).
 
 Why this exists
 ---------------
-An upload lands in the staging bucket and waits there until an attended
-promotion run moves it into bronze. Until then no explorer page can show it:
+An upload lands in the landing bucket and waits there until a promotion run
+moves it into raw. Until then no explorer page can show it:
 the explorer reads the catalog, and the catalog knows only promoted files. So
 an upload looked lost (system_3 #11558). This job writes a small mirror of
-staging into the catalog, `staged_uploads`, one row per staged upload, plus a
-one-row `staged_uploads_read` that says when staging was last read and how
+landing into the catalog, `staged_uploads`, one row per staged upload, plus a
+one-row `staged_uploads_read` that says when landing was last read and how
 often it is read. The explorer's read-only role can see both (D2, #11616).
 
 What it may touch, and nothing else
 -----------------------------------
 - **Its own Garage key** (`lake-skeleton-staging-lister`, issued by
-  lake-skeleton.sh): read on staging only. It never uses the promotion
+  lake-skeleton.sh): read on landing only. (Its key and table names still say
+  "staging": they are stored names from before the layer rename, system_3
+  #12991, and renaming them would re-issue a key for no change in reach.) It never uses the promotion
   runner's key, which can write the whole lake.
 - **Listings and each `<upload id>/manifest.json`. Never a payload object**
   (condition 2). A staged `high` upload is unencrypted plaintext; this job has
@@ -29,7 +31,7 @@ How a run goes
 --------------
 1. With its key or its DSN missing, it writes nothing, says so in one line and
    exits 2 (condition 5).
-2. It lists `bronze/staging/` and reads each manifest. A listing that fails
+2. It lists `uploads/` in landing and reads each manifest. A listing that fails
    ends the run with nothing written, so `read_at` keeps its old value and the
    page shows the list as out of date (c71693).
 3. A manifest that cannot be read or is malformed is left out, and its upload
@@ -63,7 +65,11 @@ from typing import Any
 # from one constant (design ruling on #11616).
 INTERVAL_SECONDS = 300
 
-STAGING_PREFIX = "bronze/staging/"
+# Where an upload waits in the landing bucket: uploads/<upload_id>/. The same
+# value as scripts/lake/layout.py's LANDING_UPLOAD_PREFIX; this job is mounted
+# alone into its container, so it keeps its own copy, and
+# tests/lake_list_staged_unit.sh fails if the two differ.
+LANDING_PREFIX = "uploads/"
 MANIFEST_NAME = "manifest.json"
 # The manifest's fields this job keeps (c71659 condition 3). Nothing else from
 # the manifest reaches the catalog: not the claimed digest, not the object key.
@@ -73,26 +79,27 @@ FILENAME_LIMIT = 255
 ENV_KEY = "LAKE_S3_STAGING_LISTER_ACCESS_KEY"
 ENV_SECRET = "LAKE_S3_STAGING_LISTER_SECRET_KEY"
 ENV_DSN = "LAKE_CATALOG_STAGING_LISTER_DSN"
-REQUIRED_ENV = (ENV_KEY, ENV_SECRET, ENV_DSN, "LAKE_S3_ENDPOINT", "LAKE_S3_REGION", "LAKE_S3_STAGING_BUCKET")
+ENV_BUCKET = "LAKE_S3_LANDING_BUCKET"
+REQUIRED_ENV = (ENV_KEY, ENV_SECRET, ENV_DSN, "LAKE_S3_ENDPOINT", "LAKE_S3_REGION", ENV_BUCKET)
 
 LOG = "staging-lister:"
 
 
 def manifest_key(upload_id: str) -> str:
-    return f"{STAGING_PREFIX}{upload_id}/{MANIFEST_NAME}"
+    return f"{LANDING_PREFIX}{upload_id}/{MANIFEST_NAME}"
 
 
-def list_upload_ids(s3, staging_bucket: str) -> list[str]:
-    """Every upload id under `bronze/staging/`, sorted. Raises if the listing fails.
+def list_upload_ids(s3, landing_bucket: str) -> list[str]:
+    """Every upload id under `uploads/`, sorted. Raises if the listing fails.
 
     One paginated listing with `Delimiter`, which groups each upload's keys
     into one `CommonPrefixes` entry: no object is read to learn what exists.
     """
     ids = []
     paginator = s3.get_paginator("list_objects_v2")
-    for page in paginator.paginate(Bucket=staging_bucket, Prefix=STAGING_PREFIX, Delimiter="/"):
+    for page in paginator.paginate(Bucket=landing_bucket, Prefix=LANDING_PREFIX, Delimiter="/"):
         for entry in page.get("CommonPrefixes") or []:
-            upload_id = entry["Prefix"][len(STAGING_PREFIX):].rstrip("/")
+            upload_id = entry["Prefix"][len(LANDING_PREFIX):].rstrip("/")
             if upload_id:
                 ids.append(upload_id)
     return sorted(ids)
@@ -126,12 +133,12 @@ def row_from_manifest(upload_id: str, raw: Any) -> dict[str, Any] | None:
     return row
 
 
-def read_staging(s3, staging_bucket: str) -> tuple[list[dict[str, Any]], list[str]]:
+def read_landing(s3, landing_bucket: str) -> tuple[list[dict[str, Any]], list[str]]:
     """(rows, skipped upload ids). The listing's own failure is NOT caught here."""
     rows, skipped = [], []
-    for upload_id in list_upload_ids(s3, staging_bucket):
+    for upload_id in list_upload_ids(s3, landing_bucket):
         try:
-            body = s3.get_object(Bucket=staging_bucket, Key=manifest_key(upload_id))["Body"].read()
+            body = s3.get_object(Bucket=landing_bucket, Key=manifest_key(upload_id))["Body"].read()
             raw = json.loads(body)
         except Exception:  # noqa: BLE001 - any read or parse error leaves this upload out
             skipped.append(upload_id)
@@ -154,7 +161,7 @@ def write_snapshot(con, schema: str, rows: list[dict[str, Any]], read_at: dateti
 
     `skipped_count` is how many uploads the listing found but could not read
     (design c75275 on #12113): the explorer counts them as waiting, so a page
-    never says nothing is waiting while one sits in staging unlisted. It has
+    never says nothing is waiting while one sits in landing unlisted. It has
     no default: a caller that forgets it fails rather than stamping 0, which
     would claim nothing was skipped (security c75692 on #12113).
     """
@@ -188,9 +195,9 @@ def write_snapshot(con, schema: str, rows: list[dict[str, Any]], read_at: dateti
         raise
 
 
-def run(s3, staging_bucket: str, con, schema: str, now: datetime | None = None) -> dict[str, Any]:
-    """One pass: read staging, then write it. Returns counts and ids only."""
-    rows, skipped = read_staging(s3, staging_bucket)
+def run(s3, landing_bucket: str, con, schema: str, now: datetime | None = None) -> dict[str, Any]:
+    """One pass: read landing, then write it. Returns counts and ids only."""
+    rows, skipped = read_landing(s3, landing_bucket)
     write_snapshot(con, schema, rows, now or datetime.now(timezone.utc), len(skipped))
     return {"listed": len(rows) + len(skipped), "written": len(rows), "skipped_ids": skipped}
 
@@ -203,7 +210,10 @@ def main(env: dict[str, str] | None = None) -> int:
     env = dict(os.environ) if env is None else env
     missing = missing_env(env)
     if missing:
-        print(f"{LOG} refused: not provisioned ({', '.join(missing)} unset); wrote nothing", file=sys.stderr)
+        hint = ""
+        if ENV_BUCKET in missing and env.get("LAKE_S3_STAGING_BUCKET"):
+            hint = "; this lake is still in the single-bucket layout, see lake-skeleton.sh move-layers"
+        print(f"{LOG} refused: not provisioned ({', '.join(missing)} unset){hint}; wrote nothing", file=sys.stderr)
         return 2
 
     import boto3
@@ -215,7 +225,7 @@ def main(env: dict[str, str] | None = None) -> int:
         region_name=env["LAKE_S3_REGION"],
     )
     try:
-        rows, skipped = read_staging(s3, env["LAKE_S3_STAGING_BUCKET"])
+        rows, skipped = read_landing(s3, env[ENV_BUCKET])
     except Exception as exc:  # noqa: BLE001 - the error text could name a key; log its type only
         print(f"{LOG} listing failed ({type(exc).__name__}); wrote nothing, read_at keeps its last value", file=sys.stderr)
         return 1
@@ -229,7 +239,7 @@ def main(env: dict[str, str] | None = None) -> int:
         print(f"{LOG} catalog write failed ({type(exc).__name__}); nothing committed", file=sys.stderr)
         return 1
 
-    line = f"{LOG} staging read: {len(rows)} upload(s) listed in the catalog"
+    line = f"{LOG} landing read: {len(rows)} upload(s) listed in the catalog"
     if skipped:
         line += f", {len(skipped)} left out with an unreadable manifest: {', '.join(skipped)}"
     print(line)

@@ -153,7 +153,7 @@ services:
       # Mask the lake's credentials from this service, same reasoning as the
       # SMTP block above (system_3 #10509, from the #10508 secret-leak
       # finding): `env_file: .env` below hands the server the explorer-api's
-      # bronze/staging Garage keys and the DuckLake catalog DSN too, and
+      # lake and landing Garage keys and the DuckLake catalog DSN too, and
       # aspirant-server's Go source reads none of them (no reference at
       # `6e8dd14`). This is the #9313 bleed for a service that, unlike
       # browser/advisor/commander/transcriber, still needs env_file for
@@ -925,7 +925,12 @@ services:
     environment:
       LAKE_CATALOG_DSN: ${LAKE_CATALOG_DSN:-}
       LAKE_S3_ENDPOINT: garage:3900
-      LAKE_S3_BUCKET: ${LAKE_S3_BUCKET:-lake-skeleton-bronze}
+      # One bucket per layer (system_3 #12991). The explorer reads raw files
+      # and the staging layer's tables (the DuckLake data path); the curated
+      # and intermediate schemas carry their own buckets in the catalog.
+      # `explorer-env sync` copies these from the lake's env file.
+      LAKE_S3_RAW_BUCKET: ${LAKE_S3_RAW_BUCKET:-}
+      LAKE_S3_STAGING_LAYER_BUCKET: ${LAKE_S3_STAGING_LAYER_BUCKET:-}
       LAKE_S3_REGION: garage
       # Read-only Garage key. The bridge is only bounded if the CREDENTIALS are
       # bounded — §9's access model says "explorer API and BI hold read-only
@@ -933,11 +938,13 @@ services:
       # mediated read path was authorised. Provisioning is #2409-D4.
       AWS_ACCESS_KEY_ID: ${EXPLORER_S3_ACCESS_KEY:-}
       AWS_SECRET_ACCESS_KEY: ${EXPLORER_S3_SECRET_KEY:-}
-      # The upload path's second key: WRITE-ONLY, on the staging bucket only
-      # (system_3 #4121-B, #9601). Bronze stays read-only for this service;
-      # lake-skeleton.sh issues the key and `explorer-env sync` copies it here.
-      # Inert `:-` defaults for the reason given above this service.
-      LAKE_S3_STAGING_BUCKET: ${LAKE_S3_STAGING_BUCKET:-lake-skeleton-staging}
+      # The upload path's second key: WRITE-ONLY, on the landing bucket only
+      # (system_3 #4121-B, #9601, #12991). The layer buckets stay read-only for
+      # this service; lake-skeleton.sh issues the key and `explorer-env sync`
+      # copies it here. Inert `:-` defaults for the reason given above this
+      # service. The key's env names still say STAGING: stored names from
+      # before the landing bucket was renamed.
+      LAKE_S3_LANDING_BUCKET: ${LAKE_S3_LANDING_BUCKET:-}
       LAKE_S3_STAGING_ACCESS_KEY_ID: ${EXPLORER_S3_STAGING_ACCESS_KEY:-}
       LAKE_S3_STAGING_SECRET_ACCESS_KEY: ${EXPLORER_S3_STAGING_SECRET_KEY:-}
       # Decrypt-on-read for `sensitivity=high` objects (system_3 #10777;

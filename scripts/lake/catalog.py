@@ -111,7 +111,7 @@ def resolve_sensitivity(declared):
 # Table DDL — one definition, shared by every writer.
 # --------------------------------------------------------------------------
 
-# §2's blob catalog: one row per content-addressed bronze blob.
+# §2's blob catalog: one row per raw blob, named by its sha256.
 #
 # `ingested_at` widened DATE -> TIMESTAMP for phase 1. A synthetic seed writes
 # every row on one fake day and never needs to order within it; a real bulk load
@@ -365,7 +365,7 @@ def _self_test():
 
     # --- row builders ------------------------------------------------------
     base = dict(
-        sha256="a" * 64, object_key="bronze/blobs/sha256/aa/aa/" + "a" * 64,
+        sha256="a" * 64, object_key="synthetic-fixtures/2999/01/01/" + "a" * 64,
         source_path="/real/doc.pdf", mime="application/pdf", size_bytes=11,
         kind="document", ingested_at="2026-08-25 09:00:00", ingest_run_id="RUN-1",
         dataset_id="DS-1",

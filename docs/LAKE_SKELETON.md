@@ -144,6 +144,52 @@ planted corrupt and a planted missing file.
 
 ---
 
+## The layers and their buckets (system_3 #12991)
+
+The lake has five layers, each in a bucket of its own. These are the
+operator's names (system_3 #12991). They replace bronze, silver and gold.
+
+| layer | bucket (fresh stack) | env name | holds | written by |
+|---|---|---|---|---|
+| landing | `lake-landing` | `LAKE_S3_LANDING_BUCKET` | uploads waiting to come in, at `uploads/<upload_id>/` | `explorer-api` (write-only key) |
+| raw | `lake-raw` | `LAKE_S3_RAW_BUCKET` | the original files, as they are, at `<source>/<yyyy>/<mm>/<dd>/<sha256>` | the ingest and promotion runners |
+| staging | `lake-staging` | `LAKE_S3_STAGING_LAYER_BUCKET` | one cleaned table per modelled source: the DuckLake `main` schema | the runners |
+| intermediate | `lake-intermediate` | `LAKE_S3_INTERMEDIATE_BUCKET` | joins and enrichment across sources: the `intermediate` schema | later work (#12989's mail tables) |
+| curated | `lake-curated` | `LAKE_S3_CURATED_BUCKET` | what a page or a question reads: the `curated` schema | the fixtures today |
+
+- **Why a bucket per layer.** Garage grants a key per bucket, with no prefix
+  ACL, so a bucket is the only fence a key respects. The explorer's upload key
+  reaches landing and nothing else, so it cannot overwrite a raw file.
+- **Raw keys.** `<source>` is a slug of the dataset id (`gmail`,
+  `explorer-upload-documents`), and the date is the day the file was ingested
+  (`scripts/lake/layout.py`).
+  - The file name is still the plaintext's sha256. A reader can check what it
+    fetched against its key, and promotion re-hashes every copy.
+  - Dedup is the catalog's sha256 lookup before any write, as it was before. A
+    file the lake already holds is skipped.
+  - A run that dies between the PUT and the catalog row leaves an orphan under
+    that day's folder. A later day's run writes its own copy, and the orphan
+    stays. `verify-at-rest` check 7 lists it, since no catalog row names it.
+- **Tables.** One DuckLake catalog. The `main` schema, today's tables, is the
+  staging layer and writes under the attach's `DATA_PATH`, the staging
+  bucket. The `intermediate` and `curated` schemas each carry their own bucket
+  as an absolute path in the catalog's `ducklake_schema` row.
+  - DuckLake 1.5.4 has no option for a schema's data path, so `up` writes that
+    row (`layout.py ensure-schemas`), and only on a schema with no table yet.
+  - `verify` checks every schema's path after each `up`. A DuckLake upgrade
+    that changed the column would show there.
+- **Stored names that keep the old words.** The Garage keys
+  `lake-skeleton-explorer-staging-wo` and `lake-skeleton-staging-lister`, their
+  env names (`EXPLORER_S3_STAGING_*`, `LAKE_S3_STAGING_LISTER_*`), the catalog
+  role `staging_lister` and its tables `staged_uploads*` keep "staging" for
+  what is now landing. Renaming them would re-issue keys and touch the
+  explorer's reads, with no change in what each can reach. So when "staging"
+  appears in a key's or role's name, it means landing.
+- **A lake from before the split** names `LAKE_S3_BUCKET` in its env file and no
+  layer bucket. Every verb that reaches the lake refuses on it (`layout_check`)
+  until `move-layers` has moved it in a stop window (#12991-A2). `status`,
+  `down` and `destroy` still work.
+
 ## Operating it
 
 Run from a checkout on the cell (`~/aspirant-deploy` post-merge):
@@ -171,13 +217,14 @@ skeleton's env file, so `up` ends by comparing the two. When they differ, run
 
 ### The explorer's read-only credentials
 
-`up` issues **three** Garage keys, over two buckets, and two catalog identities:
+`up` issues **four** Garage keys, over the five buckets, and the catalog identities below:
 
 | identity | grant | used by |
 |---|---|---|
-| `lake-skeleton-rw` | `RW` on the bronze bucket and on the staging bucket | fixtures, verify, the skeleton itself, staging promotion (#4121-E) |
-| `lake-skeleton-explorer-ro` | `R` only, on bronze | `explorer-api` (the mediated bridge, #2409-D2) |
-| `lake-skeleton-explorer-staging-wo` | `W` only, on the staging bucket | `explorer-api`'s upload path (#4121-B) |
+| `lake-skeleton-rw` | `RW` on all five buckets | fixtures, verify, the skeleton itself, the ingest and promotion runners (#4121-E) |
+| `lake-skeleton-explorer-ro` | `R` only, on raw, staging, intermediate and curated; nothing on landing | `explorer-api` (the mediated bridge, #2409-D2) |
+| `lake-skeleton-explorer-staging-wo` | `W` only, on landing | `explorer-api`'s upload path (#4121-B) |
+| `lake-skeleton-staging-lister` | `R` only, on landing | the landing lister (#11615) |
 | `ducklake` | catalog owner | the skeleton |
 | `explorer_ro` | `SELECT` only | `explorer-api` |
 
@@ -196,40 +243,41 @@ read-only key and a `CREATE TABLE` with the read-only role, and **fails if
 either succeeds**. It also checks each can still read, because a credential that
 can do nothing is a broken explorer wearing the costume of a working guardrail.
 
-### The staging bucket and the explorer's write-only key
+### The landing bucket and the explorer's write-only key
 
 Uploads (#4121) need a key that can write. Garage grants a key per **bucket**,
-with no prefix ACL, so a write key on bronze could overwrite any sealed blob.
-The fence is therefore a second bucket, `lake-skeleton-staging`
-(`LAKE_S3_STAGING_BUCKET`). The explorer's third key can write there and
-nowhere else. The ingest runner stays the only writer to bronze; it reads,
-promotes and deletes out of staging.
+with no prefix ACL, so a write key on raw could overwrite any sealed blob.
+The fence is therefore a bucket of its own, landing
+(`LAKE_S3_LANDING_BUCKET`; called the staging bucket before #12991). The
+explorer's upload key can write there and nowhere else. The runners stay the
+only writers to the layer buckets; the promoter reads, promotes and deletes
+out of landing.
 
 The key is write-only, not read-write, on purpose: `sensitivity=high` uploads
-wait in staging, unwrapped, until the operator-attended promotion run, and a
-key that cannot read staging cannot hand them back out of a compromised
+wait in landing, unwrapped, until the operator-attended promotion run, and a
+key that cannot read landing cannot hand them back out of a compromised
 `explorer-api`. The cost, measured on this Garage version (2026-11-02): such a
 key can create, upload, complete and abort a multipart upload, but is denied
 `ListParts` and `ListMultipartUploads`, so resume keeps its own ledger of part
 ETags rather than asking Garage.
 
 **Write-only is not append-only.** The same measurement found the key can
-`DeleteObject` (and so overwrite) an object it wrote in staging. Confidentiality
+`DeleteObject` (and so overwrite) an object it wrote in landing. Confidentiality
 holds, but a compromised `explorer-api` could replace or delete a staged upload
 between completion and promotion. The integrity of a staged object therefore
 rests on the upload ledger's per-part SHA-256 and on promotion re-verifying the
-whole object against it before it enters bronze (#4121-C/E). `verify` prints
+whole object against it before it enters raw (#4121-C/E). `verify` prints
 this as a `[measured]` line on every run, so a Garage upgrade that changes it
 shows up there.
 
-`up` refuses outright if `LAKE_S3_STAGING_BUCKET` names the bronze bucket.
+`up` refuses outright if two layers name the same bucket.
 
 `up` re-asserts the grants in both directions on every run, and `verify` proves
-each one by attempting it: a multipart upload into staging must succeed;
-reading or listing staging, and reading or writing bronze, must be denied; the
-runner must be able to read and delete the probe. `explorer-env sync` copies
-`LAKE_S3_STAGING_BUCKET` and `EXPLORER_S3_STAGING_*` into the deploy `.env`
-with the read-only pair, all or nothing.
+each one by attempting it: a multipart upload into landing must succeed;
+reading or listing landing, and reading or writing any layer bucket, must be
+denied; the runner must be able to read and delete the probe. `explorer-env
+sync` copies the five `LAKE_S3_*_BUCKET` names and `EXPLORER_S3_STAGING_*`
+into the deploy `.env` with the read-only pair, all or nothing.
 
 Credentials (Garage access keys, catalog passwords) are generated at `up` and
 written to `$LAKE_SKELETON_ROOT/lake-skeleton.env`, mode 600. They live under
@@ -238,10 +286,13 @@ ROOT with everything else, so `destroy` takes them too — a fresh
 (#4271), so these are live credentials. Never pass one on a command line or print
 one, and rotate any that leaks.
 
-### The staging lister: what waits in staging, in the catalog (system_3 #11615)
+### The landing lister: what waits in landing, in the catalog (system_3 #11615)
 
-A `high` upload waits in staging until an attended, keyed promotion run moves
-it into bronze, and a `normal` one until the next no-key run (below). Until
+Its names still say "staging", which since #12991 means landing (see the
+layer table above).
+
+A `high` upload waits in landing until an attended, keyed promotion run moves
+it into raw, and a `normal` one until the next no-key run (below). Until
 then no explorer page could show it: the explorer reads the
 catalog, and the catalog knew only promoted files. `lake-skeleton.sh
 list-staged` mirrors staging into two catalog tables the explorer's read-only
@@ -266,9 +317,9 @@ role can read:
 Security's conditions (c71659 on #11611, c71693 on #11615), and how they are
 met:
 
-- **A key of its own,** `lake-skeleton-staging-lister`: read on staging only.
-  `up` re-asserts `deny --write` on staging and `deny --read --write` on bronze
-  every run. It never uses the promotion runner's key, which can write the
+- **A key of its own,** `lake-skeleton-staging-lister`: read on landing only.
+  `up` re-asserts `deny --write` on landing and `deny --read --write` on each
+  layer bucket every run. It never uses the promotion runner's key, which can write the
   whole lake.
 - **Listings and manifests only, never a payload object.** A staged `high`
   upload is plaintext.
@@ -293,8 +344,8 @@ neither system_3's `cron/crontab.manifest` nor the cell's crontab, so
 `read_at` is only as new as the last `list-staged` run by hand. Installing it
 is system_3 #12936. `verify` proves the bounds by attempt:
 
-- the key can list staging, and is refused a write there and any read of
-  bronze;
+- the key can list landing, and is refused a write there and any read of a
+  layer bucket;
 - the role is refused an insert into another catalog table;
 - `explorer_ro` can read both tables;
 - the role owns neither.
@@ -310,7 +361,7 @@ the cell's crontab. How it holds no key, and what it writes:
 
 - **Its own service,** `promoter-normal`: the runner's read-write key and
   the owner's DSN, since promoting a `normal` upload is the runner's work
-  (copy into bronze, delete from staging, write the row). It has no KEK
+  (copy into raw, delete from landing, write the row). It has no KEK
   mount, no KEK variable, no spool, and no other service's credentials. The
   runner, run with `--normal-only`, calls neither key loader and refuses a
   key passed to it.
@@ -403,8 +454,8 @@ A plain recreate of a decrypting explorer-api turns decrypt off.
 The read-only key has no verb. Garage keys are looked up by name, so first
 rename the old key (`garage key rename <id> lake-skeleton-explorer-ro-retired-<date>`).
 Then `garage key create lake-skeleton-explorer-ro > <0600 file> 2>&1`, because
-create prints the secret. Grant the new key what the old one had (`R` on bronze,
-deny `W`), and write the pair into the skeleton env from that file in-process.
+create prints the secret. Grant the new key what the old one had (`R` on each
+of the four layer buckets, deny `W`, nothing on landing), and write the pair into the skeleton env from that file in-process.
 Then run the same `explorer-env sync` and recreate. Delete the old key only after
 explorer-api is healthy on the new one, and run `verify`, which proves the new
 key can read and cannot write.
@@ -585,7 +636,7 @@ header over *this row's* plaintext, but not a forged header over other bytes
 with the envelope header; **5** the DEK actually unwraps under the KEK in
 custody; **6** with that DEK the stored object decrypts to the row's content
 address — the one exact check, which no forgery shape survives (#4524); **7**
-every object under `bronze/blobs/` has a catalog row, listed from the bucket
+every object in the raw bucket has a catalog row, listed from the bucket
 itself, so a blob nobody catalogued cannot hide from the catalog-driven checks
 (#4524). When `LAKE_KEK_FINGERPRINT` is set the supplied KEK is checked against
 it first: a mismatch is reported as an input error and the run is NOT GREEN,
@@ -625,18 +676,18 @@ build noise mixed into the harness's report.
 idempotent — blobs are content-addressed so they land at the same key every
 time, and the tables are replaced rather than appended to.
 
-Layout follows §2's medallion mapping rather than approximating it: **binary
-blobs live once in bronze**, content-addressed at
-`bronze/blobs/sha256/ab/cd/<hash>`, and only their *derived artifacts* appear in
-silver. A PDF is not copied three times to "promote" it.
+Layout follows the layers above rather than approximating them: **binary
+blobs live once in raw**, at `synthetic-fixtures/2999/01/<dd>/<sha256>`, and
+only their *derived artifacts* appear in staging. A PDF is not copied three
+times to "promote" it.
 
-**Bronze** — 8 content-addressed blobs: 2 PDFs, 2 images plus their 2
+**Raw** — 8 blobs: 2 PDFs, 2 images plus their 2
 thumbnails, 1 WAV, 1 JSON message export. They are real files, not stand-ins:
 the PNGs decode, the PDFs open to a page of visible text. Both are synthesized
 in pure Python (`zlib` + `struct` for PNG, hand-written object syntax for PDF)
 so the client image needs no image-processing stack for three fixture pictures.
 
-**Silver** — `asset_inventory` (one row per blob: hash, key, source path, mime,
+**Staging** (the `main` schema) — `asset_inventory` (one row per blob: hash, key, source path, mime,
 size, kind, **sensitivity**, ingest timestamp, run id, plus the phase-1
 provenance columns — dataset id, sensitivity source, retention class,
 jurisdiction, KEK version), `extracted_text`,
@@ -652,8 +703,10 @@ the explorer's real-record views (#4272). The seed imports them like every other
 writer, so seeding exercises the real contract rather than a copy of it. See
 [data-lake-design/REAL_DATA_CATALOG.md](data-lake-design/REAL_DATA_CATALOG.md).
 
-**Gold** — `gold_finance_monthly`, `gold_timeline`, `gold_source_freshness`
-(green/amber/red, which is what the Overview page renders).
+**Curated** (the `curated` schema, in the curated bucket) —
+`curated.finance_monthly`, `curated.timeline`, `curated.source_freshness`
+(green/amber/red, which is what the Overview page renders). These were the
+`gold_` tables before #12991.
 
 §2 is explicit that `sensitivity=high` is **a column, not a folder convention**,
 so the one high-sensitivity fixture (a synthetic medical note) sits at the same
@@ -701,7 +754,7 @@ DuckLake's data inlining is **on by default with a row limit of 10**
 Writes under that limit are stored as rows in the catalog database and never
 reach the object store at all. The first run of the acceptance check caught it
 exactly this way: three fixture rows queried back perfectly while
-`ducklake_data_file` was empty and the bucket held nothing under `bronze/`.
+`ducklake_data_file` was empty and the bucket held no table files.
 
 This stack therefore attaches with `DATA_INLINING_ROW_LIMIT 0`, and asserts the
 result rather than trusting it.

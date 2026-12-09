@@ -48,7 +48,7 @@ Read the numbering as five separate claims, because they fail separately:
      junk bytes and a short plaintext, passes checks 2–5 and fails here. SKIP,
      never green, when no KEK is supplied or the image cannot decrypt (#4290).
 
-  7. every object under ``bronze/blobs/`` has a catalog row (#4524, F4). The
+  7. every object in the raw bucket has a catalog row (#4524, F4). The
      catalog is what the checks iterate, so a blob nobody catalogued — an
      ``aws s3 cp`` with the RW key, a half-failed loader — was invisible to
      all of the above. Listed straight from the bucket and FAILed by key.
@@ -78,7 +78,8 @@ Against a live lake, through the compose client profile::
     scripts/lake-skeleton.sh verify-at-rest      # once #4300 wires the verb
     python scripts/lake_verify_at_rest.py        # directly, with the env below
 
-Env: ``LAKE_CATALOG_DSN``, ``LAKE_S3_ENDPOINT``, ``LAKE_S3_BUCKET``,
+Env: ``LAKE_CATALOG_DSN``, ``LAKE_S3_ENDPOINT``, the five ``LAKE_S3_*_BUCKET``
+layer names (scripts/lake/layout.py),
 ``LAKE_S3_REGION``, ``AWS_ACCESS_KEY_ID``, ``AWS_SECRET_ACCESS_KEY``, and
 optionally ``LAKE_KEK_FILE`` (preferred, #10492) or ``LAKE_KEK_HEX`` (tests
 and the synthetic skeleton only) + ``LAKE_KEK_FINGERPRINT``, for checks 5
@@ -122,6 +123,7 @@ sys.path.insert(0, os.path.join(_HERE, "kek"))
 sys.path.insert(0, os.path.join(_HERE, "lake"))
 
 import catalog  # noqa: E402  — the sensitivity vocabulary, imported not copied
+import layout  # noqa: E402  — the layer buckets (system_3 #12991)
 
 # --------------------------------------------------------------------------
 # Envelope header parsing.
@@ -267,8 +269,9 @@ CHECK_UNWRAPS_UNDER_CUSTODY = "5-unwraps-under-custody"
 CHECK_DECRYPTS_TO_CONTENT = "6-decrypts-to-content-address"
 CHECK_UNCATALOGUED = "7-uncatalogued-object"
 
-#: Where catalogued object bodies live; check 7 lists this prefix.
-BLOB_PREFIX = "bronze/blobs/"
+#: Where catalogued object bodies live; check 7 lists this prefix. The whole
+#: raw bucket since system_3 #12991: raw holds blobs and nothing else.
+BLOB_PREFIX = ""
 
 
 def verify(rows, fetch_object, unwrap=None, decrypt=None, stored_keys=None):
@@ -278,8 +281,7 @@ def verify(rows, fetch_object, unwrap=None, decrypt=None, stored_keys=None):
     the object **as stored**; `unwrap(wrapped_bytes) -> dek` is the custody seam
     and is None when no KEK is available; `decrypt(body, dek) -> plaintext` is
     the decrypt seam for check 6 and is None when the image cannot decrypt;
-    `stored_keys` is every object key under ``bronze/blobs/`` as listed from the
-    bucket, for check 7 — None means "not listed", and then check 7 is not run
+    `stored_keys` is every object key in the raw bucket as listed from it, for check 7 — None means "not listed", and then check 7 is not run
     (the self-test's per-row plants), which is different from an empty list.
 
     Pure apart from the callables, which is what lets the self-test plant
@@ -494,7 +496,7 @@ def verify(rows, fetch_object, unwrap=None, decrypt=None, stored_keys=None):
         if not orphans:
             findings.append(Finding(
                 CHECK_UNCATALOGUED, PASS, "(bucket)",
-                f"{len(stored)} stored object(s) under {BLOB_PREFIX}, every one catalogued"))
+                f"{len(stored)} stored object(s) in the raw bucket, every one catalogued"))
 
     return findings
 
@@ -571,7 +573,7 @@ def _connect_lake(bucket, endpoint, region, dsn):
     )
     con.execute(
         f"ATTACH 'ducklake:postgres:{dsn}' AS lake "
-        f"(DATA_PATH 's3://{bucket}/bronze/', READ_ONLY)"
+        f"(DATA_PATH '{layout.data_path(bucket)}', READ_ONLY)"
     )
     return con
 
@@ -626,12 +628,17 @@ def _custody_decrypt():
 
 
 def run_live(argv_json=False) -> int:
-    bucket = os.environ["LAKE_S3_BUCKET"]
+    try:
+        buckets = layout.buckets_from_env(os.environ)
+    except layout.LegacyLayoutError as exc:
+        print(f"refusing: {exc}", file=sys.stderr)
+        return 2
+    bucket = buckets["raw"]
     endpoint = os.environ["LAKE_S3_ENDPOINT"]
     region = os.environ.get("LAKE_S3_REGION", "garage")
     dsn = os.environ["LAKE_CATALOG_DSN"]
 
-    con = _connect_lake(bucket, endpoint, region, dsn)
+    con = _connect_lake(buckets["staging"], endpoint, region, dsn)
     cursor = con.execute(ASSET_QUERY)
     columns = [d[0] for d in cursor.description]
     rows = [dict(zip(columns, r)) for r in cursor.fetchall()]
@@ -665,7 +672,7 @@ def run_live(argv_json=False) -> int:
     findings = verify(rows, fetch_object, unwrap, decrypt=decrypt, stored_keys=stored_keys)
     if listing_error is not None:
         findings.append(Finding(CHECK_UNCATALOGUED, FAIL, "(bucket)",
-                                f"could not list {BLOB_PREFIX}: {listing_error} — "
+                                f"could not list the raw bucket: {listing_error} — "
                                 "uncatalogued objects were not checked"))
     green, counts = verdict(findings)
     if kek_error is not None:
@@ -755,7 +762,7 @@ def _self_test() -> bool:
     def row(**overrides):
         base = {
             "sha256": digest,
-            "object_key": "bronze/blobs/sha256/aa/bb/" + digest,
+            "object_key": "synthetic-fixtures/2999/01/01/" + digest,
             "source_path": "/synthetic/documents/fake.pdf",
             "sensitivity": catalog.SENSITIVITY_HIGH,
             "wrapped_dek": wrapped_b64,
@@ -847,7 +854,7 @@ def _self_test() -> bool:
     normal_plain = b"SYNTHETIC fake invoice, stored in the clear on purpose"
     normal = row(sensitivity=catalog.SENSITIVITY_NORMAL,
                  sha256=hashlib.sha256(normal_plain).hexdigest(),
-                 object_key="bronze/blobs/sha256/cc/dd/normal",
+                 object_key="synthetic-fixtures/2999/01/02/normal",
                  kek_version=None)
     store[normal["object_key"]] = normal_plain
     findings = verify([normal], fetch, good_unwrap)
@@ -912,7 +919,7 @@ def _self_test() -> bool:
           statuses(findings, CHECK_DECRYPTS_TO_CONTENT) == [SKIP] and not green, str(counts))
 
     # --- plant 8: an object the catalog does not know about (F4) ----------
-    orphan = "bronze/blobs/sha256/43/01/gate-4301-orphan"
+    orphan = "synthetic-fixtures/2999/01/03/gate-4301-orphan"
     store[orphan] = b"%PDF-1.4 SYNTHETIC uncatalogued plaintext"
     findings = verify([healthy], fetch, good_unwrap, decrypt=fake_decrypt,
                       stored_keys=[healthy["object_key"], orphan])
@@ -938,7 +945,7 @@ def _self_test() -> bool:
     check("and a skipped check keeps the verdict off green", not green, str(counts))
 
     # --- an unreadable object is a failure, not an absence ----------------
-    findings = verify([row(object_key="bronze/blobs/sha256/no/such/key")], fetch, good_unwrap)
+    findings = verify([row(object_key="synthetic-fixtures/2999/01/04/no-such-key")], fetch, good_unwrap)
     check("an object that cannot be read is a failure",
           FAIL in statuses(findings, CHECK_STORED_IS_CIPHERTEXT))
 
