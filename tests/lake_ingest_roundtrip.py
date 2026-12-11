@@ -25,6 +25,7 @@ Run in the container test (tests/lake_ingest_unit.sh), which installs
 
 import json
 import os
+import re
 import sys
 import tempfile
 
@@ -44,7 +45,7 @@ from envelope_store import decrypt_from_storage  # noqa: E402
 # Each test gets its own bucket. `moto`'s in-process S3 persists for the whole
 # `mock_aws` context, so a shared bucket would let one test's leftovers falsify
 # another's "nothing was PUT" assertion — the assertion most worth trusting here.
-_BUCKETS = iter(f"lake-test-bronze-{n}" for n in range(1, 99))
+_BUCKETS = iter(f"lake-test-raw-{n}" for n in range(1, 99))
 
 PASSED = 0
 FAILED = 0
@@ -201,6 +202,11 @@ def test_sensitivity_and_encryption(kek):
     check("the object key is the content address of the PLAINTEXT",
           field("asset_inventory", high_row, "object_key").endswith(
               field("asset_inventory", high_row, "sha256")))
+    check("the object key is <source>/<yyyy>/<mm>/<dd>/<sha256>, dated by ingestion (#12991)",
+          re.fullmatch(
+              r"synthetic-fake-dataset-4271/\d{4}/\d{2}/\d{2}/" + field("asset_inventory", high_row, "sha256"),
+              field("asset_inventory", high_row, "object_key")) is not None,
+          field("asset_inventory", high_row, "object_key"))
 
     recovered = decrypt_from_storage(
         raw_high, field("asset_inventory", high_row, "wrapped_dek"), lambda _v: kek
@@ -536,7 +542,7 @@ def test_a_contract_shaped_catalog_is_accepted_and_appended_to(kek):
         "INSERT INTO asset_inventory VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         list(
             catalog.asset_row(
-                sha256="f" * 64, object_key="bronze/blobs/sha256/ff/ff/" + "f" * 64,
+                sha256="f" * 64, object_key="synthetic-fixtures/2999/01/01/" + "f" * 64,
                 source_path="/pre-existing.txt", mime="text/plain", size_bytes=3,
                 kind="document", sensitivity="normal", sensitivity_source="declared",
                 wrapped_dek=None, ingested_at="2026-08-01 00:00:00",

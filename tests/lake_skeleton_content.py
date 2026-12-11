@@ -12,12 +12,14 @@ Run in the lake client image's pinned DuckDB: tests/lake_skeleton_content_unit.s
 import hashlib
 import os
 import sys
+from datetime import datetime
 
 import duckdb
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "scripts", "lake"))
 import catalog  # noqa: E402
+import layout  # noqa: E402
 import skeleton_content as sc  # noqa: E402
 
 AOBJ = b"AOBJ"
@@ -59,7 +61,7 @@ def lake():
 def add(con, store, *, dataset, sensitivity="normal", year=2999, path="SYNTHETIC — note.txt",
         body=b"SYNTHETIC body", encrypted=False, corrupt=False, key_digest=None):
     digest = hashlib.sha256(body).hexdigest()
-    key = f"bronze/blobs/sha256/{digest[:2]}/{digest[2:4]}/{key_digest or digest}"
+    key = layout.raw_key(dataset or "unlabelled", datetime(year, 1, 1), key_digest or digest)
     stored = (AOBJ + b"\x01" + b"ciphertext" if encrypted else body)
     if corrupt:
         stored = (b"XXXX" + stored[4:]) if encrypted else stored + b"!"

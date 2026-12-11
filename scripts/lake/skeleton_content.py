@@ -30,6 +30,7 @@ caller prints and counts. Stdlib only, so the tests need nothing but DuckDB.
 from __future__ import annotations
 
 import hashlib
+import re
 
 PASS, FAIL, SKIP = "PASS", "FAIL", "SKIP"
 
@@ -91,6 +92,11 @@ def fixture_dates(con, fixture_id: str):
     )
 
 
+# A raw object key, <source>/<yyyy>/<mm>/<dd>/<sha256> (scripts/lake/layout.py):
+# structural, not prose, so the guardrail below does not read it as a value.
+_RAW_KEY = re.compile(r"[a-z0-9-]+/[0-9]{4}/[0-9]{2}/[0-9]{2}/[0-9a-f]{64}")
+
+
 def content_addressing(con, read_blob, aobj_magic: bytes):
     """Every blob, real or fixture, is stored at its own content address.
 
@@ -141,15 +147,18 @@ def self_labelling(con, fixture_id: str, tables, markers, allowed):
         )
     leaks = []
     for table in tables:
-        for col_name, col_type, *_ in con.execute(f"DESCRIBE lake.main.{table}").fetchall():
+        # A bare name is in `main` (the staging layer); a curated mart is
+        # named with its schema, e.g. `curated.timeline` (system_3 #12991).
+        qualified = f"lake.{table}" if "." in table else f"lake.main.{table}"
+        for col_name, col_type, *_ in con.execute(f"DESCRIBE {qualified}").fetchall():
             if "VARCHAR" not in col_type:
                 continue
             for (value,) in con.execute(
-                f"SELECT DISTINCT {col_name} FROM lake.main.{table} WHERE {col_name} IS NOT NULL"  # noqa: S608 - names come from DESCRIBE
+                f"SELECT DISTINCT {col_name} FROM {qualified} WHERE {col_name} IS NOT NULL"  # noqa: S608 - names come from DESCRIBE
             ).fetchall():
                 v = str(value)
                 # Hashes, object keys and month strings are structural, not prose.
-                if v in allowed or all(c in "0123456789abcdef" for c in v) or v.startswith("bronze/blobs/"):
+                if v in allowed or all(c in "0123456789abcdef" for c in v) or _RAW_KEY.fullmatch(v):
                     continue
                 if not any(m in v for m in markers):
                     leaks.append(f"{table}.{col_name}={v!r}")

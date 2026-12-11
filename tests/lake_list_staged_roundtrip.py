@@ -91,7 +91,7 @@ class FailingList:
     """A client whose listing fails, as Garage being down would."""
 
     def get_paginator(self, _name):
-        raise RuntimeError("listing unavailable: bronze/staging/up-1111/SYNTHETIC-name.pdf")
+        raise RuntimeError("listing unavailable: uploads/up-1111/SYNTHETIC-name.pdf")
 
 
 def fresh_catalog(with_skipped=True):
@@ -115,9 +115,9 @@ def fresh_catalog(with_skipped=True):
 
 
 def stage(client, bucket, upload_id, man=None, raw=None):
-    client.put_object(Bucket=bucket, Key=f"bronze/staging/{upload_id}/object", Body=b"SYNTHETIC PAYLOAD - NOT REAL")
+    client.put_object(Bucket=bucket, Key=f"uploads/{upload_id}/object", Body=b"SYNTHETIC PAYLOAD - NOT REAL")
     body = raw if raw is not None else json.dumps(man).encode()
-    client.put_object(Bucket=bucket, Key=f"bronze/staging/{upload_id}/manifest.json", Body=body)
+    client.put_object(Bucket=bucket, Key=f"uploads/{upload_id}/manifest.json", Body=body)
 
 
 def rows(con):
@@ -166,8 +166,8 @@ def main():
     check("the summary carries counts and ids only", summary == {"listed": 2, "written": 2, "skipped_ids": []}, str(summary))
 
     # The run mirrors staging: an upload removed by hand leaves the table.
-    raw_client.delete_object(Bucket=bucket, Key="bronze/staging/up-2222/object")
-    raw_client.delete_object(Bucket=bucket, Key="bronze/staging/up-2222/manifest.json")
+    raw_client.delete_object(Bucket=bucket, Key="uploads/up-2222/object")
+    raw_client.delete_object(Bucket=bucket, Key="uploads/up-2222/manifest.json")
     t2 = t1 + timedelta(minutes=5)
     job.run(s3, bucket, con, "cat.public", now=t2)
     check("a removed upload drops out at the next run", [r[0] for r in rows(con)] == ["up-1111"], str(rows(con)))
@@ -181,10 +181,10 @@ def main():
     check("unreadable and malformed manifests are left out", [r[0] for r in rows(con)] == ["up-1111"], str(rows(con)))
     check("their ids are reported", summary["skipped_ids"] == ["up-3333", "up-4444"], str(summary))
     check("the stamp records how many were left out (c75275)", skipped_count(con) == 2, str(skipped_count(con)))
-    raw_client.delete_object(Bucket=bucket, Key="bronze/staging/up-3333/manifest.json")
-    raw_client.delete_object(Bucket=bucket, Key="bronze/staging/up-3333/object")
-    raw_client.delete_object(Bucket=bucket, Key="bronze/staging/up-4444/manifest.json")
-    raw_client.delete_object(Bucket=bucket, Key="bronze/staging/up-4444/object")
+    raw_client.delete_object(Bucket=bucket, Key="uploads/up-3333/manifest.json")
+    raw_client.delete_object(Bucket=bucket, Key="uploads/up-3333/object")
+    raw_client.delete_object(Bucket=bucket, Key="uploads/up-4444/manifest.json")
+    raw_client.delete_object(Bucket=bucket, Key="uploads/up-4444/object")
 
     # A failed listing writes nothing: the rows and the stamp stay as they were.
     before_rows, before_stamp = rows(con), stamp(con)
@@ -197,8 +197,8 @@ def main():
     check("a failed listing leaves the rows and read_at as they were", rows(con) == before_rows and stamp(con) == before_stamp, str(stamp(con)))
 
     # An empty staging still stamps read_at, with count 0.
-    raw_client.delete_object(Bucket=bucket, Key="bronze/staging/up-1111/object")
-    raw_client.delete_object(Bucket=bucket, Key="bronze/staging/up-1111/manifest.json")
+    raw_client.delete_object(Bucket=bucket, Key="uploads/up-1111/object")
+    raw_client.delete_object(Bucket=bucket, Key="uploads/up-1111/manifest.json")
     t5 = t3 + timedelta(minutes=10)
     job.run(s3, bucket, con, "cat.public", now=t5)
     check("an empty staging leaves no rows", rows(con) == [], str(rows(con)))
@@ -214,7 +214,7 @@ def main():
     # main(): missing credentials write nothing, say so in one line, exit 2.
     err = io.StringIO()
     with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
-        code = job.main(env={"LAKE_S3_ENDPOINT": "x", "LAKE_S3_REGION": "garage", "LAKE_S3_STAGING_BUCKET": bucket})
+        code = job.main(env={"LAKE_S3_ENDPOINT": "x", "LAKE_S3_REGION": "garage", "LAKE_S3_LANDING_BUCKET": bucket})
     lines = [line for line in err.getvalue().splitlines() if line.strip()]
     check("missing credentials exit 2", code == 2, str(code))
     check("missing credentials say so in exactly one line", len(lines) == 1 and "refused: not provisioned" in lines[0], str(lines))
@@ -272,7 +272,7 @@ def main():
             return cat_con.execute(sql, *args)
 
     env = {name: "x" for name in job.REQUIRED_ENV}
-    env["LAKE_S3_STAGING_BUCKET"] = main_bucket
+    env["LAKE_S3_LANDING_BUCKET"] = main_bucket
     real_client, real_connect = boto3.client, duckdb.connect
     boto3.client, duckdb.connect = (lambda *a, **k: raw_client), (lambda *a, **k: AttachedCatalog())
     main_out, main_err = io.StringIO(), io.StringIO()

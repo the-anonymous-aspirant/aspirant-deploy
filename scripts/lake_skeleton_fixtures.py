@@ -5,28 +5,31 @@ DATA_LAKE_DESIGN.md §2 (medallion mapping) and §11.0 (guardrail).
 The fixtures exist to make the explorer walkable before any real data exists,
 so they have two jobs and the second one is the safety-critical one:
 
-  1. exercise every shape the explorer must render — tabular silver tables,
-     content-addressed bronze blobs, PDFs and images with extracted text and
-     thumbnails, an asset inventory carrying a `sensitivity=high` row, and gold
-     marts;
+  1. exercise every shape the explorer must render — tabular staging tables,
+     raw blobs named by their sha256, PDFs and images with extracted text and
+     thumbnails, an asset inventory carrying a `sensitivity=high` row, and
+     curated marts;
   2. be impossible to mistake for the operator's data. Absurd names, dates in
      2999, amounts in a reserved range, and every free-text field prefixed
      `SYNTHETIC — ` or `FAKE-`. A screenshot of this data must never raise the
      question "wait, is that real?".
 
-§2's layer contracts are followed rather than approximated: binary blobs live
-once in bronze, content-addressed at `bronze/blobs/sha256/ab/cd/<hash>`, and
-only their *derived artifacts* (extracted text, thumbnails, metadata rows)
-appear in silver. Copying a PDF three times to "promote" it would be cargo cult.
+The layer contracts are followed rather than approximated (one bucket per
+layer, system_3 #12991, scripts/lake/layout.py): binary blobs live once in raw,
+at `<source>/<yyyy>/<mm>/<dd>/<sha256>`, and only their *derived artifacts*
+(extracted text, thumbnails, metadata rows) appear in staging. Copying a PDF
+three times to "promote" it would be cargo cult.
 
-Idempotent: content-addressed blobs land at the same key on every run, and the
-silver/gold tables are replaced rather than appended to.
+Idempotent: each blob's key is dated by its fixed fake ingestion day, so it
+lands at the same key on every run, and the staging and curated tables are
+replaced rather than appended to.
 
 Run it with `scripts/lake-skeleton.sh seed`.
 """
 
 import hashlib
 import os
+from datetime import datetime
 import struct
 import sys
 import zlib
@@ -49,8 +52,13 @@ from kek_loader import ENV_KEK_FINGERPRINT, ENV_KEK_HEX, load_kek_from_env  # no
 # client container beside /work/kek.
 sys.path.insert(0, os.path.join(_HERE, "lake"))
 import catalog  # noqa: E402
+import layout  # noqa: E402
 
-BUCKET = os.environ["LAKE_S3_BUCKET"]
+try:
+    BUCKETS = layout.buckets_from_env(os.environ)
+except layout.LegacyLayoutError as exc:
+    sys.exit(f"refusing to seed: {exc}")
+BUCKET = BUCKETS["raw"]
 ENDPOINT = os.environ["LAKE_S3_ENDPOINT"]
 REGION = os.environ["LAKE_S3_REGION"]
 DSN = os.environ["LAKE_CATALOG_DSN"]
@@ -159,7 +167,7 @@ def make_pdf(title, body_line):
 
 
 # --------------------------------------------------------------------------
-# Bronze — content-addressed blobs at §2's exact layout.
+# Raw — blobs named by their sha256, under <source>/<yyyy>/<mm>/<dd>/
 # --------------------------------------------------------------------------
 
 s3 = boto3.client(
@@ -171,22 +179,27 @@ s3 = boto3.client(
 )
 
 
+def fixture_day(i):
+    """The fake ingestion day of the i-th blob: its key's date and its row's."""
+    return datetime(FAKE_YEAR, 1, (i % 9) + 1, (i % 9) + 1, 11, 11)
+
+
 def put_blob(payload, stored_body=None):
-    """Store a blob at bronze/blobs/sha256/ab/cd/<hash>; return (hash, key, size).
+    """Store a blob at <source>/<yyyy>/<mm>/<dd>/<sha256> in raw; return (hash, key, size).
 
     The content address and reported size are of the *plaintext* ``payload`` — a
     blob's identity and size are stable across encryption, and keying by the
-    plaintext hash keeps the silver joins (extracted_text, image_metadata) and
+    plaintext hash keeps the staging joins (extracted_text, image_metadata) and
     lets the read path verify the decrypted bytes against the row. ``stored_body``,
     when given, is the bytes actually PUT (the envelope-encrypted object); §9 says
     the high-sensitivity marker is an inventory *column*, not a folder convention,
     so an encrypted blob sits at the same key layout and differs only in its row.
 
-    The two-level prefix is not decoration: it keeps any single listing prefix
-    small once the real lake holds hundreds of thousands of blobs.
+    The date is the blob's fixed fake ingestion day (``fixture_day``), the same
+    one its inventory row records.
     """
     digest = hashlib.sha256(payload).hexdigest()
-    key = f"bronze/blobs/sha256/{digest[:2]}/{digest[2:4]}/{digest}"
+    key = layout.raw_key(SYNTHETIC_DATASET_ID, fixture_day(len(BLOBS)), digest)
     s3.put_object(Bucket=BUCKET, Key=key, Body=payload if stored_body is None else stored_body)
     return digest, key, len(payload)
 
@@ -250,7 +263,7 @@ pdf_medical = blob(
 )
 
 # Images plus their thumbnails. The thumbnail is its own blob: §2 puts derived
-# artifacts in silver, and the inventory row points at both.
+# artifacts in staging, and the inventory row points at both.
 img_full = blob(
     "image", "/synthetic/photos/fake-photo-teal.png", "image/png", make_png(64, 48, (0, 128, 128)),
     sensitivity="normal",
@@ -292,10 +305,10 @@ messages_export = blob(
     sensitivity="normal",
 )
 
-print(f"bronze: {len(BLOBS)} content-addressed blobs")
+print(f"raw: {len(BLOBS)} blobs")
 
 # --------------------------------------------------------------------------
-# Silver + gold — DuckLake-managed tables.
+# Staging + curated — DuckLake-managed tables.
 # --------------------------------------------------------------------------
 
 con = duckdb.connect()
@@ -316,9 +329,12 @@ con.execute(
 # docs/LAKE_SKELETON.md — it would route real data around §9's encryption.
 con.execute(
     f"ATTACH 'ducklake:postgres:{DSN}' AS lake "
-    f"(DATA_PATH 's3://{BUCKET}/bronze/', DATA_INLINING_ROW_LIMIT 0)"
+    f"(DATA_PATH '{layout.data_path(BUCKETS['staging'])}', DATA_INLINING_ROW_LIMIT 0)"
 )
 con.execute("USE lake")
+# The curated marts below write into their own bucket.
+for line in layout.ensure_layer_schemas(con, BUCKETS):
+    print(line)
 
 
 # Real-data guard (system_3 #10513): `replace()` unconditionally drops and
@@ -364,10 +380,10 @@ def replace(table, columns, rows):
     con.execute(f"CREATE TABLE {table} ({columns})")
     placeholders = ", ".join("?" for _ in rows[0])
     con.executemany(f"INSERT INTO {table} VALUES ({placeholders})", rows)
-    print(f"silver/gold: {table} — {len(rows)} row(s)")
+    print(f"table: {table} — {len(rows)} row(s)")
 
 
-# --- silver: asset inventory (one row per blob, §2's blob catalog) ---------
+# --- staging: asset inventory (one row per blob, §2's blob catalog) ---------
 # Schema and row order come from scripts/lake/catalog.py (#4270), shared with the
 # real ingest runner. catalog.asset_row() refuses an incoherent row — a high row
 # with no wrapped DEK, a normal row carrying one — so the seed cannot write the
@@ -383,7 +399,7 @@ replace(
             # base64 wrapped DEK for a sensitivity=high blob; NULL otherwise. The
             # read path (explorer, #4199) keys "is this encrypted?" on this column.
             wrapped_dek=b["wrapped_dek"], kek_version=b["kek_version"],
-            ingested_at=f"{FAKE_YEAR}-01-0{(i % 9) + 1} 0{(i % 9) + 1}:11:11",
+            ingested_at=fixture_day(i).strftime("%Y-%m-%d %H:%M:%S"),
             ingest_run_id=f"FAKE-RUN-{(i % 3) + 1:03d}",
             # The fixtures are their own dataset, and an obviously fake one — a
             # real dataset_id points at an operator intake record (#4269).
@@ -395,7 +411,7 @@ replace(
     ],
 )
 
-# --- silver: extracted text (derived from the PDF blobs) ------------------
+# --- staging: extracted text (derived from the PDF blobs) ------------------
 replace(
     "extracted_text",
     "sha256 VARCHAR, page INTEGER, content VARCHAR, extractor VARCHAR",
@@ -405,7 +421,7 @@ replace(
     ],
 )
 
-# --- silver: image metadata + thumbnail refs ------------------------------
+# --- staging: image metadata + thumbnail refs ------------------------------
 replace(
     "image_metadata",
     """
@@ -418,14 +434,14 @@ replace(
     ],
 )
 
-# --- silver: audio transcripts -------------------------------------------
+# --- staging: audio transcripts -------------------------------------------
 replace(
     "audio_transcripts",
     "sha256 VARCHAR, duration_seconds DOUBLE, transcript VARCHAR, model VARCHAR",
     [(audio_blob, 0.1, "SYNTHETIC — this transcript is fake. FAKE-UTTERANCE-001", "FAKE-whisper-0.0.0")],
 )
 
-# --- silver: unified messages (§2 folds all channels into one table) ------
+# --- staging: unified messages (§2 folds all channels into one table) ------
 replace(
     "messages",
     """
@@ -440,7 +456,7 @@ replace(
     ],
 )
 
-# --- silver: a typed table export, standing in for a Postgres source ------
+# --- staging: a typed table export, standing in for a Postgres source ------
 replace(
     "finance_transactions",
     "txn_id VARCHAR, booked_on DATE, counterparty VARCHAR, amount_eur DOUBLE, category VARCHAR",
@@ -451,15 +467,17 @@ replace(
     ],
 )
 
-# --- gold: curated marts the Overview page reads --------------------------
+# --- curated: the marts the Overview page reads ---------------------------
+# In the `curated` schema, whose data path is the curated bucket. Before
+# system_3 #12991 these were the `gold_` tables in `main`.
 replace(
-    "gold_finance_monthly",
+    "curated.finance_monthly",
     "month VARCHAR, txn_count BIGINT, total_eur DOUBLE",
     [(f"{FAKE_YEAR}-{m:02d}", 1, round(11.11 * m, 2)) for m in range(1, 13)],
 )
 
 replace(
-    "gold_timeline",
+    "curated.timeline",
     "happened_on DATE, source VARCHAR, entity VARCHAR, summary VARCHAR",
     [
         (f"{FAKE_YEAR}-01-01", "SYNTHETIC — fake-source-a", PEOPLE[0], "SYNTHETIC — placeholder timeline event 1"),
@@ -469,7 +487,7 @@ replace(
 )
 
 replace(
-    "gold_source_freshness",
+    "curated.source_freshness",
     """
     source VARCHAR, last_run_id VARCHAR, last_success_on DATE,
     sla_hours INTEGER, status VARCHAR
@@ -481,7 +499,7 @@ replace(
     ],
 )
 
-# --- silver: the connector run ledger (§8's Runs & health page) -----------
+# --- staging: the connector run ledger (§8's Runs & health page) -----------
 # Schema and row order from scripts/lake/catalog.py (#4270). The ledger gained
 # the audit columns a real load has to answer for — which dataset, which runner,
 # which KEK, and how the objects split by sensitivity.
@@ -511,5 +529,5 @@ replace(
     ],
 )
 
-print("\nseeded: bronze blobs + 8 silver/gold tables")
+print("\nseeded: raw blobs + 8 staging/curated tables")
 sys.exit(0)

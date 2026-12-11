@@ -1,6 +1,6 @@
 """Load REAL records into the lake: manifest in, encrypted blobs + catalog rows out.
 
-DATA_LAKE_DESIGN.md §2 (bronze blobs + blob catalog), §8.6 (connector ledger),
+DATA_LAKE_DESIGN.md §2 (raw blobs + blob catalog), §8.6 (connector ledger),
 §9 (layer 2 envelope encryption). Task **#4271** (`#4238-B1`), layer 1 of the
 phase-1 real-data epic #4238.
 
@@ -33,11 +33,14 @@ has already written 3,999 objects the operator now has to reason about, and
 *then* the `asset_inventory` row is written, and re-runs skip on the presence of
 the row. Ordered the other way, a crash between the two would leave a row
 promising an object that is not there — a silent hole a reader only discovers
-years later. Ordered this way, a crash leaves an orphan object that the next run
-overwrites with the identical key and a row that matches it. Objects are
-content-addressed, so the re-PUT is idempotent for ``normal`` data and, for
-``high`` data, replaces one valid ciphertext with another valid ciphertext whose
-wrapped DEK is written in the same iteration.
+years later. Ordered this way, a crash leaves an orphan object and no row. A
+re-run the same day writes the identical key again, with a row that matches it.
+A re-run on a later day writes under its own day's folder (raw keys are dated,
+scripts/lake/layout.py), and the earlier orphan stays: an object no row names,
+which no reader reaches and a sweep can find. The file name is the plaintext's
+sha256, so a same-day re-PUT is idempotent for ``normal`` data and, for
+``high`` data, replaces one valid ciphertext with another valid ciphertext
+whose wrapped DEK is written in the same iteration.
 
 That last point is why a re-run must skip on the row rather than blindly re-PUT:
 re-encrypting a ``high`` blob mints a fresh DEK, so the *old* row's `wrapped_dek`
@@ -52,7 +55,7 @@ no data.
 
 Idempotence keys on `sha256`, globally
 --------------------------------------
-§2 defines `asset_inventory` as one row per content-addressed bronze blob, so
+§2 defines `asset_inventory` as one row per raw blob, named by its sha256, so
 "have I already loaded this?" is a question about the blob, not about the blob
 *within this dataset*. The consequence is worth stating plainly rather than
 discovering: a byte-identical file present in two datasets is stored once and
@@ -101,6 +104,7 @@ from kek_loader import (  # noqa: E402
 )
 
 import catalog  # noqa: E402
+import layout  # noqa: E402
 
 #: Recorded in every `ingest_runs` row. Bump on a change to what the runner
 #: writes — a reader years from now needs to know which code produced a row,
@@ -111,11 +115,6 @@ RUNNER_VERSION = "lake-ingest-1.0.0"
 #: records it too (that copy is the authoritative one, per #4270); the column is
 #: the queryable duplicate.
 DEFAULT_KEK_VERSION = 1
-
-#: §2's content-addressed bronze layout. Two levels of prefix so that no single
-#: listing prefix grows unbounded once the lake holds hundreds of thousands of
-#: blobs.
-BLOB_PREFIX = "bronze/blobs/sha256"
 
 
 class ManifestError(ValueError):
@@ -152,7 +151,7 @@ class MissingKekError(RuntimeError):
 def _kind_for(mime: str) -> str:
     """A coarse `kind` for a record that did not declare one.
 
-    Deliberately coarse. `kind` drives which silver table a later enrichment
+    Deliberately coarse. `kind` drives which staging table a later enrichment
     step will populate, and guessing finely from a MIME type produces confident
     wrong answers; an honest ``blob`` is better than a wrong ``document``.
     """
@@ -373,8 +372,9 @@ def new_run_id(now: datetime) -> str:
     return f"INGEST-{now.strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
 
 
-def _blob_key(digest: str) -> str:
-    return f"{BLOB_PREFIX}/{digest[:2]}/{digest[2:4]}/{digest}"
+def _blob_key(dataset_id: str, now: datetime, digest: str) -> str:
+    """The raw bucket's key: <source>/<yyyy>/<mm>/<dd>/<sha256> (scripts/lake/layout.py)."""
+    return layout.raw_key(dataset_id, now, digest)
 
 
 def ingest(
@@ -513,16 +513,16 @@ def ingest(
         stored_body, wrapped_dek = storage_body_and_wrapped_dek(
             payload, sensitivity, kek if is_high else b"", kek_version
         )
-        key = _blob_key(digest)
+        key = _blob_key(manifest["dataset_id"], now, digest)
 
         # PUT first, row second. The row is the commit marker — see the module
-        # docstring, property 2. A crash between the two leaves an orphan object
-        # that the next run overwrites, not a row pointing at nothing.
+        # docstring, property 2. A crash between the two leaves an orphan object,
+        # not a row pointing at nothing.
         s3.put_object(Bucket=bucket, Key=key, Body=stored_body)
         store.add_asset(
             catalog.asset_row(
                 # The content address and size are of the PLAINTEXT: a blob's
-                # identity must not change when it is encrypted, or the silver
+                # identity must not change when it is encrypted, or the staging
                 # joins break and the read path cannot check what it decrypted.
                 sha256=digest,
                 object_key=key,
@@ -562,8 +562,13 @@ def ingest(
 # --------------------------------------------------------------------------
 
 
-def _connect_lake(bucket: str, endpoint: str, region: str, dsn: str):
-    """Attach the DuckLake catalog over Postgres with Garage as the data path."""
+def _connect_lake(staging_bucket: str, endpoint: str, region: str, dsn: str):
+    """Attach the DuckLake catalog over Postgres, its tables in the staging layer's bucket.
+
+    The intermediate and curated schemas carry their own buckets in the
+    catalog (scripts/lake/layout.py); `main`, the staging layer, writes under
+    this DATA_PATH.
+    """
     import duckdb
 
     con = duckdb.connect()
@@ -584,7 +589,7 @@ def _connect_lake(bucket: str, endpoint: str, region: str, dsn: str):
     # §9's encryption entirely.
     con.execute(
         f"ATTACH 'ducklake:postgres:{dsn}' AS lake "
-        f"(DATA_PATH 's3://{bucket}/bronze/', DATA_INLINING_ROW_LIMIT 0)"
+        f"(DATA_PATH '{layout.data_path(staging_bucket)}', DATA_INLINING_ROW_LIMIT 0)"
     )
     con.execute("USE lake")
     return con
@@ -631,7 +636,11 @@ def main(argv=None) -> int:
     else:
         import boto3
 
-        bucket = os.environ["LAKE_S3_BUCKET"]
+        try:
+            buckets = layout.buckets_from_env(os.environ)
+        except layout.LegacyLayoutError as exc:
+            print(f"refusing: {exc}", file=sys.stderr)
+            return 2
         endpoint = os.environ["LAKE_S3_ENDPOINT"]
         region = os.environ["LAKE_S3_REGION"]
         s3 = boto3.client(
@@ -641,9 +650,9 @@ def main(argv=None) -> int:
             aws_secret_access_key=os.environ["AWS_SECRET_ACCESS_KEY"],
             region_name=region,
         )
-        con = _connect_lake(bucket, endpoint, region, os.environ["LAKE_CATALOG_DSN"])
+        con = _connect_lake(buckets["staging"], endpoint, region, os.environ["LAKE_CATALOG_DSN"])
         summary = ingest(
-            manifest, s3=s3, bucket=bucket, store=DuckDBCatalogStore(con), kek=kek,
+            manifest, s3=s3, bucket=buckets["raw"], store=DuckDBCatalogStore(con), kek=kek,
             kek_version=kek_version,
         )
 

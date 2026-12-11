@@ -317,7 +317,8 @@ the run directory is kept so a retry can load it, and the wrapper says
 
 What lands in the lake, per run:
 
-- one object under `bronze/blobs/sha256/<aa>/<bb>/<sha256>` holding the run's
+- one object in the raw bucket at `gmail/<yyyy>/<mm>/<dd>/<sha256>` (system_3
+  #12991), holding the run's
   `messages.json` as an `AOBJ` envelope (AES-256-GCM under a fresh DEK, the DEK
   wrapped under the lake KEK); the plaintext never reaches Garage;
 - one `asset_inventory` row: `dataset_id gmail`, `kind message_export`,

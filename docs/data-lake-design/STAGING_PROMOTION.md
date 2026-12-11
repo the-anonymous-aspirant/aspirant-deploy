@@ -4,7 +4,7 @@ Task #9758 (`#9546-A2`), child E2 of the explorer-upload epic #4121 (`#9546`,
 child E). Implemented by `scripts/lake_promote_staging.py`; tested by
 `tests/lake_promote_staging_unit.sh`.
 
-DATA_LAKE_DESIGN.md §2 (bronze blobs + blob catalog), §8.6 (connector ledger),
+DATA_LAKE_DESIGN.md §2 (raw blobs + blob catalog), §8.6 (connector ledger),
 §9 (layer 2 envelope encryption). Reads the catalog contract from
 `scripts/lake/catalog.py` (#4270, `REAL_DATA_CATALOG.md`) and the object
 crypto from `scripts/kek/` (#4133/#4134/#9546-A1, `KEK_CEREMONY.md`). It
@@ -33,9 +33,14 @@ cleaning up after itself.
 
 ## The staged-object layout
 
+The upload area is the landing bucket since system_3 #12991; it was the
+staging bucket, under `bronze/staging/`, before. This document keeps
+"staging" in its name and in "staged upload", which mean a file waiting in
+landing.
+
 ```
-<staging bucket>/bronze/staging/<upload_id>/object         the assembled bytes, as uploaded
-<staging bucket>/bronze/staging/<upload_id>/manifest.json   the claim about those bytes
+<landing bucket>/uploads/<upload_id>/object         the assembled bytes, as uploaded
+<landing bucket>/uploads/<upload_id>/manifest.json   the claim about those bytes
 ```
 
 `upload_id` is allocated by #9547's `init` endpoint and is otherwise opaque to
@@ -93,20 +98,20 @@ merge):
   plaintext it reads and confirms it still matches `claimed_sha256` before
   the spooled ciphertext is trusted enough to PUT.
 - `sensitivity=normal`: after the server-side `copy_object`, the runner
-  re-hashes the **destination** — the bronze object — and refuses (deleting
-  the bad bronze object) on a mismatch. This is the authoritative check: the
-  uploader's key cannot write bronze, so a hash of what actually landed there
+  re-hashes the **destination** — the raw object — and refuses (deleting
+  the bad raw object) on a mismatch. This is the authoritative check: the
+  uploader's key cannot write raw, so a hash of what actually landed there
   cannot be raced the way a second read of the staging-side object could be.
 
 ### 2. `normal` is a server-side copy; `high` is a streamed `/scratch` spool
 
-- **`normal`**: `copy_object` from the staging bucket straight to
-  `bronze/blobs/sha256/<hash>`. The bytes never pass through this process —
+- **`normal`**: `copy_object` from the landing bucket straight to
+  `explorer-upload-<bucket>/<yyyy>/<mm>/<dd>/<hash>` in the raw bucket. The bytes never pass through this process —
   Garage copies them server-side.
 - **`high`**: streamed through `encrypt_for_storage_stream` (#9546-A1 +
   `envelope_store.py`) into a temp file under a `/scratch`-backed spool
   directory (LUKS at rest, per `KEK_CEREMONY.md`), then that spool file is PUT
-  to bronze in one request and deleted. Plaintext never touches an
+  to raw in one request and deleted. Plaintext never touches an
   unencrypted disk and never sits fully in memory — the encryptor holds one
   chunk (8 MiB) at a time, the same bound #9546-A1 established for the
   in-memory writer it replaces.
@@ -122,8 +127,10 @@ Per upload: promote (copy or encrypt-and-PUT), **then** write the
 `asset_inventory` row, **then** delete the staged `object` and `manifest.json`.
 A crash between any two steps is recoverable on the next run:
 
-- between promote and the row: an orphan bronze object the next run's
-  re-promote (same content address) overwrites harmlessly;
+- between promote and the row: an orphan raw object. A re-promote the same
+  day writes the same key and overwrites it harmlessly; one on a later day
+  writes under its own day's folder, and the orphan stays, an object no row
+  names (`verify-at-rest` check 7 lists it);
 - between the row and the delete: a staged duplicate whose `claimed_sha256`
   is already in the catalog's skip set. The next run recognises this (it is
   the one case where a known digest is *not* simply skipped) and finishes the
@@ -211,15 +218,17 @@ records the refusal in the ledger as a failed run; a `--dry-run` records
 nothing.
 
 Directly, outside compose: `python scripts/lake_promote_staging.py [--dry-run] [--normal-only]`.
-It needs these in the environment: `LAKE_S3_*`, `LAKE_S3_STAGING_BUCKET`,
+It needs these in the environment: `LAKE_S3_*`, the five layer bucket names
+(`LAKE_S3_LANDING_BUCKET`, `LAKE_S3_RAW_BUCKET` and the rest; see
+`LAKE_SKELETON.md`),
 `AWS_*`, `LAKE_CATALOG_DSN` and `LAKE_SPOOL_DIR` (default `/scratch-spool`).
 For a staged `high` upload it also needs the key, as `LAKE_KEK_FILE` (preferred)
-or `LAKE_KEK_HEX`, plus `LAKE_KEK_FINGERPRINT`. Only the staging-bucket name and
-the spool directory are new over `lake_ingest.py`'s own variables.
+or `LAKE_KEK_HEX`, plus `LAKE_KEK_FINGERPRINT`. Only the spool directory is
+new over `lake_ingest.py`'s own variables.
 
 The runner key (`lake-skeleton-rw` on the skeleton; the prod grant is noted on
-#9601 per #9546 c59561 finding 3) needs read, write and delete on the staging
-bucket and its existing read/write on bronze — no new provisioning beyond
+#9601 per #9546 c59561 finding 3) needs read, write and delete on the landing
+bucket and its existing read/write on raw — no new provisioning beyond
 what `lake-skeleton.sh`'s `bootstrap_garage` already grants it.
 
 ## What this subtask did NOT do

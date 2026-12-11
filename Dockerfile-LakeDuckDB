@@ -43,7 +43,7 @@ FROM python:3.12-slim@sha256:a0f57064cbdcd6285fa45f51237ab0b35ea8ebaed06a1f5973e
 # raises on any result carrying a TIMESTAMP WITH TIME ZONE, which includes
 # DuckLake's snapshots() — the table you reach for first when debugging.
 # boto3: DuckDB writes parquet well but cannot PUT arbitrary binary, and §2's
-# bronze layer is content-addressed *blobs*. The real ingest-runner is specified
+# raw layer is *blobs* named by their sha256. The real ingest-runner is specified
 # as "Python + rclone + DuckDB" (§5), so an S3 client belongs here regardless.
 # cryptography: the ingest runner envelope-encrypts sensitivity=high blobs before
 # the Garage PUT (§9 layer 2, task #4134) via scripts/kek/dek_envelope.py, which

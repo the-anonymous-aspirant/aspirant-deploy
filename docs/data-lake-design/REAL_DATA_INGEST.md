@@ -3,7 +3,7 @@
 Task #4271 (`#4238-B1`), layer 1 of the phase-1 real-data epic (system_3 #4238).
 Implemented by `scripts/lake_ingest.py`; tested by `tests/lake_ingest_unit.sh`.
 
-DATA_LAKE_DESIGN.md §2 (bronze blobs + blob catalog), §8.6 (connector ledger),
+DATA_LAKE_DESIGN.md §2 (raw blobs + blob catalog), §8.6 (connector ledger),
 §9 (layer 2 envelope encryption). That document is substrate-resident, not a
 file in this repo — see `aspirant-deploy-conventions-and-lake-design-source`.
 
@@ -158,7 +158,7 @@ reader is someone whose bulk load just stopped.
 
 ## Idempotence keys on `sha256`, globally
 
-§2 defines `asset_inventory` as one row per content-addressed bronze blob, so
+§2 defines `asset_inventory` as one row per raw blob, named by its sha256, so
 "have I already loaded this?" is a question about the blob, not about the blob
 *within this dataset*.
 

@@ -2,7 +2,7 @@
 
 Task #9758 (`#9546-A2`), child E2 of the explorer-upload epic #4121 (`#9546`).
 DATA_LAKE_DESIGN.md §9 layer 2 success criterion, applied to promotion: a
-`high` object read raw from bronze is NOT plaintext, and nothing is served
+`high` object read raw from raw is NOT plaintext, and nothing is served
 before it has a catalog row.
 
 What this exercises
@@ -23,6 +23,7 @@ Run in the container test (tests/lake_promote_staging_unit.sh), which installs
 import hashlib
 import json
 import os
+import re
 import sys
 import tempfile
 
@@ -43,7 +44,7 @@ from envelope_store import decrypt_from_storage  # noqa: E402
 # whole mock_aws context, so a shared bucket would let one test's leftovers
 # falsify another's "nothing was promoted" assertion.
 _BUCKET_PAIRS = iter(
-    (f"lake-test-bronze-{n}", f"lake-test-staging-{n}") for n in range(1, 99)
+    (f"lake-test-raw-{n}", f"lake-test-landing-{n}") for n in range(1, 99)
 )
 
 PASSED = 0
@@ -69,11 +70,11 @@ INVOICE = b"SYNTHETIC INVOICE - NOT REAL. Billed to: SYNTHETIC - Ada Notarealper
 
 
 def fresh_buckets():
-    bronze, staging = next(_BUCKET_PAIRS)
+    raw_bucket, landing = next(_BUCKET_PAIRS)
     client = boto3.client("s3", region_name="us-east-1")
-    client.create_bucket(Bucket=bronze)
-    client.create_bucket(Bucket=staging)
-    return client, bronze, staging
+    client.create_bucket(Bucket=raw_bucket)
+    client.create_bucket(Bucket=landing)
+    return client, raw_bucket, landing
 
 
 def fresh_store():
@@ -81,14 +82,25 @@ def fresh_store():
     return promote_mod.DuckDBCatalogStore(duckdb.connect())
 
 
-def stage_upload(s3, staging_bucket, upload_id, payload, *, bucket="photos",
+def layer_bucket_env(*, landing, raw):
+    """The five layer bucket names main() reads (#12991); the three it only
+    passes on are fixed names nothing here reaches."""
+    return {
+        "LAKE_S3_LANDING_BUCKET": landing, "LAKE_S3_RAW_BUCKET": raw,
+        "LAKE_S3_STAGING_LAYER_BUCKET": "lake-test-staging-layer",
+        "LAKE_S3_INTERMEDIATE_BUCKET": "lake-test-intermediate",
+        "LAKE_S3_CURATED_BUCKET": "lake-test-curated",
+    }
+
+
+def stage_upload(s3, landing_bucket, upload_id, payload, *, bucket="photos",
                   sensitivity="high", claimed_sha256=None):
     """Write a staged object + manifest, as #9547's `complete` step would.
 
     `claimed_sha256` defaults to the real digest; a test passes a wrong one to
     exercise the mismatch-refusal path.
     """
-    s3.put_object(Bucket=staging_bucket, Key=promote_mod._object_key(upload_id), Body=payload)
+    s3.put_object(Bucket=landing_bucket, Key=promote_mod._object_key(upload_id), Body=payload)
     manifest = {
         "claimed_sha256": claimed_sha256 or hashlib.sha256(payload).hexdigest(),
         "bucket": bucket,
@@ -99,23 +111,23 @@ def stage_upload(s3, staging_bucket, upload_id, payload, *, bucket="photos",
         "upload_time": "2026-11-09T00:00:00Z",
     }
     s3.put_object(
-        Bucket=staging_bucket, Key=promote_mod._manifest_key(upload_id),
+        Bucket=landing_bucket, Key=promote_mod._manifest_key(upload_id),
         Body=json.dumps(manifest).encode("utf-8"),
     )
 
 
-def staged_keys(s3, staging_bucket):
+def staged_keys(s3, landing_bucket):
     return sorted(
         obj["Key"] for obj in
-        s3.list_objects_v2(Bucket=staging_bucket, Prefix=promote_mod.STAGING_PREFIX)
+        s3.list_objects_v2(Bucket=landing_bucket, Prefix=promote_mod.LANDING_PREFIX)
         .get("Contents", [])
     )
 
 
-def bronze_keys(s3, bronze_bucket):
+def raw_keys(s3, raw_bucket):
     return sorted(
         obj["Key"] for obj in
-        s3.list_objects_v2(Bucket=bronze_bucket).get("Contents", [])
+        s3.list_objects_v2(Bucket=raw_bucket).get("Contents", [])
     )
 
 
@@ -142,15 +154,15 @@ def field(table, row, name):
 
 
 def test_normal_and_high_promotion(kek):
-    s3, bronze, staging = fresh_buckets()
+    s3, raw_bucket, landing = fresh_buckets()
     store = fresh_store()
 
     with tempfile.TemporaryDirectory() as spool_dir:
-        stage_upload(s3, staging, "upload-high", PHOTO, bucket="photos", sensitivity="high")
-        stage_upload(s3, staging, "upload-normal", INVOICE, bucket="docs", sensitivity="normal")
+        stage_upload(s3, landing, "upload-high", PHOTO, bucket="photos", sensitivity="high")
+        stage_upload(s3, landing, "upload-normal", INVOICE, bucket="docs", sensitivity="normal")
 
         summary = promote_mod.promote(
-            s3=s3, staging_bucket=staging, bucket=bronze, store=store,
+            s3=s3, landing_bucket=landing, bucket=raw_bucket, store=store,
             kek=kek, spool_dir=spool_dir,
         )
 
@@ -165,7 +177,7 @@ def test_normal_and_high_promotion(kek):
     # --- the high upload ----------------------------------------------------
     high_row = by_path["upload-high.bin"]
     raw_high = s3.get_object(
-        Bucket=bronze, Key=field("asset_inventory", high_row, "object_key")
+        Bucket=raw_bucket, Key=field("asset_inventory", high_row, "object_key")
     )["Body"].read()
     check("raw high object carries the AOBJ header", raw_high[:4] == b"AOBJ")
     check("raw high object does not contain the plaintext", PHOTO not in raw_high)
@@ -183,7 +195,7 @@ def test_normal_and_high_promotion(kek):
     # --- the normal upload: a server-side copy, byte-identical -------------
     normal_row = by_path["upload-normal.bin"]
     raw_normal = s3.get_object(
-        Bucket=bronze, Key=field("asset_inventory", normal_row, "object_key")
+        Bucket=raw_bucket, Key=field("asset_inventory", normal_row, "object_key")
     )["Body"].read()
     check("raw normal object is stored as plaintext, byte-identical", raw_normal == INVOICE)
     check("normal row carries no wrapped DEK",
@@ -191,8 +203,19 @@ def test_normal_and_high_promotion(kek):
     check("normal row's provenance is the per-bucket dataset id",
           field("asset_inventory", normal_row, "dataset_id") == "explorer-upload:docs")
 
+    # --- the raw layout (#12991): <source>/<yyyy>/<mm>/<dd>/<sha256> --------
+    for label, row, payload, folder in (
+        ("high", high_row, PHOTO, "explorer-upload-photos"),
+        ("normal", normal_row, INVOICE, "explorer-upload-docs"),
+    ):
+        key = field("asset_inventory", row, "object_key")
+        want = re.fullmatch(rf"{folder}/\d{{4}}/\d{{2}}/\d{{2}}/([0-9a-f]{{64}})", key)
+        check(f"the {label} object is under its source's dated raw folder", bool(want), key)
+        check(f"the {label} object's name is the plaintext's sha256",
+              bool(want) and want.group(1) == hashlib.sha256(payload).hexdigest(), key)
+
     # --- cleanup: both staged objects and manifests are gone ---------------
-    check("nothing remains staged", staged_keys(s3, staging) == [], str(staged_keys(s3, staging)))
+    check("nothing remains staged", staged_keys(s3, landing) == [], str(staged_keys(s3, landing)))
 
     # --- the ledger row: the SWEEP's own dataset id, not either upload's ---
     ledger = ledger_row(store, summary["run_id"])
@@ -214,20 +237,20 @@ def test_normal_and_high_promotion(kek):
 
 
 def test_hash_mismatch_is_refused_and_left_staged(kek):
-    s3, bronze, staging = fresh_buckets()
+    s3, raw_bucket, landing = fresh_buckets()
     store = fresh_store()
 
     with tempfile.TemporaryDirectory() as spool_dir:
         # A manifest claiming a digest that does not match the uploaded bytes.
         stage_upload(
-            s3, staging, "upload-tampered", PHOTO, bucket="photos", sensitivity="high",
+            s3, landing, "upload-tampered", PHOTO, bucket="photos", sensitivity="high",
             claimed_sha256="0" * 64,
         )
         # A good upload alongside it, so the run's tolerance is exercised too.
-        stage_upload(s3, staging, "upload-good", INVOICE, bucket="docs", sensitivity="normal")
+        stage_upload(s3, landing, "upload-good", INVOICE, bucket="docs", sensitivity="normal")
 
         summary = promote_mod.promote(
-            s3=s3, staging_bucket=staging, bucket=bronze, store=store,
+            s3=s3, landing_bucket=landing, bucket=raw_bucket, store=store,
             kek=kek, spool_dir=spool_dir,
         )
 
@@ -245,13 +268,13 @@ def test_hash_mismatch_is_refused_and_left_staged(kek):
     check("the reason names no upload and carries no exception text",
           reason is not None and "upload-tampered" not in reason and "sha256" not in reason, str(reason))
     check("the tampered upload's object is still staged (left alone, not deleted)",
-          promote_mod._object_key("upload-tampered") in staged_keys(s3, staging))
+          promote_mod._object_key("upload-tampered") in staged_keys(s3, landing))
     check("nothing was catalogued for the tampered upload",
           len(rows(store, "asset_inventory")) == 1)
 
 
 def test_unreadable_manifest_is_refused_without_aborting_the_run(kek):
-    s3, bronze, staging = fresh_buckets()
+    s3, raw_bucket, landing = fresh_buckets()
     store = fresh_store()
 
     with tempfile.TemporaryDirectory() as spool_dir:
@@ -259,19 +282,19 @@ def test_unreadable_manifest_is_refused_without_aborting_the_run(kek):
         # (mime, size_bytes, upload_time) — written directly so the test
         # exercises the real "missing key" path, not a value that happens to
         # be falsy.
-        s3.put_object(Bucket=staging, Key=promote_mod._object_key("upload-incomplete"), Body=PHOTO)
+        s3.put_object(Bucket=landing, Key=promote_mod._object_key("upload-incomplete"), Body=PHOTO)
         broken = {
             "claimed_sha256": hashlib.sha256(PHOTO).hexdigest(),
             "bucket": "photos", "sensitivity": "high", "source_filename": "x.bin",
         }
         s3.put_object(
-            Bucket=staging, Key=promote_mod._manifest_key("upload-incomplete"),
+            Bucket=landing, Key=promote_mod._manifest_key("upload-incomplete"),
             Body=json.dumps(broken).encode("utf-8"),
         )
-        stage_upload(s3, staging, "upload-good", INVOICE, bucket="docs", sensitivity="normal")
+        stage_upload(s3, landing, "upload-good", INVOICE, bucket="docs", sensitivity="normal")
 
         summary = promote_mod.promote(
-            s3=s3, staging_bucket=staging, bucket=bronze, store=store,
+            s3=s3, landing_bucket=landing, bucket=raw_bucket, store=store,
             kek=kek, spool_dir=spool_dir,
         )
 
@@ -287,19 +310,19 @@ def test_unreadable_manifest_is_refused_without_aborting_the_run(kek):
 
 
 def test_refuses_high_without_kek():
-    s3, bronze, staging = fresh_buckets()
+    s3, raw_bucket, landing = fresh_buckets()
     store = fresh_store()
 
     with tempfile.TemporaryDirectory() as spool_dir:
         # The normal upload comes first, same reasoning as lake_ingest.py's
         # own test: even it must not be written once the pre-flight refuses.
-        stage_upload(s3, staging, "upload-normal", INVOICE, bucket="docs", sensitivity="normal")
-        stage_upload(s3, staging, "upload-high", PHOTO, bucket="photos", sensitivity="high")
+        stage_upload(s3, landing, "upload-normal", INVOICE, bucket="docs", sensitivity="normal")
+        stage_upload(s3, landing, "upload-high", PHOTO, bucket="photos", sensitivity="high")
 
         refused = False
         try:
             promote_mod.promote(
-                s3=s3, staging_bucket=staging, bucket=bronze, store=store,
+                s3=s3, landing_bucket=landing, bucket=raw_bucket, store=store,
                 kek=None, spool_dir=spool_dir,
             )
         except promote_mod.MissingKekError:
@@ -307,10 +330,10 @@ def test_refuses_high_without_kek():
 
     check("a run with a staged high upload is refused with no KEK", refused)
     check("nothing was written to the catalog", rows(store, "asset_inventory") == [])
-    check("no object was PUT to bronze, including the normal one ahead of the high one",
-          bronze_keys(s3, bronze) == [], str(bronze_keys(s3, bronze)))
-    check("both uploads are still staged", len(staged_keys(s3, staging)) == 4,
-          str(staged_keys(s3, staging)))  # 2 objects + 2 manifests
+    check("no object was PUT to raw, including the normal one ahead of the high one",
+          raw_keys(s3, raw_bucket) == [], str(raw_keys(s3, raw_bucket)))
+    check("both uploads are still staged", len(staged_keys(s3, landing)) == 4,
+          str(staged_keys(s3, landing)))  # 2 objects + 2 manifests
 
     ledger = rows(store, "ingest_runs")
     check("the refusal is in the ledger, not silence", len(ledger) == 1)
@@ -323,12 +346,12 @@ def test_refuses_high_without_kek():
               field("ingest_runs", ledger[0], "failure_reason") == catalog.REASON_NO_KEK)
 
     # Fail-closed is not fail-always: an all-normal staging area needs no key.
-    s3, bronze, staging = fresh_buckets()
+    s3, raw_bucket, landing = fresh_buckets()
     store = fresh_store()
     with tempfile.TemporaryDirectory() as spool_dir:
-        stage_upload(s3, staging, "upload-normal", INVOICE, bucket="docs", sensitivity="normal")
+        stage_upload(s3, landing, "upload-normal", INVOICE, bucket="docs", sensitivity="normal")
         summary = promote_mod.promote(
-            s3=s3, staging_bucket=staging, bucket=bronze, store=store,
+            s3=s3, landing_bucket=landing, bucket=raw_bucket, store=store,
             kek=None, spool_dir=spool_dir,
         )
     check("an all-normal staging area promotes with no KEK",
@@ -337,18 +360,18 @@ def test_refuses_high_without_kek():
 
     # The refusal's words match what happened (#11613): a real run points at
     # its ledger row; a dry run, which writes none, must not claim one.
-    s3, bronze, staging = fresh_buckets()
+    s3, raw_bucket, landing = fresh_buckets()
     store = fresh_store()
     with tempfile.TemporaryDirectory() as spool_dir:
-        stage_upload(s3, staging, "upload-high", PHOTO, bucket="photos", sensitivity="high")
+        stage_upload(s3, landing, "upload-high", PHOTO, bucket="photos", sensitivity="high")
         real_msg = dry_msg = None
         try:
-            promote_mod.promote(s3=s3, staging_bucket=staging, bucket=bronze, store=store,
+            promote_mod.promote(s3=s3, landing_bucket=landing, bucket=raw_bucket, store=store,
                                 kek=None, spool_dir=spool_dir)
         except promote_mod.MissingKekError as exc:
             real_msg = str(exc)
         try:
-            promote_mod.promote(s3=s3, staging_bucket=staging, bucket=bronze,
+            promote_mod.promote(s3=s3, landing_bucket=landing, bucket=raw_bucket,
                                 store=promote_mod._NullStore(), kek=None,
                                 spool_dir=spool_dir, dry_run=True)
         except promote_mod.MissingKekError as exc:
@@ -368,26 +391,26 @@ def test_refuses_high_without_kek():
 
 
 def test_rerun_skips_and_cleans_up_a_leftover_staged_duplicate(kek):
-    s3, bronze, staging = fresh_buckets()
+    s3, raw_bucket, landing = fresh_buckets()
     store = fresh_store()
 
     with tempfile.TemporaryDirectory() as spool_dir:
-        stage_upload(s3, staging, "upload-1", PHOTO, bucket="photos", sensitivity="high")
+        stage_upload(s3, landing, "upload-1", PHOTO, bucket="photos", sensitivity="high")
 
         first = promote_mod.promote(
-            s3=s3, staging_bucket=staging, bucket=bronze, store=store,
+            s3=s3, landing_bucket=landing, bucket=raw_bucket, store=store,
             kek=kek, spool_dir=spool_dir,
         )
         check("run 1 promotes the upload", first["written_high"] == 1, str(first))
-        check("run 1 leaves nothing staged", staged_keys(s3, staging) == [])
+        check("run 1 leaves nothing staged", staged_keys(s3, landing) == [])
 
-        after_first_bronze = bronze_keys(s3, bronze)
+        after_first_raw = raw_keys(s3, raw_bucket)
         assets_after_first = rows(store, "asset_inventory", order_by="sha256")
 
         # Simulate the crash-between-row-and-delete case: the row exists (from
         # run 1) but a staged duplicate re-appears — the same bytes, restaged
         # under a NEW upload_id, as a retried client upload would produce.
-        stage_upload(s3, staging, "upload-1-retry", PHOTO, bucket="photos", sensitivity="high")
+        stage_upload(s3, landing, "upload-1-retry", PHOTO, bucket="photos", sensitivity="high")
 
         puts = []
         real_put = s3.put_object
@@ -399,21 +422,21 @@ def test_rerun_skips_and_cleans_up_a_leftover_staged_duplicate(kek):
         s3.put_object = counting_put
         try:
             second = promote_mod.promote(
-                s3=s3, staging_bucket=staging, bucket=bronze, store=store,
+                s3=s3, landing_bucket=landing, bucket=raw_bucket, store=store,
                 kek=kek, spool_dir=spool_dir,
             )
         finally:
             s3.put_object = real_put
 
-        check("run 2 issues no PUT to bronze for an already-catalogued digest",
+        check("run 2 issues no PUT to raw for an already-catalogued digest",
               puts == [], str(puts))
         check("run 2 reports the duplicate as skipped, not promoted",
               (second["skipped"], second["written_high"]) == (1, 0), str(second))
         check("run 2 cleans up the leftover staged duplicate",
-              staged_keys(s3, staging) == [], str(staged_keys(s3, staging)))
+              staged_keys(s3, landing) == [], str(staged_keys(s3, landing)))
         check("run 2 writes no new asset rows",
               rows(store, "asset_inventory", order_by="sha256") == assets_after_first)
-        check("bronze is unchanged", bronze_keys(s3, bronze) == after_first_bronze)
+        check("raw is unchanged", raw_keys(s3, raw_bucket) == after_first_raw)
         check("run 2 is still success — a cleaned-up duplicate is not a failure",
               second["status"] == catalog.RUN_STATUS_SUCCESS, second["status"])
 
@@ -424,11 +447,11 @@ def test_rerun_skips_and_cleans_up_a_leftover_staged_duplicate(kek):
 
 
 def test_staged_object_has_no_catalog_row_before_promotion():
-    s3, bronze, staging = fresh_buckets()
+    s3, raw_bucket, landing = fresh_buckets()
     store = fresh_store()
     store.ensure_tables()
 
-    stage_upload(s3, staging, "upload-untouched", PHOTO, bucket="photos", sensitivity="high")
+    stage_upload(s3, landing, "upload-untouched", PHOTO, bucket="photos", sensitivity="high")
 
     check("a staged object has no asset_inventory row",
           store.con.execute(
@@ -449,40 +472,40 @@ def test_staged_object_has_no_catalog_row_before_promotion():
 
 
 def test_listing_and_manifest_validation():
-    s3, _bronze, staging = fresh_buckets()
+    s3, _raw_bucket, landing = fresh_buckets()
 
     check("an empty staging area lists no uploads",
-          promote_mod.list_staged_uploads(s3, staging) == [])
+          promote_mod.list_staged_uploads(s3, landing) == [])
 
-    stage_upload(s3, staging, "b-upload", INVOICE, bucket="docs", sensitivity="normal")
-    stage_upload(s3, staging, "a-upload", PHOTO, bucket="photos", sensitivity="high")
+    stage_upload(s3, landing, "b-upload", INVOICE, bucket="docs", sensitivity="normal")
+    stage_upload(s3, landing, "a-upload", PHOTO, bucket="photos", sensitivity="high")
     check("listing finds both uploads, sorted",
-          promote_mod.list_staged_uploads(s3, staging) == ["a-upload", "b-upload"])
+          promote_mod.list_staged_uploads(s3, landing) == ["a-upload", "b-upload"])
 
-    manifest = promote_mod.read_manifest(s3, staging, "a-upload")
+    manifest = promote_mod.read_manifest(s3, landing, "a-upload")
     check("the manifest round-trips every required field",
           all(f in manifest for f in promote_mod.REQUIRED_MANIFEST_FIELDS), str(manifest))
 
     try:
-        promote_mod.read_manifest(s3, staging, "does-not-exist")
+        promote_mod.read_manifest(s3, landing, "does-not-exist")
         check("reading a missing manifest raises ManifestError", False)
     except promote_mod.ManifestError:
         check("reading a missing manifest raises ManifestError", True)
 
-    s3.put_object(Bucket=staging, Key=promote_mod._manifest_key("bad-json"), Body=b"{not json")
+    s3.put_object(Bucket=landing, Key=promote_mod._manifest_key("bad-json"), Body=b"{not json")
     try:
-        promote_mod.read_manifest(s3, staging, "bad-json")
+        promote_mod.read_manifest(s3, landing, "bad-json")
         check("malformed JSON raises ManifestError", False)
     except promote_mod.ManifestError:
         check("malformed JSON raises ManifestError", True)
 
     matched, size = promote_mod.verify_staged_object(
-        s3, staging, "a-upload", hashlib.sha256(PHOTO).hexdigest()
+        s3, landing, "a-upload", hashlib.sha256(PHOTO).hexdigest()
     )
     check("verify confirms a correct claimed digest", matched)
     check("verify reports the real observed size", size == len(PHOTO))
 
-    matched, _ = promote_mod.verify_staged_object(s3, staging, "a-upload", "f" * 64)
+    matched, _ = promote_mod.verify_staged_object(s3, landing, "a-upload", "f" * 64)
     check("verify refuses a wrong claimed digest", not matched)
 
 
@@ -493,14 +516,14 @@ def test_listing_and_manifest_validation():
 
 def test_overwrite_between_verify_and_copy_is_caught(kek):
     """P1: the staged object changes after `verify_staged_object` reads it,
-    before `copy_object` runs. The bronze copy must be re-hashed at its
+    before `copy_object` runs. The raw copy must be re-hashed at its
     destination and refused, not trusted because an earlier read matched."""
-    s3, bronze, staging = fresh_buckets()
+    s3, raw_bucket, landing = fresh_buckets()
     store = fresh_store()
 
     benign = INVOICE
     swapped = PHOTO
-    stage_upload(s3, staging, "upload-swap", benign, bucket="docs", sensitivity="normal")
+    stage_upload(s3, landing, "upload-swap", benign, bucket="docs", sensitivity="normal")
 
     # `verify_staged_object`'s read (a `get_object`) happens first and
     # matches honestly — the staged bytes are still the benign ones at that
@@ -515,14 +538,14 @@ def test_overwrite_between_verify_and_copy_is_caught(kek):
     def swapping_copy_object(**kwargs):
         source = kwargs.get("CopySource") or {}
         if source.get("Key") == target_key:
-            s3.put_object(Bucket=staging, Key=target_key, Body=swapped)
+            s3.put_object(Bucket=landing, Key=target_key, Body=swapped)
         return real_copy_object(**kwargs)
 
     s3.copy_object = swapping_copy_object
     try:
         with tempfile.TemporaryDirectory() as spool_dir:
             summary = promote_mod.promote(
-                s3=s3, staging_bucket=staging, bucket=bronze, store=store,
+                s3=s3, landing_bucket=landing, bucket=raw_bucket, store=store,
                 kek=kek, spool_dir=spool_dir,
             )
     finally:
@@ -535,10 +558,10 @@ def test_overwrite_between_verify_and_copy_is_caught(kek):
           [f["upload_id"] for f in summary["failed"]] == ["upload-swap"], str(summary["failed"]))
     check("nothing was catalogued under the benign digest",
           len(rows(store, "asset_inventory")) == 0)
-    check("no bronze object survives under the benign digest",
-          promote_mod._blob_key(hashlib.sha256(benign).hexdigest()) not in bronze_keys(s3, bronze))
-    check("no bronze object survives under the swapped digest either (never trusted)",
-          promote_mod._blob_key(hashlib.sha256(swapped).hexdigest()) not in bronze_keys(s3, bronze))
+    check("no raw object survives under the benign digest",
+          not any(k.endswith(hashlib.sha256(benign).hexdigest()) for k in raw_keys(s3, raw_bucket)))
+    check("no raw object survives under the swapped digest either (never trusted)",
+          not any(k.endswith(hashlib.sha256(swapped).hexdigest()) for k in raw_keys(s3, raw_bucket)))
 
 
 def test_malformed_manifest_fields_are_refused_without_aborting_the_run(kek):
@@ -546,7 +569,7 @@ def test_malformed_manifest_fields_are_refused_without_aborting_the_run(kek):
     refused in read_manifest, before it can crash something downstream
     (`in known` on an unhashable claimed_sha256, `.startswith()` on a
     non-string mime)."""
-    s3, bronze, staging = fresh_buckets()
+    s3, raw_bucket, landing = fresh_buckets()
     store = fresh_store()
 
     cases = [
@@ -559,7 +582,7 @@ def test_malformed_manifest_fields_are_refused_without_aborting_the_run(kek):
         ("upload-bad-size-negative", {"size_bytes": -1}),
     ]
     for upload_id, override in cases:
-        s3.put_object(Bucket=staging, Key=promote_mod._object_key(upload_id), Body=INVOICE)
+        s3.put_object(Bucket=landing, Key=promote_mod._object_key(upload_id), Body=INVOICE)
         manifest = {
             "claimed_sha256": hashlib.sha256(INVOICE).hexdigest(),
             "bucket": "docs", "sensitivity": "normal", "source_filename": "x.bin",
@@ -568,14 +591,14 @@ def test_malformed_manifest_fields_are_refused_without_aborting_the_run(kek):
         }
         manifest.update(override)
         s3.put_object(
-            Bucket=staging, Key=promote_mod._manifest_key(upload_id),
+            Bucket=landing, Key=promote_mod._manifest_key(upload_id),
             Body=json.dumps(manifest).encode("utf-8"),
         )
-    stage_upload(s3, staging, "upload-good", INVOICE, bucket="docs", sensitivity="normal")
+    stage_upload(s3, landing, "upload-good", INVOICE, bucket="docs", sensitivity="normal")
 
     with tempfile.TemporaryDirectory() as spool_dir:
         summary = promote_mod.promote(
-            s3=s3, staging_bucket=staging, bucket=bronze, store=store,
+            s3=s3, landing_bucket=landing, bucket=raw_bucket, store=store,
             kek=kek, spool_dir=spool_dir,
         )
 
@@ -591,7 +614,7 @@ def test_missing_staged_object_does_not_abort_the_run(kek):
     """P2: a manifest exists but its `object` does not (an uploader that
     crashed between its two PUTs). The verify GET fails; that failure must be
     recorded against the one upload, not propagate out of `promote`."""
-    s3, bronze, staging = fresh_buckets()
+    s3, raw_bucket, landing = fresh_buckets()
     store = fresh_store()
 
     manifest = {
@@ -601,15 +624,15 @@ def test_missing_staged_object_does_not_abort_the_run(kek):
         "upload_time": "2026-11-09T00:00:00Z",
     }
     s3.put_object(
-        Bucket=staging, Key=promote_mod._manifest_key("upload-no-object"),
+        Bucket=landing, Key=promote_mod._manifest_key("upload-no-object"),
         Body=json.dumps(manifest).encode("utf-8"),
     )
     # Deliberately no put_object for the object key itself.
-    stage_upload(s3, staging, "upload-good", INVOICE, bucket="docs", sensitivity="normal")
+    stage_upload(s3, landing, "upload-good", INVOICE, bucket="docs", sensitivity="normal")
 
     with tempfile.TemporaryDirectory() as spool_dir:
         summary = promote_mod.promote(
-            s3=s3, staging_bucket=staging, bucket=bronze, store=store,
+            s3=s3, landing_bucket=landing, bucket=raw_bucket, store=store,
             kek=kek, spool_dir=spool_dir,
         )
 
@@ -624,31 +647,31 @@ def test_sensitivity_is_the_stricter_of_declared_and_bucket_map(kek):
     """P2: a manifest declaring `sensitivity: normal` for a `bucket: medical`
     upload must still promote as `high` — the bucket map overrides a looser
     declared value, never the reverse."""
-    s3, bronze, staging = fresh_buckets()
+    s3, raw_bucket, landing = fresh_buckets()
     store = fresh_store()
 
-    stage_upload(s3, staging, "upload-undersold", PHOTO, bucket="medical", sensitivity="normal")
+    stage_upload(s3, landing, "upload-undersold", PHOTO, bucket="medical", sensitivity="normal")
 
     with tempfile.TemporaryDirectory() as spool_dir:
         summary = promote_mod.promote(
-            s3=s3, staging_bucket=staging, bucket=bronze, store=store,
+            s3=s3, landing_bucket=landing, bucket=raw_bucket, store=store,
             kek=kek, spool_dir=spool_dir,
         )
 
     check("the medical upload promotes as high despite declaring normal",
           summary["written_high"] == 1 and summary["written_normal"] == 0, str(summary))
     row = rows(store, "asset_inventory")[0]
-    raw = s3.get_object(Bucket=bronze, Key=field("asset_inventory", row, "object_key"))["Body"].read()
+    raw = s3.get_object(Bucket=raw_bucket, Key=field("asset_inventory", row, "object_key"))["Body"].read()
     check("the object is actually encrypted, not merely labelled high", raw[:4] == b"AOBJ")
 
     # The reverse must NOT happen: a 'docs' upload declaring high stays high
     # (the map's job is to raise the floor, never lower it).
-    s3b, bronzeb, stagingb = fresh_buckets()
+    s3b, rawb, landingb = fresh_buckets()
     storeb = fresh_store()
-    stage_upload(s3b, stagingb, "upload-cautious", INVOICE, bucket="docs", sensitivity="high")
+    stage_upload(s3b, landingb, "upload-cautious", INVOICE, bucket="docs", sensitivity="high")
     with tempfile.TemporaryDirectory() as spool_dir:
         summary2 = promote_mod.promote(
-            s3=s3b, staging_bucket=stagingb, bucket=bronzeb, store=storeb,
+            s3=s3b, landing_bucket=landingb, bucket=rawb, store=storeb,
             kek=kek, spool_dir=spool_dir,
         )
     check("a 'docs' upload that declares high is not downgraded by the map",
@@ -698,13 +721,13 @@ def _counting_calls(s3):
 
 
 def test_normal_only_promotes_normal_and_leaves_high_unread():
-    s3, bronze, staging = fresh_buckets()
+    s3, raw_bucket, landing = fresh_buckets()
     store = fresh_store()
-    stage_upload(s3, staging, "upload-high", PHOTO, bucket="photos", sensitivity="high")
-    stage_upload(s3, staging, "upload-normal", INVOICE, bucket="docs", sensitivity="normal")
+    stage_upload(s3, landing, "upload-high", PHOTO, bucket="photos", sensitivity="high")
+    stage_upload(s3, landing, "upload-normal", INVOICE, bucket="docs", sensitivity="normal")
     # An upload from a bucket the runner does not know resolves to `high` by
     # the fail-closed map, so the no-key mode must leave it too.
-    stage_upload(s3, staging, "upload-unknown", INVOICE + b" 2", bucket="no-such-bucket",
+    stage_upload(s3, landing, "upload-unknown", INVOICE + b" 2", bucket="no-such-bucket",
                  sensitivity="normal")
     high_keys = {promote_mod._object_key(u) for u in ("upload-high", "upload-unknown")}
 
@@ -712,7 +735,7 @@ def test_normal_only_promotes_normal_and_leaves_high_unread():
     try:
         with tempfile.TemporaryDirectory() as spool_dir:
             summary = promote_mod.promote(
-                s3=s3, staging_bucket=staging, bucket=bronze, store=store,
+                s3=s3, landing_bucket=landing, bucket=raw_bucket, store=store,
                 kek=None, spool_dir=spool_dir, normal_only=True,
             )
             spool_left = os.listdir(spool_dir)
@@ -730,10 +753,10 @@ def test_normal_only_promotes_normal_and_leaves_high_unread():
     check("the normal upload's object was read (the verify)",
           promote_mod._object_key("upload-normal") in gets, str(gets))
     check("both high uploads are still staged, object and manifest",
-          staged_keys(s3, staging) == sorted(
+          staged_keys(s3, landing) == sorted(
               [promote_mod._object_key(u) for u in ("upload-high", "upload-unknown")]
               + [promote_mod._manifest_key(u) for u in ("upload-high", "upload-unknown")]
-          ), str(staged_keys(s3, staging)))
+          ), str(staged_keys(s3, landing)))
     check("nothing was spooled", spool_left == [], str(spool_left))
     by_path = {field("asset_inventory", r, "source_path"): r for r in rows(store, "asset_inventory")}
     check("only the normal upload has a catalog row", sorted(by_path) == ["upload-normal.bin"],
@@ -752,44 +775,44 @@ def test_normal_only_promotes_normal_and_leaves_high_unread():
     kek = os.urandom(32)
     with tempfile.TemporaryDirectory() as spool_dir:
         keyed = promote_mod.promote(
-            s3=s3, staging_bucket=staging, bucket=bronze, store=store,
+            s3=s3, landing_bucket=landing, bucket=raw_bucket, store=store,
             kek=kek, spool_dir=spool_dir,
         )
     check("a keyed run then promotes both high uploads",
           (keyed["written_high"], keyed["written_normal"], keyed["waiting_for_key"]) == (2, 0, 0),
           str(keyed))
-    check("nothing remains staged after the keyed run", staged_keys(s3, staging) == [])
+    check("nothing remains staged after the keyed run", staged_keys(s3, landing) == [])
     check("the keyed run writes its ledger row", ledger_row(store, keyed["run_id"]) is not None)
 
 
 def test_normal_only_with_only_high_writes_nothing():
-    s3, bronze, staging = fresh_buckets()
+    s3, raw_bucket, landing = fresh_buckets()
     store = fresh_store()
-    stage_upload(s3, staging, "upload-high", PHOTO, bucket="photos", sensitivity="high")
+    stage_upload(s3, landing, "upload-high", PHOTO, bucket="photos", sensitivity="high")
 
     summary = promote_mod.promote(
-        s3=s3, staging_bucket=staging, bucket=bronze, store=store, kek=None, normal_only=True,
+        s3=s3, landing_bucket=landing, bucket=raw_bucket, store=store, kek=None, normal_only=True,
     )
     check("status is success: waiting for the key is not a failure",
           summary["status"] == catalog.RUN_STATUS_SUCCESS, summary["status"])
     check("one upload waits", summary["waiting_for_key"] == 1)
-    check("nothing reached bronze", bronze_keys(s3, bronze) == [], str(bronze_keys(s3, bronze)))
-    check("the upload is still staged", len(staged_keys(s3, staging)) == 2)
+    check("nothing reached raw", raw_keys(s3, raw_bucket) == [], str(raw_keys(s3, raw_bucket)))
+    check("the upload is still staged", len(staged_keys(s3, landing)) == 2)
     check("a run that changed nothing writes no ledger row",
           rows(store, "ingest_runs") == [] and not summary["ledger_row"])
 
     empty = promote_mod.promote(
-        s3=s3, staging_bucket=staging, bucket=bronze, store=fresh_store(), kek=None,
+        s3=s3, landing_bucket=landing, bucket=raw_bucket, store=fresh_store(), kek=None,
         normal_only=True,
     )
     check("an empty-handed run is success too", empty["status"] == catalog.RUN_STATUS_SUCCESS)
 
-    s3b, bronze_b, staging_b = fresh_buckets()
+    s3b, raw_b, landing_b = fresh_buckets()
     store_b = fresh_store()
-    stage_upload(s3b, staging_b, "upload-none", b"", bucket="docs", sensitivity="normal")
-    s3b.delete_object(Bucket=staging_b, Key=promote_mod._object_key("upload-none"))
+    stage_upload(s3b, landing_b, "upload-none", b"", bucket="docs", sensitivity="normal")
+    s3b.delete_object(Bucket=landing_b, Key=promote_mod._object_key("upload-none"))
     failed = promote_mod.promote(
-        s3=s3b, staging_bucket=staging_b, bucket=bronze_b, store=store_b, kek=None,
+        s3=s3b, landing_bucket=landing_b, bucket=raw_b, store=store_b, kek=None,
         normal_only=True,
     )
     check("a run whose only upload failed is partial, so the cron exits 1",
@@ -801,19 +824,19 @@ def test_normal_only_with_only_high_writes_nothing():
 def test_normal_only_leaves_a_high_duplicate_staged(kek):
     """A leftover staged duplicate is cleaned by a keyed run; the no-key mode
     leaves a `high` one exactly as it found it."""
-    s3, bronze, staging = fresh_buckets()
+    s3, raw_bucket, landing = fresh_buckets()
     store = fresh_store()
     with tempfile.TemporaryDirectory() as spool_dir:
-        stage_upload(s3, staging, "upload-first", PHOTO, bucket="photos", sensitivity="high")
-        promote_mod.promote(s3=s3, staging_bucket=staging, bucket=bronze, store=store,
+        stage_upload(s3, landing, "upload-first", PHOTO, bucket="photos", sensitivity="high")
+        promote_mod.promote(s3=s3, landing_bucket=landing, bucket=raw_bucket, store=store,
                             kek=kek, spool_dir=spool_dir)
-    stage_upload(s3, staging, "upload-again", PHOTO, bucket="photos", sensitivity="high")
-    stage_upload(s3, staging, "upload-doc", INVOICE, bucket="docs", sensitivity="normal")
-    stage_upload(s3, staging, "upload-doc-again", INVOICE, bucket="docs", sensitivity="normal")
+    stage_upload(s3, landing, "upload-again", PHOTO, bucket="photos", sensitivity="high")
+    stage_upload(s3, landing, "upload-doc", INVOICE, bucket="docs", sensitivity="normal")
+    stage_upload(s3, landing, "upload-doc-again", INVOICE, bucket="docs", sensitivity="normal")
     before = len(rows(store, "ingest_runs"))
     calls, undo = _counting_calls(s3)
     try:
-        summary = promote_mod.promote(s3=s3, staging_bucket=staging, bucket=bronze, store=store,
+        summary = promote_mod.promote(s3=s3, landing_bucket=landing, bucket=raw_bucket, store=store,
                                       kek=None, normal_only=True)
     finally:
         undo()
@@ -829,14 +852,14 @@ def test_normal_only_leaves_a_high_duplicate_staged(kek):
           (summary["waiting_for_key"], summary["skipped"], summary["written_normal"]) == (1, 1, 1),
           str(summary))
     check("only the high duplicate is still staged",
-          staged_keys(s3, staging) == sorted([promote_mod._object_key("upload-again"),
+          staged_keys(s3, landing) == sorted([promote_mod._object_key("upload-again"),
                                               promote_mod._manifest_key("upload-again")]),
-          str(staged_keys(s3, staging)))
+          str(staged_keys(s3, landing)))
     check("the run wrote one ledger row", len(rows(store, "ingest_runs")) == before + 1)
 
     # Only a cleaned normal duplicate, nothing promoted: still a change.
-    stage_upload(s3, staging, "upload-doc-third", INVOICE, bucket="docs", sensitivity="normal")
-    cleaned = promote_mod.promote(s3=s3, staging_bucket=staging, bucket=bronze, store=store,
+    stage_upload(s3, landing, "upload-doc-third", INVOICE, bucket="docs", sensitivity="normal")
+    cleaned = promote_mod.promote(s3=s3, landing_bucket=landing, bucket=raw_bucket, store=store,
                                   kek=None, normal_only=True)
     check("a run that only cleaned a duplicate writes its ledger row",
           cleaned["skipped"] == 1 and cleaned["ledger_row"]
@@ -844,20 +867,20 @@ def test_normal_only_leaves_a_high_duplicate_staged(kek):
 
     # A `normal` upload that only CLAIMS a catalogued hash is not deleted
     # unattended: its bytes are read first (security c80736, recommended).
-    stage_upload(s3, staging, "upload-doc-liar", b"SYNTHETIC - NOT THE INVOICE", bucket="docs",
+    stage_upload(s3, landing, "upload-doc-liar", b"SYNTHETIC - NOT THE INVOICE", bucket="docs",
                  sensitivity="normal", claimed_sha256=hashlib.sha256(INVOICE).hexdigest())
-    liar = promote_mod.promote(s3=s3, staging_bucket=staging, bucket=bronze, store=store,
+    liar = promote_mod.promote(s3=s3, landing_bucket=landing, bucket=raw_bucket, store=store,
                                kek=None, normal_only=True)
     check("a normal upload claiming a catalogued hash with other bytes stays staged",
-          promote_mod._object_key("upload-doc-liar") in staged_keys(s3, staging)
+          promote_mod._object_key("upload-doc-liar") in staged_keys(s3, landing)
           and [f["upload_id"] for f in liar["failed"]] == ["upload-doc-liar"]
           and liar["skipped"] == 0, str(liar))
 
 
 def test_normal_only_refuses_a_key(kek):
-    s3, bronze, staging = fresh_buckets()
+    s3, raw_bucket, landing = fresh_buckets()
     try:
-        promote_mod.promote(s3=s3, staging_bucket=staging, bucket=bronze, store=fresh_store(),
+        promote_mod.promote(s3=s3, landing_bucket=landing, bucket=raw_bucket, store=fresh_store(),
                             kek=kek, normal_only=True)
         raised = False
     except ValueError:
@@ -871,16 +894,16 @@ def test_normal_only_main_loads_no_key_and_names_no_file():
     import contextlib
     import io
 
-    s3, bronze, staging = fresh_buckets()
+    s3, raw_bucket, landing = fresh_buckets()
     store = fresh_store()
-    stage_upload(s3, staging, "upload-high", PHOTO, bucket="photos", sensitivity="high")
-    stage_upload(s3, staging, "upload-normal", INVOICE, bucket="docs", sensitivity="normal")
-    stage_upload(s3, staging, "upload-broken", INVOICE + b"x", bucket="docs", sensitivity="normal",
+    stage_upload(s3, landing, "upload-high", PHOTO, bucket="photos", sensitivity="high")
+    stage_upload(s3, landing, "upload-normal", INVOICE, bucket="docs", sensitivity="normal")
+    stage_upload(s3, landing, "upload-broken", INVOICE + b"x", bucket="docs", sensitivity="normal",
                  claimed_sha256="0" * 64)
     # A manifest whose field holds a sentinel: ManifestError's text quotes it.
-    s3.put_object(Bucket=staging, Key=promote_mod._object_key("upload-badfield"), Body=b"x")
+    s3.put_object(Bucket=landing, Key=promote_mod._object_key("upload-badfield"), Body=b"x")
     s3.put_object(
-        Bucket=staging, Key=promote_mod._manifest_key("upload-badfield"),
+        Bucket=landing, Key=promote_mod._manifest_key("upload-badfield"),
         Body=json.dumps({
             "claimed_sha256": "SENTINEL-MANIFEST-VALUE-12233", "bucket": "docs",
             "sensitivity": "normal", "source_filename": "upload-badfield.bin",
@@ -901,13 +924,13 @@ def test_normal_only_main_loads_no_key_and_names_no_file():
     def run_promote(**kwargs):
         seen["kek"] = kwargs.get("kek")
         seen["normal_only"] = kwargs.get("normal_only")
-        kwargs.update(s3=s3, staging_bucket=staging, bucket=bronze, store=store)
+        kwargs.update(s3=s3, landing_bucket=landing, bucket=raw_bucket, store=store)
         return real["promote"](**kwargs)
 
     env_before = dict(os.environ)
     os.environ.update({
-        "LAKE_KEK_HEX": "00" * 32, "LAKE_S3_BUCKET": bronze, "LAKE_S3_ENDPOINT": "garage.invalid:3900",
-        "LAKE_S3_REGION": "us-east-1", "LAKE_S3_STAGING_BUCKET": staging,
+        "LAKE_KEK_HEX": "00" * 32, "LAKE_S3_ENDPOINT": "garage.invalid:3900", "LAKE_S3_REGION": "us-east-1",
+        **layer_bucket_env(landing=landing, raw=raw_bucket),
         "AWS_ACCESS_KEY_ID": "testing", "AWS_SECRET_ACCESS_KEY": "testing",
         "LAKE_CATALOG_DSN": "postgresql://unused.invalid/none",
     })
@@ -964,8 +987,8 @@ def test_normal_only_failure_outside_the_loop_is_one_fixed_line():
     real_connect = promote_mod._connect_lake
     results = {}
     os.environ.update({
-        "LAKE_S3_BUCKET": "b", "LAKE_S3_ENDPOINT": "garage.invalid:3900", "LAKE_S3_REGION": "us-east-1",
-        "LAKE_S3_STAGING_BUCKET": "s", "AWS_ACCESS_KEY_ID": "testing",
+        "LAKE_S3_ENDPOINT": "garage.invalid:3900", "LAKE_S3_REGION": "us-east-1",
+        **layer_bucket_env(landing="s", raw="b"), "AWS_ACCESS_KEY_ID": "testing",
         "AWS_SECRET_ACCESS_KEY": secret, "LAKE_CATALOG_DSN": dsn,
     })
     try:
@@ -994,6 +1017,43 @@ def test_normal_only_failure_outside_the_loop_is_one_fixed_line():
         check(f"{label} connect failure: one fixed line naming the class, no traceback",
               len(lines) == 1 and " promote --normal-only: failed: " in lines[0]
               and "Traceback" not in everything, everything)
+
+
+def test_main_refuses_the_single_bucket_layout():
+    """#12991: a run.env still in the single-bucket layout names the old pair
+    and no layer bucket. main() refuses with exit 2 before any S3 or catalog
+    call, and the message names the verb that moves the lake."""
+    import contextlib
+    import io
+
+    env_before = dict(os.environ)
+    real_client, real_connect = boto3.client, promote_mod._connect_lake
+    reached = []
+    for name in layout_names():
+        os.environ.pop(name, None)
+    os.environ.update({
+        "LAKE_S3_BUCKET": "lake-skeleton-bronze", "LAKE_S3_STAGING_BUCKET": "lake-skeleton-staging",
+        "LAKE_S3_ENDPOINT": "garage.invalid:3900", "LAKE_S3_REGION": "us-east-1",
+        "AWS_ACCESS_KEY_ID": "testing", "AWS_SECRET_ACCESS_KEY": "testing",
+        "LAKE_CATALOG_DSN": "postgresql://unused.invalid/none",
+    })
+    boto3.client = lambda *a, **k: reached.append("s3")
+    promote_mod._connect_lake = lambda *a: reached.append("catalog")
+    err = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            rc = promote_mod.main(["--normal-only"])
+    finally:
+        boto3.client, promote_mod._connect_lake = real_client, real_connect
+        os.environ.clear()
+        os.environ.update(env_before)
+    check("main exits 2 on the single-bucket layout", rc == 2, str(rc))
+    check("before any S3 or catalog call", reached == [], str(reached))
+    check("and the refusal names move-layers", "move-layers" in err.getvalue(), err.getvalue())
+
+
+def layout_names():
+    return list(layer_bucket_env(landing="", raw=""))
 
 
 @mock_aws
@@ -1034,6 +1094,8 @@ def main():
     test_normal_only_main_loads_no_key_and_names_no_file()
     print("\n#12233: a failure outside the loop is one fixed line:")
     test_normal_only_failure_outside_the_loop_is_one_fixed_line()
+    print("\n#12991: main refuses a lake still in the single-bucket layout:")
+    test_main_refuses_the_single_bucket_layout()
 
     print()
     if FAILED:

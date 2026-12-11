@@ -163,15 +163,15 @@ spec = importlib.util.spec_from_file_location("h", "scripts/lake_verify_at_rest.
 h = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(h)
 empty_green, _ = h.verdict(h.verify([], lambda key: b"", None))
-row = {"sha256": "0" * 64, "object_key": "bronze/blobs/k", "source_path": "/p",
+row = {"sha256": "0" * 64, "object_key": "synthetic-fixtures/2999/01/01/k", "source_path": "/p",
        "sensitivity": "normal", "wrapped_dek": None, "kek_version": None}
 body = b"x"
 import hashlib
 row["sha256"] = hashlib.sha256(body).hexdigest()
 orphan_green, _ = h.verdict(h.verify([row], lambda key: body, None,
-                                     stored_keys=["bronze/blobs/k", "bronze/blobs/orphan"]))
+                                     stored_keys=["synthetic-fixtures/2999/01/01/k", "synthetic-fixtures/2999/01/01/orphan"]))
 clean_green, _ = h.verdict(h.verify([row], lambda key: body, None,
-                                    stored_keys=["bronze/blobs/k"]))
+                                    stored_keys=["synthetic-fixtures/2999/01/01/k"]))
 sys.exit(0 if (not empty_green and not orphan_green and clean_green) else 1)
 LIES
   pass "an empty catalog and an uncatalogued object both drive the verdict to NOT GREEN"

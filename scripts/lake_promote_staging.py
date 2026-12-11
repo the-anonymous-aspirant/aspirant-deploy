@@ -1,13 +1,13 @@
-"""Promote verified staged uploads into bronze: catalog, encrypt by sensitivity, clean up.
+"""Promote verified uploads from landing into raw: catalog, encrypt by sensitivity, clean up.
 
-DATA_LAKE_DESIGN.md §2 (bronze blobs + blob catalog), §8.6 (connector ledger),
+DATA_LAKE_DESIGN.md §2 (raw blobs + blob catalog), §8.6 (connector ledger),
 §9 (layer 2 envelope encryption). Task **#9758** (`#9546-A2`), child E2 of the
 explorer-upload epic #4121 (`#9546`, child E). Design: #9546 c59561/c59562.
 
 Why this exists
 ----------------
 #9547 (child C, aspirant-explorer) lands an uploaded file's assembled bytes and
-a manifest at ``bronze/staging/<upload_id>/`` in the staging bucket, through a
+a manifest at ``uploads/<upload_id>/`` in the landing bucket, through a
 write-only key (#9545/B) that cannot read what it just wrote. Nothing reads
 that bucket back into the durable, catalogued lake — this is that reader.
 
@@ -29,11 +29,12 @@ The three properties worth reading the code for (same as `lake_ingest.py`)
 before any object GET; if any resolves to `high` and no KEK is loaded, the
 whole run refuses and writes nothing, with a `failed` ledger row.
 
-**2. The catalog row is the commit marker.** The object is written to bronze
+**2. The catalog row is the commit marker.** The object is written to raw
 (copied, or encrypted-and-PUT) *then* the `asset_inventory` row is written,
 *then* the staged object and its manifest are deleted. A crash between any two
 steps leaves evidence a re-run can act on: between PUT and row, an orphan
-bronze object the next run's re-PUT (same content address) repairs; between
+raw object that a same-day re-run's re-PUT (same key) repairs, and that a
+later day's re-run leaves behind as an object no row names; between
 row and delete, a staged duplicate the next run's skip-and-clean step removes.
 
 **3. One bad upload does not lose the rest.** A hash mismatch, an unreadable
@@ -78,6 +79,7 @@ from kek_loader import (  # noqa: E402
 )
 
 import catalog  # noqa: E402
+import layout  # noqa: E402
 
 # lake_ingest.py owns the DuckDB catalog-store wrapper (ensure_tables' schema-
 # drift guard, the skip-set reader, add_asset/add_run); this is the same
@@ -91,12 +93,10 @@ RUNNER_VERSION = "lake-promote-staging-1.0.0"
 
 DEFAULT_KEK_VERSION = 1
 
-#: §2's content-addressed bronze layout — identical to lake_ingest.py's.
-BLOB_PREFIX = "bronze/blobs/sha256"
-
-#: The staged-upload layout this runner reads and deletes. See
-#: STAGING_PROMOTION.md for the full contract.
-STAGING_PREFIX = "bronze/staging/"
+#: The landing layout this runner reads and deletes: uploads/<upload_id>/.
+#: See STAGING_PROMOTION.md for the full contract, and scripts/lake/layout.py
+#: for the raw keys it writes.
+LANDING_PREFIX = layout.LANDING_UPLOAD_PREFIX
 OBJECT_NAME = "object"
 MANIFEST_NAME = "manifest.json"
 
@@ -113,7 +113,7 @@ REQUIRED_MANIFEST_FIELDS = (
 
 #: #9547's own bucket -> sensitivity map, duplicated here (security review of
 #: this PR, c63351): the map is applied once at upload time (#9547) but this
-#: runner is the last check before bronze, and a manifest's own `sensitivity`
+#: runner is the last check before raw, and a manifest's own `sensitivity`
 #: field is exactly as untrusted as its `claimed_sha256` — both are written by
 #: the same caller. An upload promotes under the STRICTER of its declared
 #: sensitivity and this map, never the looser one. An unrecognised bucket maps
@@ -160,14 +160,14 @@ class SpoolMismatchError(RuntimeError):
 
 
 class CopyMismatchError(RuntimeError):
-    """The bronze copy of a `normal` object, re-hashed after `copy_object`,
+    """The raw copy of a `normal` object, re-hashed after `copy_object`,
     does not match the claimed digest (security review c63351).
 
     `verify_staged_object`'s read and the server-side copy are two separate
     moments; anything that overwrites the staged object in between is copied
     under the content address of the bytes it replaced. Re-hashing the
-    DESTINATION closes this: the uploader's key cannot write bronze, so that
-    read is final regardless of what happened to the staging copy.
+    DESTINATION closes this: the uploader's key cannot write raw, so that
+    read is final regardless of what happened to the landing copy.
     """
 
 
@@ -187,16 +187,22 @@ def _kind_for(mime: str) -> str:
     return "blob"
 
 
-def _blob_key(digest: str) -> str:
-    return f"{BLOB_PREFIX}/{digest[:2]}/{digest[2:4]}/{digest}"
+def _dataset_id(manifest: dict[str, Any]) -> str:
+    """Each promoted row's dataset: the explorer bucket the upload came through."""
+    return f"explorer-upload:{manifest['bucket']}"
+
+
+def _raw_key(manifest: dict[str, Any], promoted: datetime, digest: str) -> str:
+    """<source>/<yyyy>/<mm>/<dd>/<sha256> in the raw bucket, dated by promotion."""
+    return layout.raw_key(_dataset_id(manifest), promoted, digest)
 
 
 def _object_key(upload_id: str) -> str:
-    return f"{STAGING_PREFIX}{upload_id}/{OBJECT_NAME}"
+    return layout.landing_object_key(upload_id, OBJECT_NAME)
 
 
 def _manifest_key(upload_id: str) -> str:
-    return f"{STAGING_PREFIX}{upload_id}/{MANIFEST_NAME}"
+    return layout.landing_object_key(upload_id, MANIFEST_NAME)
 
 
 # --------------------------------------------------------------------------
@@ -204,25 +210,25 @@ def _manifest_key(upload_id: str) -> str:
 # --------------------------------------------------------------------------
 
 
-def list_staged_uploads(s3, staging_bucket: str) -> list[str]:
+def list_staged_uploads(s3, landing_bucket: str) -> list[str]:
     """Every `upload_id` with a staged object today, sorted for a stable order.
 
     One listing call (paginated), not a per-upload existence probe: `Delimiter`
-    groups keys under `bronze/staging/<upload_id>/` into one `CommonPrefixes`
+    groups keys under `uploads/<upload_id>/` into one `CommonPrefixes`
     entry per upload, which is the "list of folders" a raw key listing does
     not give directly.
     """
     upload_ids = []
     paginator = s3.get_paginator("list_objects_v2")
-    for page in paginator.paginate(Bucket=staging_bucket, Prefix=STAGING_PREFIX, Delimiter="/"):
+    for page in paginator.paginate(Bucket=landing_bucket, Prefix=LANDING_PREFIX, Delimiter="/"):
         for entry in page.get("CommonPrefixes") or []:
-            upload_id = entry["Prefix"][len(STAGING_PREFIX):].rstrip("/")
+            upload_id = entry["Prefix"][len(LANDING_PREFIX):].rstrip("/")
             if upload_id:
                 upload_ids.append(upload_id)
     return sorted(upload_ids)
 
 
-def read_manifest(s3, staging_bucket: str, upload_id: str) -> dict[str, Any]:
+def read_manifest(s3, landing_bucket: str, upload_id: str) -> dict[str, Any]:
     """The staged manifest for `upload_id`, validated against the contract.
 
     Validated up front — same reasoning as `lake_ingest.load_manifest`: a
@@ -230,7 +236,7 @@ def read_manifest(s3, staging_bucket: str, upload_id: str) -> dict[str, Any]:
     mid-promotion it costs a half-finished object.
     """
     try:
-        body = s3.get_object(Bucket=staging_bucket, Key=_manifest_key(upload_id))["Body"].read()
+        body = s3.get_object(Bucket=landing_bucket, Key=_manifest_key(upload_id))["Body"].read()
     except Exception as exc:  # noqa: BLE001 - any backend error means "not readable"
         raise ManifestError(f"upload {upload_id}: cannot read manifest: {exc}") from exc
     try:
@@ -247,7 +253,7 @@ def read_manifest(s3, staging_bucket: str, upload_id: str) -> dict[str, Any]:
     # untrusted as the upload it describes. Catching a malshaped field here,
     # where it is one failed upload, is the whole point — the alternative is
     # discovering it as a TypeError on `in known` or an AttributeError on
-    # `.startswith()` after bronze has already been written.
+    # `.startswith()` after raw has already been written.
     if not isinstance(raw["claimed_sha256"], str) or not _SHA256_HEX_RE.match(raw["claimed_sha256"]):
         raise ManifestError(
             f"upload {upload_id}: claimed_sha256 is not a 64-character hex digest: "
@@ -294,7 +300,7 @@ def manifests_need_kek(manifests: dict[str, dict[str, Any]]) -> bool:
 # --------------------------------------------------------------------------
 
 
-def verify_staged_object(s3, staging_bucket: str, upload_id: str, claimed_sha256: str) -> tuple[bool, int]:
+def verify_staged_object(s3, landing_bucket: str, upload_id: str, claimed_sha256: str) -> tuple[bool, int]:
     """Stream the staged object once, hash it, compare to the claim.
 
     Returns `(matches, actual_size_bytes)`. The size is the REAL byte count
@@ -302,7 +308,7 @@ def verify_staged_object(s3, staging_bucket: str, upload_id: str, claimed_sha256
     same "size_bytes is of the bytes actually handled" property
     `lake_ingest.py` keeps for its own records.
     """
-    body = s3.get_object(Bucket=staging_bucket, Key=_object_key(upload_id))["Body"]
+    body = s3.get_object(Bucket=landing_bucket, Key=_object_key(upload_id))["Body"]
     digest = hashlib.sha256()
     total = 0
     while True:
@@ -319,21 +325,20 @@ def verify_staged_object(s3, staging_bucket: str, upload_id: str, claimed_sha256
 # --------------------------------------------------------------------------
 
 
-def promote_normal(s3, staging_bucket: str, bucket: str, upload_id: str, digest: str) -> str:
-    """Server-side copy: bronze is the destination, this process is never in
+def promote_normal(s3, landing_bucket: str, bucket: str, upload_id: str, digest: str, *, key: str) -> str:
+    """Server-side copy: raw is the destination, this process is never in
     the data path for the bytes themselves.
 
     `verify_staged_object`'s earlier read and this copy are two separate
-    moments on the staging side, so the copy is re-verified at its
+    moments on the landing side, so the copy is re-verified at its
     DESTINATION afterward (security review c63351): the uploader's key
-    cannot write bronze, so a hash of the bronze object is final regardless
-    of what happened to the staging copy in between. A mismatch deletes the
-    bronze object and raises — nothing is left half-promoted.
+    cannot write raw, so a hash of the raw object is final regardless
+    of what happened to the landing copy in between. A mismatch deletes the
+    raw object and raises — nothing is left half-promoted.
     """
-    key = _blob_key(digest)
     s3.copy_object(
         Bucket=bucket, Key=key,
-        CopySource={"Bucket": staging_bucket, "Key": _object_key(upload_id)},
+        CopySource={"Bucket": landing_bucket, "Key": _object_key(upload_id)},
     )
     verify_body = s3.get_object(Bucket=bucket, Key=key)["Body"]
     actual = hashlib.sha256()
@@ -345,16 +350,16 @@ def promote_normal(s3, staging_bucket: str, bucket: str, upload_id: str, digest:
     if actual.hexdigest() != digest:
         s3.delete_object(Bucket=bucket, Key=key)
         raise CopyMismatchError(
-            f"upload {upload_id}: the bronze copy does not match the claimed sha256 "
-            f"— the staged object changed between verify and copy; the bronze object "
+            f"upload {upload_id}: the raw copy does not match the claimed sha256 "
+            f"— the staged object changed between verify and copy; the raw object "
             f"was deleted and nothing was catalogued"
         )
     return key
 
 
 def promote_high(
-    s3, staging_bucket: str, bucket: str, upload_id: str, claimed_sha256: str,
-    kek: bytes, kek_version: int, spool_dir: str,
+    s3, landing_bucket: str, bucket: str, upload_id: str, claimed_sha256: str,
+    kek: bytes, kek_version: int, spool_dir: str, *, key: str,
 ) -> tuple[str, str]:
     """Stream-encrypt the staged object into a `/scratch` spool, re-verify the
     digest against the bytes actually streamed, then PUT the spool.
@@ -364,12 +369,11 @@ def promote_high(
     `encrypt_for_storage_stream` writes `dst` the AOBJ bytes, never the
     plaintext chunks it reads from `src`.
     """
-    key = _blob_key(claimed_sha256)
     digest = hashlib.sha256()
     fd, spool_path = tempfile.mkstemp(dir=spool_dir, prefix=f"promote-{upload_id}-")
     try:
         with os.fdopen(fd, "wb") as spool:
-            body = s3.get_object(Bucket=staging_bucket, Key=_object_key(upload_id))["Body"]
+            body = s3.get_object(Bucket=landing_bucket, Key=_object_key(upload_id))["Body"]
             _total, wrapped_dek_b64 = encrypt_for_storage_stream(
                 body, spool, kek, kek_version, plaintext_hash=digest
             )
@@ -397,7 +401,7 @@ def new_run_id(now: datetime) -> str:
 def promote(
     *,
     s3,
-    staging_bucket: str,
+    landing_bucket: str,
     bucket: str,
     store,
     kek: bytes | None = None,
@@ -478,13 +482,13 @@ def promote(
             )
         return summary
 
-    upload_ids = list_staged_uploads(s3, staging_bucket)
+    upload_ids = list_staged_uploads(s3, landing_bucket)
     summary["uploads_seen"] = len(upload_ids)
 
     manifests: dict[str, dict[str, Any]] = {}
     for upload_id in upload_ids:
         try:
-            manifests[upload_id] = read_manifest(s3, staging_bucket, upload_id)
+            manifests[upload_id] = read_manifest(s3, landing_bucket, upload_id)
         except ManifestError as exc:
             summary["failed"].append(
                 {"upload_id": upload_id, "error": str(exc), "error_class": type(exc).__name__}
@@ -532,7 +536,7 @@ def promote(
             # watching. It stays staged and is counted as failed.
             if normal_only:
                 try:
-                    matched, _size = verify_staged_object(s3, staging_bucket, upload_id, claimed_sha256)
+                    matched, _size = verify_staged_object(s3, landing_bucket, upload_id, claimed_sha256)
                     if not matched:
                         raise ValueError("claimed sha256 does not match the staged object's bytes")
                 except Exception as exc:  # noqa: BLE001 - one bad upload, not the whole run
@@ -542,8 +546,8 @@ def promote(
                     })
                     continue
             if not dry_run:
-                s3.delete_object(Bucket=staging_bucket, Key=_object_key(upload_id))
-                s3.delete_object(Bucket=staging_bucket, Key=_manifest_key(upload_id))
+                s3.delete_object(Bucket=landing_bucket, Key=_object_key(upload_id))
+                s3.delete_object(Bucket=landing_bucket, Key=_manifest_key(upload_id))
             summary["skipped"] += 1
             continue
 
@@ -565,7 +569,7 @@ def promote(
         # several uncaught-exception paths that previously aborted the whole
         # run with no ledger row).
         try:
-            matched, actual_size = verify_staged_object(s3, staging_bucket, upload_id, claimed_sha256)
+            matched, actual_size = verify_staged_object(s3, landing_bucket, upload_id, claimed_sha256)
             if not matched:
                 raise ValueError("claimed sha256 does not match the staged object's bytes")
 
@@ -575,12 +579,14 @@ def promote(
                 summary["bytes_promoted"] += actual_size
                 continue
 
+            raw_key = _raw_key(manifest, now, claimed_sha256)
             if is_high:
                 object_key, wrapped_dek = promote_high(
-                    s3, staging_bucket, bucket, upload_id, claimed_sha256, kek, kek_version, spool_dir
+                    s3, landing_bucket, bucket, upload_id, claimed_sha256, kek, kek_version, spool_dir,
+                    key=raw_key,
                 )
             else:
-                object_key = promote_normal(s3, staging_bucket, bucket, upload_id, claimed_sha256)
+                object_key = promote_normal(s3, landing_bucket, bucket, upload_id, claimed_sha256, key=raw_key)
                 wrapped_dek = None
 
             # Row, then delete — the row is the commit marker (property 2);
@@ -598,12 +604,12 @@ def promote(
                     wrapped_dek=wrapped_dek,
                     ingested_at=promoted_at,
                     ingest_run_id=run_id,
-                    dataset_id=f"explorer-upload:{manifest['bucket']}",
+                    dataset_id=_dataset_id(manifest),
                     kek_version=kek_version if is_high else None,
                 )
             )
-            s3.delete_object(Bucket=staging_bucket, Key=_object_key(upload_id))
-            s3.delete_object(Bucket=staging_bucket, Key=_manifest_key(upload_id))
+            s3.delete_object(Bucket=landing_bucket, Key=_object_key(upload_id))
+            s3.delete_object(Bucket=landing_bucket, Key=_manifest_key(upload_id))
 
             known.add(claimed_sha256)
             summary["written_high" if is_high else "written_normal"] += 1
@@ -628,8 +634,8 @@ def promote(
 # --------------------------------------------------------------------------
 
 
-def _connect_lake(bucket: str, endpoint: str, region: str, dsn: str):
-    """Attach the DuckLake catalog over Postgres with Garage as the data path.
+def _connect_lake(staging_layer_bucket: str, endpoint: str, region: str, dsn: str):
+    """Attach the DuckLake catalog over Postgres, its tables in the staging layer's bucket.
     Identical to `lake_ingest.py::_connect_lake`; duplicated for the same
     reason as `_kind_for` — a leading-underscore helper is not an export."""
     import duckdb
@@ -648,7 +654,7 @@ def _connect_lake(bucket: str, endpoint: str, region: str, dsn: str):
     )
     con.execute(
         f"ATTACH 'ducklake:postgres:{dsn}' AS lake "
-        f"(DATA_PATH 's3://{bucket}/bronze/', DATA_INLINING_ROW_LIMIT 0)"
+        f"(DATA_PATH '{layout.data_path(staging_layer_bucket)}', DATA_INLINING_ROW_LIMIT 0)"
     )
     con.execute("USE lake")
     return con
@@ -690,7 +696,7 @@ def _report(summary: dict[str, Any]) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Promote verified staged uploads from the staging bucket into bronze.",
+        description="Promote verified uploads from the landing bucket into raw.",
     )
     parser.add_argument(
         "--dry-run", action="store_true",
@@ -727,7 +733,7 @@ def _run(args: argparse.Namespace) -> int:
     # the file a real-KEK caller staged (LAKE_KEK_FILE, #10354) over the
     # one-shot env var LAKE_KEK_HEX, which stays for tests and the synthetic
     # skeleton. `None` here is not an error yet — the pre-flight below decides,
-    # because a staging area of purely `normal` uploads legitimately needs no key.
+    # because a landing bucket of purely `normal` uploads legitimately needs no key.
     #
     # The normal-only mode loads no key at all, whatever the environment
     # holds: neither loader is called.
@@ -741,10 +747,15 @@ def _run(args: argparse.Namespace) -> int:
 
     import boto3
 
-    bucket = os.environ["LAKE_S3_BUCKET"]
+    try:
+        buckets = layout.buckets_from_env(os.environ)
+    except layout.LegacyLayoutError as exc:
+        print(f"refusing: {exc}", file=sys.stderr)
+        return 2
+    bucket = buckets["raw"]
+    landing_bucket = buckets["landing"]
     endpoint = os.environ["LAKE_S3_ENDPOINT"]
     region = os.environ["LAKE_S3_REGION"]
-    staging_bucket = os.environ["LAKE_S3_STAGING_BUCKET"]
     s3 = boto3.client(
         "s3", endpoint_url=f"http://{endpoint}",
         aws_access_key_id=os.environ["AWS_ACCESS_KEY_ID"],
@@ -755,14 +766,14 @@ def _run(args: argparse.Namespace) -> int:
     now = datetime.now(timezone.utc)
     if args.dry_run:
         summary = promote(
-            s3=s3, staging_bucket=staging_bucket, bucket=bucket, store=_NullStore(),
+            s3=s3, landing_bucket=landing_bucket, bucket=bucket, store=_NullStore(),
             kek=kek, kek_version=kek_version, spool_dir=spool_dir, dry_run=True,
             normal_only=args.normal_only, now=now,
         )
     else:
-        con = _connect_lake(bucket, endpoint, region, os.environ["LAKE_CATALOG_DSN"])
+        con = _connect_lake(buckets["staging"], endpoint, region, os.environ["LAKE_CATALOG_DSN"])
         summary = promote(
-            s3=s3, staging_bucket=staging_bucket, bucket=bucket,
+            s3=s3, landing_bucket=landing_bucket, bucket=bucket,
             store=DuckDBCatalogStore(con), kek=kek, kek_version=kek_version, spool_dir=spool_dir,
             normal_only=args.normal_only, now=now,
         )

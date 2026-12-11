@@ -65,7 +65,7 @@ make_skeleton() {
   rm -rf "$root"
   mkdir -p "$root"/{config,garage/meta,garage/data,catalog,promote-spool}
   echo 'replication_factor = 1' > "$root/config/garage.toml"
-  echo 'LAKE_S3_BUCKET=lake-skeleton-bronze' > "$root/lake-skeleton.env"
+  echo 'LAKE_S3_RAW_BUCKET=lake-raw' > "$root/lake-skeleton.env"
   if [ "$kind" = "data" ]; then
     mkdir -p "$root/garage/data/48/29" "$root/catalog/pgdata"
     echo 'a sealed blob' > "$root/garage/data/48/29/4829blob"
