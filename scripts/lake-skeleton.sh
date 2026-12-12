@@ -29,6 +29,9 @@
 #                              unless it may hold real data (system_3 #12471)
 #   lake-skeleton.sh move      move the lake from /scratch to its split
 #                              placement, by hand in a stop window (#12472)
+#   lake-skeleton.sh move-layers
+#                              move the lake into one bucket per layer, by
+#                              hand in a stop window (#12991-A2)
 #
 # `destroy` was the point, not an afterthought: under §11.0 this stack ran
 # before encryption existed, so its safety rested on being genuinely
@@ -172,6 +175,11 @@ compose() {
 #   * Garage metadata with no data directory: Garage would start and serve a
 #     lake whose blocks are missing, as on a /data that is not mounted.
 MOVE_MARKER=".move-in-progress"
+# move-layers' record (system_3 #12991-A2): the marker holds the old bucket
+# names while a move runs; its run directory holds the move list. Both under
+# ROOT, on the lake's own volume.
+LAYERS_MARKER="move-layers.in-progress"
+LAYERS_RUN_DIR="move-layers"
 
 # Returns 0 when $2 may hold Garage's blocks for ROOT $1, else says why on
 # stderr and returns 1. $ROOT/garage/data, the one-tree layout, is always
@@ -275,6 +283,14 @@ placement_check() {
 # `destroy` stay usable, since they read or stop the stack and write no lake
 # object.
 layout_check() {
+  # A move-layers run that has not finished (system_3 #12991-A2): objects may
+  # be half copied and the catalog half rewritten. Nothing but move-layers
+  # itself, which resumes it, may write the lake until it ends.
+  if [ -e "$ROOT/$LAYERS_MARKER" ]; then
+    echo "refusing: a move-layers run has not finished ($ROOT/$LAYERS_MARKER is" \
+         "there). Run 'lake-skeleton.sh move-layers' again to finish it." >&2
+    return 1
+  fi
   [ -f "$ENV_FILE" ] || return 0
   if [ -n "$(env_file_value "$ENV_FILE" LAKE_S3_BUCKET)" ] &&
      [ -z "$(env_file_value "$ENV_FILE" LAKE_S3_RAW_BUCKET)" ]; then
@@ -574,11 +590,6 @@ bootstrap_garage() {
   local st_key_id st_secret
   st_key_id="$(garage_cli key info "$STAGING_KEY_NAME" --show-secret | awk '/Key ID:/ {print $3}')"
   st_secret="$(garage_cli key info "$STAGING_KEY_NAME" --show-secret | awk '/Secret key:/ {print $3}')"
-  env_set LAKE_S3_LANDING_BUCKET "$LANDING_BUCKET"
-  env_set LAKE_S3_RAW_BUCKET "$RAW_BUCKET"
-  env_set LAKE_S3_STAGING_LAYER_BUCKET "$STAGING_LAYER_BUCKET"
-  env_set LAKE_S3_INTERMEDIATE_BUCKET "$INTERMEDIATE_BUCKET"
-  env_set LAKE_S3_CURATED_BUCKET "$CURATED_BUCKET"
   env_set EXPLORER_S3_STAGING_ACCESS_KEY "$st_key_id"
   env_set EXPLORER_S3_STAGING_SECRET_KEY "$st_secret"
 
@@ -587,6 +598,19 @@ bootstrap_garage() {
   li_secret="$(garage_cli key info "$LISTER_KEY_NAME" --show-secret | awk '/Secret key:/ {print $3}')"
   env_set LAKE_S3_STAGING_LISTER_ACCESS_KEY "$li_key_id"
   env_set LAKE_S3_STAGING_LISTER_SECRET_KEY "$li_secret"
+}
+
+# The five bucket names, apart from bootstrap_garage (system_3 #12991-A2).
+# Naming the raw bucket in the env file is what layout_check reads as "this
+# lake is in the layer layout". `up` writes them right after the bootstrap;
+# `move-layers` bootstraps first, to have the buckets and grants to copy into,
+# and writes them only once every object is copied and checked.
+layout_env_write() {
+  env_set LAKE_S3_LANDING_BUCKET "$LANDING_BUCKET" &&
+    env_set LAKE_S3_RAW_BUCKET "$RAW_BUCKET" &&
+    env_set LAKE_S3_STAGING_LAYER_BUCKET "$STAGING_LAYER_BUCKET" &&
+    env_set LAKE_S3_INTERMEDIATE_BUCKET "$INTERMEDIATE_BUCKET" &&
+    env_set LAKE_S3_CURATED_BUCKET "$CURATED_BUCKET"
 }
 
 # SELECT-only catalog role, for the same reason and with the same history: it
@@ -1038,7 +1062,7 @@ destroy_check() {
     [ -e "$entry" ] || [ -L "$entry" ] || continue
     name="${entry##*/}"
     case "$name" in
-      catalog|config|garage|promote-spool|lake-skeleton.env|deploy-env.bak-*|"$FIXTURES_MARKER"|"$MOVE_MARKER") ;;
+      catalog|config|garage|promote-spool|lake-skeleton.env|deploy-env.bak-*|"$FIXTURES_MARKER"|"$MOVE_MARKER"|"$LAYERS_MARKER"|"$LAYERS_RUN_DIR") ;;
       *)
         echo "refusing: $root holds '$name', which lake-skeleton.sh did not create;" \
              "this is not the skeleton's own directory, so nothing is deleted" >&2
@@ -1276,6 +1300,212 @@ move_lake() {
   echo "next: 'lake-skeleton.sh verify-at-rest', 'lake-skeleton.sh verify', and one Explorer page load."
 }
 
+# --- move-layers (system_3 #12991-A2) ----------------------------------------
+#
+# Moves a lake from the single-bucket layout into one bucket per layer. Run by
+# hand, in a stop window the operator has approved; nothing schedules it.
+# scripts/lake/move_layers.py does the moving; this verb fences it:
+#   1. refuses unless the env file is in the old layout (LAKE_S3_BUCKET, no
+#      raw bucket), or a marker says an earlier run did not finish;
+#   2. takes the promotion lock, so no promotion is half-way and the */5
+#      fires skip;
+#   3. writes the marker, holding the old bucket names. From here every other
+#      lake verb refuses (layout_check), the cron's list-staged included;
+#   4. starts garage and the catalog, and creates the five buckets and their
+#      grants with bootstrap_garage, which leaves the bucket names out of the
+#      env file;
+#   5. refuses while a lake writer runs: the duckdb client, the promoter, the
+#      lister, the gmail linker, or explorer-api, which writes landing.
+#      Checked after the marker, so a cron fire that started before it is
+#      seen here;
+#   6. runs move_layers.py: plan, copy, check every copy's sha256, then commit
+#      the catalog in order. A mismatch stops before the catalog changes;
+#   7. revokes every key's grant on the old buckets and proves none is left,
+#      writes the five names into the env file, syncs the explorer's copy,
+#      and moves the marker into the run directory as the record of the old
+#      names, for the later removal verb;
+#   8. runs `up` and `verify`.
+# Each step is safe to run again, and a second run resumes from the move list.
+# The old buckets are only read, and are kept.
+#
+# Called as `move_layers || exit 1`, where bash ignores set -e, so every step
+# that can fail checks its own status.
+LAKE_WRITER_SERVICES=(duckdb promoter-normal staging-lister gmail-linker)
+
+# Prints the lake writers that run now, space separated; returns 2 when docker
+# cannot be asked.
+lake_writers_running() {
+  local svc ids found=()
+  for svc in "${LAKE_WRITER_SERVICES[@]}"; do
+    ids="$(docker ps -q --filter "label=com.docker.compose.project=$PROJECT" \
+                        --filter "label=com.docker.compose.service=$svc")" || return 2
+    [ -z "$ids" ] || found+=("$svc")
+  done
+  # explorer-api is in the deploy's own compose project, whatever it is named.
+  ids="$(docker ps -q --filter "label=com.docker.compose.service=explorer-api")" || return 2
+  [ -z "$ids" ] || found+=("explorer-api")
+  printf '%s' "${found[*]}"
+}
+
+# After the move, the old buckets keep the grants they had: the upload key
+# would still write the old upload bucket, and the runner and read-only keys
+# would still reach the old lake (security, #13785 on system_3 #12991). Once
+# every copy is checked and the catalog committed, no key needs them; a
+# resumed run reads only the new copies. So every key the bootstrap issues
+# loses read, write and owner on each old bucket, and `bucket info` must then
+# list no key at all on it. The buckets themselves are kept, for the removal
+# verb after #12991-V1. Measured on Garage v2.3.0 (2026-12-09): a deny on a
+# grant the key never held returns 0, so a non-zero deny is a real failure,
+# and `bucket info` lists only keys that still hold a permission.
+old_buckets_revoke() {
+  local b k info left
+  for b in "$@"; do
+    for k in "$KEY_NAME" "$RO_KEY_NAME" "$STAGING_KEY_NAME" "$LISTER_KEY_NAME"; do
+      garage_cli bucket deny --read --write --owner "$b" --key "$k" >/dev/null ||
+        { echo "refusing: cannot revoke $k on the old bucket $b" >&2; return 1; }
+    done
+    info="$(garage_cli bucket info "$b" 2>/dev/null)" ||
+      { echo "refusing: cannot read the grants on the old bucket $b" >&2; return 1; }
+    if ! grep -qx '==== KEYS FOR THIS BUCKET ====' <<<"$info"; then
+      echo "refusing: 'garage bucket info $b' printed no key section, so its grants cannot be shown empty" >&2
+      return 1
+    fi
+    left="$(sed -n '/^==== KEYS FOR THIS BUCKET ====$/,$p' <<<"$info" | sed '1,2d' | grep -v '^[[:space:]]*$' || true)"
+    if [ -n "$left" ]; then
+      echo "refusing: a key still holds a grant on the old bucket $b:" >&2
+      printf '  %s\n' "$left" >&2
+      echo "Deny it with 'garage bucket deny --read --write --owner $b --key <key>'," \
+           "then run move-layers again." >&2
+      return 1
+    fi
+    echo "old bucket $b: no key holds a grant on it"
+  done
+}
+
+move_layers() {
+  local marker="$ROOT/$LAYERS_MARKER" run_dir="$ROOT/$LAYERS_RUN_DIR"
+  local old_bucket old_landing lock running created=0 rc b
+
+  # 1. Refusals. Nothing is started or written before these pass.
+  if [ ! -f "$ENV_FILE" ]; then
+    echo "refusing: $ENV_FILE does not exist; there is no lake to move" >&2
+    return 1
+  fi
+  if [ -f "$marker" ]; then
+    old_bucket="$(env_file_value "$marker" MOVE_OLD_BUCKET)"
+    old_landing="$(env_file_value "$marker" MOVE_OLD_LANDING_BUCKET)"
+    if [ -z "$old_bucket" ] || [ -z "$old_landing" ]; then
+      echo "refusing: $marker does not name both old buckets; it was not written by this verb" >&2
+      return 1
+    fi
+    echo "resuming the move recorded in $marker"
+  else
+    old_bucket="$(env_file_value "$ENV_FILE" LAKE_S3_BUCKET)"
+    old_landing="$(env_file_value "$ENV_FILE" LAKE_S3_STAGING_BUCKET)"
+    if [ -z "$old_bucket" ] || [ -n "$(env_file_value "$ENV_FILE" LAKE_S3_RAW_BUCKET)" ]; then
+      echo "refusing: $ENV_FILE is not in the single-bucket layout (it names no" \
+           "LAKE_S3_BUCKET, or already names a raw bucket); there is nothing to move" >&2
+      return 1
+    fi
+    if [ -z "$old_landing" ]; then
+      echo "refusing: $ENV_FILE names no LAKE_S3_STAGING_BUCKET, so the waiting uploads" \
+           "cannot be found; nothing was moved" >&2
+      return 1
+    fi
+  fi
+  if [ "$old_bucket" = "$old_landing" ]; then
+    echo "refusing: the old lake bucket and the old upload bucket are both '$old_bucket'" >&2
+    return 1
+  fi
+  for b in "$LANDING_BUCKET" "${LAYER_BUCKETS[@]}"; do
+    if [ "$b" = "$old_bucket" ] || [ "$b" = "$old_landing" ]; then
+      echo "refusing: '$b' is an old bucket and is also named for a new layer;" \
+           "the move copies out of the old buckets, never into them" >&2
+      return 1
+    fi
+  done
+
+  # 2. The promotion lock, as `promote` and `move` take it.
+  lock="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/lake-promote.lock"
+  exec 9>"$lock"
+  if ! flock -w 600 9; then
+    echo "refusing: $lock has been held for 10 minutes; a promotion run is still going" >&2
+    return 1
+  fi
+
+  # 3. The marker, before anything is started.
+  if [ ! -f "$marker" ]; then
+    mkdir -p -- "$run_dir" &&
+      printf 'MOVE_OLD_BUCKET=%s\nMOVE_OLD_LANDING_BUCKET=%s\n' "$old_bucket" "$old_landing" > "$marker" ||
+      { echo "refusing: cannot write $marker; nothing was moved" >&2; return 1; }
+    created=1
+  fi
+
+  # 4. Garage and the catalog, the buckets and the grants.
+  if ! { compose up -d garage catalog && wait_healthy catalog && wait_healthy garage &&
+         bootstrap_garage; }; then
+    echo "refusing: the stack did not start, or the buckets and grants could not be made;" \
+         "nothing was copied. Run move-layers again." >&2
+    return 1
+  fi
+
+  # 5. No writer may run while the lake is copied.
+  rc=0
+  running="$(lake_writers_running)" || rc=$?
+  if [ "$rc" != "0" ] || [ -n "$running" ]; then
+    if [ "$rc" != "0" ]; then
+      echo "refusing: cannot list the running containers; nothing was copied" >&2
+    else
+      echo "refusing: these lake writers run: $running. Stop them, then run move-layers" \
+           "again; nothing was copied" >&2
+    fi
+    # A marker this run wrote, before any copy, is taken back, so a refusal
+    # here leaves the lake as it was.
+    [ "$created" = "1" ] && rm -f -- "$marker"
+    return 1
+  fi
+
+  # 6. The move. Its output names every step it commits.
+  echo "moving: '$old_bucket' and '$old_landing' -> '$LANDING_BUCKET', '$RAW_BUCKET'," \
+       "'$STAGING_LAYER_BUCKET', '$INTERMEDIATE_BUCKET', '$CURATED_BUCKET'"
+  if ! LAKE_S3_LANDING_BUCKET="$LANDING_BUCKET" LAKE_S3_RAW_BUCKET="$RAW_BUCKET" \
+       LAKE_S3_STAGING_LAYER_BUCKET="$STAGING_LAYER_BUCKET" \
+       LAKE_S3_INTERMEDIATE_BUCKET="$INTERMEDIATE_BUCKET" LAKE_S3_CURATED_BUCKET="$CURATED_BUCKET" \
+       compose --profile client run --rm \
+         -e MOVE_OLD_BUCKET="$old_bucket" -e MOVE_OLD_LANDING_BUCKET="$old_landing" \
+         -v "$run_dir:/move" \
+         duckdb /work/lake/move_layers.py run --run-dir /move; then
+    echo "the move stopped; $marker stays, so every other lake verb refuses." \
+         "The env file still names the old buckets. Run move-layers again to resume." >&2
+    return 1
+  fi
+
+  # 7. No key keeps a grant on the old buckets. Then the switch: the env
+  # file names the layer buckets from here on.
+  old_buckets_revoke "$old_bucket" "$old_landing" || return 1
+  layout_env_write ||
+    { echo "the lake is moved, but $ENV_FILE could not be written; run move-layers again" >&2; return 1; }
+  if [ -f "$DEPLOY_ENV_FILE" ]; then
+    explorer_env_sync ||
+      { echo "the lake is moved, but the explorer's env sync failed; run move-layers again" >&2; return 1; }
+  else
+    echo "no $DEPLOY_ENV_FILE here; the explorer's env sync is skipped"
+  fi
+  mv -f -- "$marker" "$run_dir/moved-from.env" ||
+    { echo "the lake is moved, but $marker could not be moved into $run_dir" >&2; return 1; }
+  echo "moved: the env file names the layer buckets; the old names are kept in $run_dir/moved-from.env"
+  echo "the old buckets '$old_bucket' and '$old_landing' are left in place"
+
+  # 8. Start and verify.
+  move_layers_start || return 1
+  echo "next: start explorer-api again (the lake crons resume on their own), then deploy the explorer (#12991-A3)"
+}
+
+# `up`, then `verify`, each as its own run of this script, on the moved lake.
+move_layers_start() {
+  bash "${BASH_SOURCE[0]}" up && bash "${BASH_SOURCE[0]}" verify
+}
+
 # Test-mode escape hatch: source this file with ASPIRANT_LAKE_SKELETON_LIB=1 to
 # get the pure helpers without dispatching a verb. Mirrors the same hatch in
 # auto-pull.sh so the two test suites read alike.
@@ -1357,6 +1587,7 @@ case "${1:-}" in
     # against a started-but-not-yet-healthy node rather than waiting first.
     sleep 5
     bootstrap_garage
+    layout_env_write
     wait_healthy garage
     bootstrap_catalog_role
     bootstrap_staging_lister_role
@@ -1698,6 +1929,10 @@ case "${1:-}" in
     move_lake || exit 1
     ;;
 
+  move-layers)
+    move_layers || exit 1
+    ;;
+
   destroy)
     # The guard runs before anything is stopped: a refusal changes nothing.
     destroy_root="$(destroy_check)" || exit 1
@@ -1710,7 +1945,7 @@ case "${1:-}" in
     ;;
 
   *)
-    sed -n '3,26p' "${BASH_SOURCE[0]}"
+    sed -n '3,34p' "${BASH_SOURCE[0]}"
     exit 1
     ;;
 esac

@@ -582,6 +582,10 @@ else:
         check(f"Landing lister key CANNOT read {_bucket} (list)", ok, detail)
         ok, detail = denied(lambda: li.get_object(Bucket=_bucket, Key=".lister-probe"))
         check(f"Landing lister key CANNOT read {_bucket} (get)", ok, detail)
+        # The bootstrap denies it, but only an attempt proves it (security,
+        # #13785 on system_3 #12991).
+        ok, detail = denied(lambda: li.put_object(Bucket=_bucket, Key=".lister-probe", Body=b"x"))
+        check(f"Landing lister key CANNOT write {_bucket}", ok, detail)
 
     lic = duckdb.connect()
     lic.execute("LOAD postgres")

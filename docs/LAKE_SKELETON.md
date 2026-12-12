@@ -190,6 +190,78 @@ operator's names (system_3 #12991). They replace bronze, silver and gold.
   until `move-layers` has moved it in a stop window (#12991-A2). `status`,
   `down` and `destroy` still work.
 
+### Moving a lake into the layers: `move-layers` (system_3 #12991-A2)
+
+`move-layers` moves a lake from the single-bucket layout into the five
+buckets. It is run by hand in a stop window the operator has approved, and
+nothing schedules it. `scripts/lake/move_layers.py` does the moving, in the
+duckdb client; the verb fences it.
+
+**What it moves:**
+
+| from | to |
+|---|---|
+| a raw file at `bronze/blobs/sha256/<ab>/<cd>/<sha256>` | `lake-raw`, at `layout.raw_key(dataset_id, ingested_at, sha256)`; a row with no dataset goes under `unlabelled/` |
+| a table file under the old data path `bronze/` | the same relative path in `lake-staging` |
+| an upload waiting at `bronze/staging/<id>/…` in the old upload bucket | `uploads/<id>/…` in `lake-landing` |
+| a `gold_<name>` table | `curated.<name>` |
+
+Encrypted files are copied byte for byte. Their sha256 is of the stored
+bytes, so no key is loaded.
+
+**In order:**
+1. It refuses unless the env file is in the old layout (`LAKE_S3_BUCKET`, no
+   raw bucket) or a marker, `$ROOT/move-layers.in-progress`, says an earlier
+   run did not finish.
+2. It takes the promotion lock, so the 5-minute promotion fires skip.
+3. It writes the marker, holding the two old bucket names. From then on every
+   other lake verb refuses (`layout_check`), the 5-minute `list-staged`
+   included.
+4. It starts garage and the catalog, and creates the five buckets and their
+   grants. The bucket names are not written to the env file yet.
+5. It refuses while a lake writer runs: the duckdb client, the promoter, the
+   lister, the Gmail linker, or `explorer-api`, which writes landing. A marker
+   this run wrote is then taken back.
+6. `move_layers.py` writes a move list to `$ROOT/move-layers/moves.tsv`: every
+   object's old and new key, and the sha256 of the bytes as they are read.
+   It copies each object server side, then re-reads every copy against its
+   hash. One mismatch stops the run here, with the catalog and the env file
+   untouched, and names the key.
+7. It commits the catalog in order: (a) the data path becomes
+   `s3://lake-staging/`; (b) the `intermediate` and `curated` schemas get their
+   paths; (c) one DuckLake transaction rewrites `asset_inventory.object_key`
+   and moves the `gold_` tables to `curated`. DuckDB cannot write the metadata
+   catalog and the lake in one transaction, so these are separate steps, each
+   safe to run again.
+8. Every key the bootstrap issues loses read, write and owner on both old
+   buckets. Without this the upload key would still write the old upload
+   bucket, and the runner and read-only keys would still reach the old lake
+   (security, #13785). `garage bucket info` must then list no key on either
+   bucket; a key still listed is named, and the run stops.
+9. It writes the five bucket names into the env file and syncs the explorer's
+   copy into the deploy `.env`. It then moves the marker to
+   `$ROOT/move-layers/moved-from.env`, which keeps the old names.
+10. It runs `up`, then `verify`. `verify` now also attempts a lister write on
+    each layer bucket, and requires it to be refused.
+
+**If it stops**, read its last lines, fix what they name, and run it again.
+A second run reads the move list and skips every object already copied with a
+matching hash. It carries on from the step that failed. Until a run finishes,
+the env file names the old buckets, and every reader still finds the old
+files.
+
+**The old buckets** are only read, and are kept, with no key granted on them.
+Removing them is a separate verb, after #12991-V1.
+
+**The operator's commands**, from the aspirant-deploy checkout:
+
+```bash
+docker compose --profile explorer stop explorer-api   # it writes landing
+scripts/lake-skeleton.sh move-layers                  # prints each step and the counts per kind
+# then deploy the explorer that reads LAKE_S3_LANDING_BUCKET (#12991-A3), and start it:
+docker compose --profile explorer up -d explorer-api  # or explorer-decrypt-up if it decrypts
+```
+
 ## Operating it
 
 Run from a checkout on the cell (`~/aspirant-deploy` post-merge):

@@ -344,6 +344,7 @@ ENV_FILE="$TMPDIR_TEST/grants.env"
     esac
   }
   bootstrap_garage > /dev/null 2>&1
+  layout_env_write
 ) || true
 for b in lake-landing lake-raw lake-staging lake-intermediate lake-curated; do
   assert_eq "bootstrap creates bucket $b" "1" "$(grep -cx "bucket create $b" "$GARAGE_CALLS")"
@@ -364,7 +365,7 @@ for b in lake-raw lake-staging lake-intermediate lake-curated; do
 done
 for key in LAKE_S3_LANDING_BUCKET LAKE_S3_RAW_BUCKET LAKE_S3_STAGING_LAYER_BUCKET \
            LAKE_S3_INTERMEDIATE_BUCKET LAKE_S3_CURATED_BUCKET; do
-  assert_eq "bootstrap writes $key to the env file" "1" "$(grep -c "^$key=lake-" "$ENV_FILE")"
+  assert_eq "up's bootstrap and layout_env_write write $key to the env file" "1" "$(grep -c "^$key=lake-" "$ENV_FILE")"
 done
 
 # layout_check (#12991): a stack still in the single-bucket layout is refused
