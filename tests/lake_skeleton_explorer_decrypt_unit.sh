@@ -251,9 +251,15 @@ check "lock held: the key is not in the output" "$(no_key_in_output)"
 
 # --- the verb's text: how the key is held -------------------------------------
 
+# The key is read in key_read_checked, which this verb and lake-key-load share
+# (#14103), so the text checked is that function and the verb's own block.
 VERB="$TMPDIR_TEST/verb.sh"
-sed -n '/^  explorer-decrypt-up)$/,/^    ;;$/p' ./scripts/lake-skeleton.sh | grep -vE '^[[:space:]]*#' > "$VERB"
+{
+  sed -n '/^key_read_checked() {$/,/^}$/p' ./scripts/lake-skeleton.sh
+  sed -n '/^  explorer-decrypt-up)$/,/^    ;;$/p' ./scripts/lake-skeleton.sh
+} | grep -vE '^[[:space:]]*#' > "$VERB"
 check "the verb block was found" "$([ -s "$VERB" ] && echo yes || echo no)"
+check "the verb reads the key through key_read_checked" "$(grep -qx '    key_read_checked' "$VERB" && echo yes || echo no)"
 check "the verb turns tracing off before it reads the key" \
   "$([ "$(grep -n '^ *set +x$' "$VERB" | head -1 | cut -d: -f1)" -lt "$(grep -n 'read -rs _decrypt_hex' "$VERB" | cut -d: -f1)" ] && echo yes || echo no)"
 check "the verb traps EXIT, INT and TERM to unset the key" \
@@ -261,7 +267,7 @@ check "the verb traps EXIT, INT and TERM to unset the key" \
 check "the verb has no here-string or here-doc" "$(grep -qE '<<' "$VERB" && echo no || echo yes)"
 check "the verb never exports the key" "$(grep -qE 'export[^#]*_decrypt_hex|declare -x' "$VERB" && echo no || echo yes)"
 check "the dispatcher stages no key file for this verb" \
-  "$(grep -qxF 'if [ "${1:-}" != "seed" ] && [ "${1:-}" != "explorer-decrypt-up" ]; then' ./scripts/lake-skeleton.sh && echo yes || echo no)"
+  "$(grep -qxF 'if [ "${1:-}" != "seed" ] && [ "${1:-}" != "explorer-decrypt-up" ] &&' ./scripts/lake-skeleton.sh && echo yes || echo no)"
 
 # --- negative controls: each cut must turn a check above red ------------------
 

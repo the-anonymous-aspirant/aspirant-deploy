@@ -23,6 +23,8 @@
 #   lake-skeleton.sh explorer-decrypt-up
 #                              recreate explorer-api with decrypt-on-read and
 #                              type its key at the terminal (#10777, #12965)
+#   lake-key-load              after a restart, type the KEK once and hand it
+#                              to every holder awaiting it (#14103)
 #   lake-skeleton.sh status    show containers, published ports, and disk use
 #   lake-skeleton.sh down      stop the stack, keep the scratch data
 #   lake-skeleton.sh destroy   stop the stack and delete every byte it owns,
@@ -1559,6 +1561,119 @@ if [ "${1:-}" = "promote" ]; then
   fi
 fi
 
+# --- the lake KEK, typed once at a terminal (system_3 #12965, #14103) ---------
+#
+# `explorer-decrypt-up` and `lake-key-load` read the key the same way, so they
+# share these. The key lives in _decrypt_hex: a shell variable, never exported,
+# never in an argv, a file or a here-string, and unset on every way out by the
+# traps key_read_checked sets.
+
+_decrypt_unset() { _decrypt_hex=""; unset _decrypt_hex; }
+
+# key_preflight <verb>: what is refused before the key is asked for. Sets fpr
+# to the ceremony fingerprint, lower-cased.
+key_preflight() {
+  local verb="$1" var tool
+  for var in LAKE_KEK_HEX LAKE_KEK_FILE LAKE_KEK_FILE_HOST; do
+    if [ -n "${!var+set}" ]; then
+      echo "refusing: $var is set. This verb reads the key itself, at the" \
+           "terminal; it takes none from the environment. Unset it and run:" \
+           "LAKE_KEK_FINGERPRINT=<fingerprint> $0 $verb" >&2
+      exit 1
+    fi
+  done
+  fpr="${LAKE_KEK_FINGERPRINT:-}"
+  fpr="${fpr,,}"
+  if ! [[ "$fpr" =~ ^[0-9a-f]{16}$ ]]; then
+    echo "refusing: LAKE_KEK_FINGERPRINT is not set to the ceremony fingerprint" \
+         "(sha256(KEK)[:16], 16 hex characters)" >&2
+    exit 1
+  fi
+  export LAKE_KEK_FINGERPRINT="$fpr"
+  for tool in xxd sha256sum flock; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+      echo "refusing: $tool is not installed; it checks the key against the" \
+           "fingerprint before any holder is touched" >&2
+      exit 1
+    fi
+  done
+  if [ ! -t 0 ]; then
+    echo "refusing: stdin is not a terminal. Type the key when asked; it is" \
+         "never taken from a pipe or a file." >&2
+    exit 1
+  fi
+}
+
+# key_read_checked: reads the key into _decrypt_hex and checks it against fpr.
+# Returns only with a key whose fingerprint is fpr; any other key exits 1
+# with the key already unset.
+key_read_checked() {
+  # The key is held from here: no tracing, and unset on every way out.
+  set +x
+  _decrypt_hex=""
+  trap '_decrypt_unset' EXIT
+  trap '_decrypt_unset; exit 130' INT TERM
+  printf 'KEK (64 hex characters, grouped as written down; not echoed): ' >&2
+  IFS= read -rs _decrypt_hex || true
+  echo >&2
+  # The ceremony writes the key down as 16 groups of 4 (KEK_CEREMONY.md):
+  # the spaces between them go, and nothing else is forgiven.
+  _decrypt_hex="${_decrypt_hex//[[:space:]]/}"
+  if ! [[ "$_decrypt_hex" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    _decrypt_unset
+    echo "refusing: the key is not 64 hex characters" >&2
+    exit 1
+  fi
+  # printf is a builtin: the key goes down the pipe, never into an argv.
+  local got
+  got="$(printf '%s' "$_decrypt_hex" | xxd -r -p | sha256sum | cut -c1-16)"
+  if [ "$got" != "$fpr" ]; then
+    _decrypt_unset
+    echo "refusing: that key's fingerprint is $got, not $fpr. Nothing was changed." >&2
+    exit 1
+  fi
+}
+
+# --- the key's holders (system_3 #14103) --------------------------------------
+#
+# Every service that holds the lake KEK in memory, in the order lake-key-load
+# serves them after a restart. Each name has two functions, its dashes made
+# underscores:
+#   holder_<name>_state    prints "<state> <fingerprint prefix>", where state
+#                          is off, awaiting_key or loaded; nothing if the
+#                          holder does not answer
+#   holder_<name>_deliver  pipes _decrypt_hex into the holder's stdin; its exit
+#                          code is the holder's
+# A holder that is added (the Gmail pull's, #14104; the promoter, #12389)
+# adds its name here and its two functions below.
+KEY_HOLDERS=(explorer-api)
+
+# explorer_api_lock: takes explorer-api's writer lock on fd 8 and sets
+# lock_file, or returns 1 while the host-side unit that brings an exited
+# decrypt-on explorer-api back with decrypt off holds it (system_3 #12203,
+# security c75726 condition 3 on #12202). One writer of explorer-api at a time.
+explorer_api_lock() {
+  lock_file="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/explorer-api-decrypt.lock"
+  exec 8>"$lock_file"
+  if ! flock -n 8; then
+    return 1
+  fi
+}
+
+holder_explorer_api_state() {
+  (cd "$deploy_dir" && docker compose --profile explorer exec -T explorer-api \
+    python -c 'import json,urllib.request; d=json.load(urllib.request.urlopen("http://localhost:8000/health"))["decrypt"]; print(d.get("state",""), d.get("fingerprint_prefix",""))' \
+    2>/dev/null) || true
+}
+
+holder_explorer_api_deliver() {
+  local accept_rc=0
+  printf '%s' "$_decrypt_hex" |
+    (cd "$deploy_dir" && docker compose --profile explorer exec -T explorer-api accept_key) ||
+    accept_rc=$?
+  return "$accept_rc"
+}
+
 # Structural, not per-verb (#10492): every verb below that can reach `compose`
 # with a real KEK loaded gets the tmpfs-file guard, so a future verb cannot
 # forget it the way `promote` and `verify-at-rest` did. `seed` is the one
@@ -1566,10 +1681,12 @@ fi
 # deliberate (its synthetic LAKE_KEK_HEX is tests-and-skeleton-only and must
 # keep reaching `compose`'s env interpolation unstaged). A no-op when
 # LAKE_KEK_HEX is unset.
-# `explorer-decrypt-up` is the other exception (system_3 #12965): it reads
-# the key itself, at the terminal, and pipes it into the container, so it
-# stages no file; it refuses a key in the environment before anything runs.
-if [ "${1:-}" != "seed" ] && [ "${1:-}" != "explorer-decrypt-up" ]; then
+# `explorer-decrypt-up` and `lake-key-load` are the other exceptions (system_3
+# #12965, #14103): they read the key themselves, at the terminal, and pipe it
+# into each holder, so they stage no file; they refuse a key in the
+# environment before anything runs.
+if [ "${1:-}" != "seed" ] && [ "${1:-}" != "explorer-decrypt-up" ] &&
+   [ "${1:-}" != "lake-key-load" ]; then
   stage_real_kek
 fi
 
@@ -1796,66 +1913,15 @@ case "${1:-}" in
     #      fingerprint's first 4 characters.
     # The dispatcher above skips stage_real_kek for this verb, so no key file
     # is staged, and the verb refuses a key in the environment outright.
-    for var in LAKE_KEK_HEX LAKE_KEK_FILE LAKE_KEK_FILE_HOST; do
-      if [ -n "${!var+set}" ]; then
-        echo "refusing: $var is set. This verb reads the key itself, at the" \
-             "terminal; it takes none from the environment. Unset it and run:" \
-             "LAKE_KEK_FINGERPRINT=<fingerprint> $0 explorer-decrypt-up" >&2
-        exit 1
-      fi
-    done
-    fpr="${LAKE_KEK_FINGERPRINT:-}"
-    fpr="${fpr,,}"
-    if ! [[ "$fpr" =~ ^[0-9a-f]{16}$ ]]; then
-      echo "refusing: LAKE_KEK_FINGERPRINT is not set to the ceremony fingerprint" \
-           "(sha256(KEK)[:16], 16 hex characters)" >&2
-      exit 1
-    fi
-    export LAKE_KEK_FINGERPRINT="$fpr"
-    for tool in xxd sha256sum flock; do
-      if ! command -v "$tool" >/dev/null 2>&1; then
-        echo "refusing: $tool is not installed; it checks the key against the" \
-             "fingerprint before explorer-api is touched" >&2
-        exit 1
-      fi
-    done
-    if [ ! -t 0 ]; then
-      echo "refusing: stdin is not a terminal. Type the key when asked; it is" \
-           "never taken from a pipe or a file." >&2
-      exit 1
-    fi
-
-    # The key is held from here: no tracing, and unset on every way out.
-    set +x
-    _decrypt_hex=""
-    _decrypt_unset() { _decrypt_hex=""; unset _decrypt_hex; }
-    trap '_decrypt_unset' EXIT
-    trap '_decrypt_unset; exit 130' INT TERM
-    printf 'KEK (64 hex characters, grouped as written down; not echoed): ' >&2
-    IFS= read -rs _decrypt_hex || true
-    echo >&2
-    # The ceremony writes the key down as 16 groups of 4 (KEK_CEREMONY.md):
-    # the spaces between them go, and nothing else is forgiven.
-    _decrypt_hex="${_decrypt_hex//[[:space:]]/}"
-    if ! [[ "$_decrypt_hex" =~ ^[0-9a-fA-F]{64}$ ]]; then
-      _decrypt_unset
-      echo "refusing: the key is not 64 hex characters" >&2
-      exit 1
-    fi
-    # printf is a builtin: the key goes down the pipe, never into an argv.
-    got="$(printf '%s' "$_decrypt_hex" | xxd -r -p | sha256sum | cut -c1-16)"
-    if [ "$got" != "$fpr" ]; then
-      _decrypt_unset
-      echo "refusing: that key's fingerprint is $got, not $fpr. Nothing was changed." >&2
-      exit 1
-    fi
+    # Steps 1 and 2 are key_preflight and key_read_checked, shared with
+    # lake-key-load (#14103).
+    key_preflight explorer-decrypt-up
+    key_read_checked
 
     # One writer of explorer-api at a time (system_3 #12203, security c75726
     # condition 3 on #12202): the host-side unit that brings an exited
     # decrypt-on container back with decrypt off takes this same lock.
-    lock_file="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/explorer-api-decrypt.lock"
-    exec 8>"$lock_file"
-    if ! flock -n 8; then
+    if ! explorer_api_lock; then
       _decrypt_unset
       echo "refusing: $lock_file is held, so explorer-api is being brought back" \
            "with decrypt off right now. Run this verb again in a few minutes." >&2
@@ -1880,9 +1946,7 @@ case "${1:-}" in
     fi
 
     accept_rc=0
-    printf '%s' "$_decrypt_hex" |
-      (cd "$deploy_dir" && docker compose --profile explorer exec -T explorer-api accept_key) ||
-      accept_rc=$?
+    holder_explorer_api_deliver || accept_rc=$?
     _decrypt_unset
     if [ "$accept_rc" -ne 0 ]; then
       echo "explorer-api refused the key (accept_key exit $accept_rc). It is up and" \
@@ -1892,9 +1956,7 @@ case "${1:-}" in
     fi
 
     # Delivery is confirmed by the service's state, not by the exit code alone.
-    health="$(cd "$deploy_dir" && docker compose --profile explorer exec -T explorer-api \
-      python -c 'import json,urllib.request; d=json.load(urllib.request.urlopen("http://localhost:8000/health"))["decrypt"]; print(d.get("state",""), d.get("fingerprint_prefix",""))' \
-      2>/dev/null)" || health=""
+    health="$(holder_explorer_api_state)"
     if [ "$health" != "loaded ${fpr:0:4}" ]; then
       echo "explorer-api did not confirm the key: /health reads '${health:-nothing}'," \
            "expected 'loaded ${fpr:0:4}'. Run this verb again." >&2
@@ -1903,10 +1965,92 @@ case "${1:-}" in
     echo "delivered: explorer-api decrypts with the key ${fpr:0:4}…; it holds it in"
     echo "memory only. A crash, a daemon restart or a reboot brings explorer-api back"
     echo "awaiting its key: it serves everything but encrypted objects, which get a"
-    echo "503. Run this verb again to recover. A plain recreate (an 'up', an"
-    echo "auto-pull) brings it back with decrypt off; run this verb again for that too."
+    echo "503. Run 'lake-key-load' to recover. A plain recreate (an 'up', an"
+    echo "auto-pull) brings it back with decrypt off; run this verb again for that."
     ;;
 
+  lake-key-load)
+    # After a restart, the operator types the KEK once and every holder that is
+    # awaiting it gets it (system_3 #14103; security c83518 condition 2 on
+    # #12990: one entry, not one per holder). Read and checked as
+    # explorer-decrypt-up reads it; then, for each name in KEY_HOLDERS:
+    #   awaiting_key           the key is piped in, and "delivered" is said
+    #                          only when the holder reads `loaded <prefix>`;
+    #   loaded, this key       already loaded; nothing is sent;
+    #   loaded, another key    named; nothing is sent, nothing is replaced;
+    #   off, or no answer      named and skipped: the holder is not running,
+    #                          or runs without the key by design.
+    # Nothing is recreated and nothing is retried. Exit 1 if any holder that
+    # was awaiting the key did not end up with it, or holds another key.
+    key_preflight lake-key-load
+    key_read_checked
+    deploy_dir="${ASPIRANT_DEPLOY_DIR:-$SRC_DIR}"
+    load_failed=0
+    load_delivered=0
+    for holder in "${KEY_HOLDERS[@]}"; do
+      hfn="holder_${holder//-/_}"
+      health="$("${hfn}_state")"
+      state="${health%% *}"
+      prefix="${health#* }"
+      case "$state" in
+        loaded)
+          if [ "$prefix" = "${fpr:0:4}" ]; then
+            echo "$holder: already loaded with the key ${fpr:0:4}…; nothing sent"
+          else
+            echo "$holder: holds another key (${prefix:-no prefix}…), not ${fpr:0:4}…;" \
+                 "nothing sent. Restart it to clear that key, then run this verb again." >&2
+            load_failed=1
+          fi
+          continue
+          ;;
+        awaiting_key) ;;
+        off)
+          echo "$holder: runs without the key (decrypt off); skipped"
+          continue
+          ;;
+        *)
+          echo "$holder: does not answer (not running?); skipped"
+          continue
+          ;;
+      esac
+
+      # explorer-api's host-side unit brings it back decrypt-off under this
+      # lock (#12203): no key goes into a container that is being replaced.
+      if [ "$holder" = "explorer-api" ]; then
+        if ! explorer_api_lock; then
+          echo "$holder: $lock_file is held, so it is being brought back with" \
+               "decrypt off right now; nothing sent. Run this verb again in a few minutes." >&2
+          load_failed=1
+          continue
+        fi
+      fi
+
+      accept_rc=0
+      "${hfn}_deliver" || accept_rc=$?
+      if [ "$holder" = "explorer-api" ]; then exec 8>&-; fi
+      if [ "$accept_rc" -ne 0 ]; then
+        echo "$holder: refused the key (exit $accept_rc); it still awaits one." >&2
+        load_failed=1
+        continue
+      fi
+      # Delivery is confirmed by the holder's state, not by its exit code alone.
+      health="$("${hfn}_state")"
+      if [ "$health" != "loaded ${fpr:0:4}" ]; then
+        echo "$holder: did not confirm the key: it reads '${health:-nothing}'," \
+             "expected 'loaded ${fpr:0:4}'." >&2
+        load_failed=1
+        continue
+      fi
+      echo "$holder: delivered, the key ${fpr:0:4}…, held in memory only"
+      load_delivered=$((load_delivered + 1))
+    done
+    _decrypt_unset
+    if [ "$load_failed" -ne 0 ]; then
+      echo "lake-key-load: not every holder has the key; see above. Run this verb again." >&2
+      exit 1
+    fi
+    echo "lake-key-load: delivered to $load_delivered holder(s); the key is unset here."
+    ;;
   status)
     compose ps
     echo
@@ -1945,7 +2089,7 @@ case "${1:-}" in
     ;;
 
   *)
-    sed -n '3,34p' "${BASH_SOURCE[0]}"
+    sed -n '3,36p' "${BASH_SOURCE[0]}"
     exit 1
     ;;
 esac

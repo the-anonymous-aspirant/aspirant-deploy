@@ -272,6 +272,7 @@ scripts/lake-skeleton.sh verify   # acceptance checks
 scripts/lake-skeleton.sh explorer-env sync  # copy the explorer's credentials into .env
 scripts/lake-skeleton.sh rotate-explorer-ro  # new explorer_ro password (see "Rotating")
 LAKE_KEK_FINGERPRINT=<fp> scripts/lake-skeleton.sh explorer-decrypt-up  # decrypt on; asks for the KEK
+LAKE_KEK_FINGERPRINT=<fp> scripts/lake-skeleton.sh lake-key-load  # after a restart: the KEK, once, to every holder awaiting it
 scripts/lake-skeleton.sh status   # containers, published ports, disk use
 scripts/lake-skeleton.sh down     # stop, keep data
 scripts/lake-skeleton.sh destroy  # stop and delete every byte it owns; refuses real data (see Teardown)
@@ -592,9 +593,38 @@ restart policy `unless-stopped`, like every other: the verb passes no
 #12965, security c83183 on #13250). After a crash, a daemon restart or a
 reboot, explorer-api comes straight back decrypt-on and `awaiting_key`. It
 holds no key and has no key source, serves everything but encrypted objects,
-and answers those with a 503 until you run the verb again. That is the
-recovery. A health row goes red when it has waited for its key for over an
-hour (system_3 #13259).
+and answers those with a 503 until it gets the key again. The recovery is
+`lake-key-load` (below), which hands it the key without a recreate. Running
+this verb again works too, but it recreates the service. A health row goes red
+when it has waited for its key for over an hour (system_3 #13259).
+
+**After a restart: `lake-key-load`** (system_3 #14103). Each service that
+holds the KEK in memory comes back from a crash, a daemon restart or a reboot
+`awaiting_key`. The operator types the key once, and every one of them gets
+it (security c83518, condition 2 on #12990: one entry, not one per holder):
+
+```bash
+LAKE_KEK_FINGERPRINT=<ceremony fingerprint> scripts/lake-skeleton.sh lake-key-load
+```
+
+It refuses and checks exactly as `explorer-decrypt-up` does: no key in the
+environment, a terminal, the fingerprint required, the typed key checked
+against it before anything is touched. It shares that code. It then goes
+through `KEY_HOLDERS` in `scripts/lake-skeleton.sh`, which today is
+`explorer-api` alone. The Gmail pull's holder (#14104) and the promoter
+(#12389) each add a name there. For each holder, by its state:
+
+| State | What the verb does |
+|---|---|
+| `awaiting_key` | pipes the key into the holder's stdin, and prints `delivered` only when the holder then reads `loaded` with the fingerprint's first 4 characters. For explorer-api, the delivery holds `explorer-api-decrypt.lock`. |
+| `loaded`, this key | prints `already loaded`, and sends nothing |
+| `loaded`, another key | names it, sends nothing and replaces nothing; exit 1 |
+| `off` (decrypt off), or no answer | names it and skips it |
+
+It recreates nothing and retries nothing. It exits 1 if a holder that was
+awaiting the key does not end up with it (a held lock, a refusal, or no
+confirmation), or if a holder holds another key. Run it again after fixing
+whatever it named.
 
 compose derives the label `aspirant.explorer.decrypt=on` from
 `EXPLORER_DECRYPT`, the same variable that turns decrypt on. Every other
@@ -888,7 +918,8 @@ skeleton of fixtures only. `destroy` checks before it stops anything:
   or the tree carries `.fixtures-only`. `up` writes that marker only on a root
   that did not exist, and every verb that can bring real data (`ingest`,
   `promote`, `list-staged`, `link-gmail`, `explorer-env`,
-  `rotate-explorer-ro`, `explorer-decrypt-up`, and any verb added later)
+  `rotate-explorer-ro`, `explorer-decrypt-up`, `lake-key-load`, and any verb
+  added later)
   removes it before it runs.
 - Otherwise it needs `LAKE_SKELETON_DESTROY_REAL_DATA=<the resolved path>`,
   the exact path, so that "1" or "yes" cannot stand in for reading what is
