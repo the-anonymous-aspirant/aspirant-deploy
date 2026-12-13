@@ -735,6 +735,44 @@ else:
         for label, ok, detail in lake_gmail_ingest_grants.prove_catalog_bounds(ghc, "gh_cat"):
             check(label, ok, detail)
 
+# --- 11. the explorer drive's role is bounded (system_3 #14178) ---------------
+#
+# Security's C1.2 and C1.5 (c89672 on #14088, report 1380), as each role
+# itself. explorer_drive can read and write the drive's records, append to
+# drive.events, and do nothing else: no DELETE, no read of the event record, no
+# table of DuckLake's own (where a layer's data path lives), no CREATE, no way
+# to switch off or drop a limit, nothing owned. explorer_ro, the explorer's
+# DuckLake attach, writes no drive record. Every allowed write is rolled back.
+# The probes live in lake_drive_grants, so tests/lake_drive_unit.sh runs these
+# same ones against a throwaway catalog.
+DRIVE_DSN = os.environ.get("LAKE_CATALOG_DRIVE_DSN", "")
+if not DRIVE_DSN or DRIVE_DSN == "pending":
+    check(
+        "Explorer drive role is provisioned",
+        False,
+        "LAKE_CATALOG_DRIVE_DSN absent — run 'lake-skeleton.sh up'",
+    )
+else:
+    import lake_drive_grants
+
+    drc = duckdb.connect()
+    drc.execute("LOAD postgres")
+    try:
+        drc.execute(f"ATTACH '{DRIVE_DSN}' AS dr_cat (TYPE postgres)")
+        attached, att_detail = True, "attached"
+    except Exception as exc:  # noqa: BLE001 - the DSN is never printed
+        attached, att_detail = False, type(exc).__name__
+    check("Explorer drive role can connect", attached, att_detail)
+    if attached:
+        for label, ok, detail in lake_drive_grants.prove_drive_role(drc, "dr_cat"):
+            check(label, ok, detail)
+    if RO_DSN:
+        roc4 = duckdb.connect()
+        roc4.execute("LOAD postgres")
+        roc4.execute(f"ATTACH '{RO_DSN}' AS ro_cat4 (TYPE postgres)")
+        for label, ok, detail in lake_drive_grants.prove_ro_cannot_write_drive(roc4, "ro_cat4"):
+            check(label, ok, detail)
+
 print()
 if failures:
     print(f"FAILED: {len(failures)} check(s) — {', '.join(failures)}")

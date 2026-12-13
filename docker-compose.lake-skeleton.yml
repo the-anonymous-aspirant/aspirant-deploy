@@ -153,6 +153,9 @@ services:
       LAKE_S3_GMAIL_HOLDER_ACCESS_KEY: ${LAKE_S3_GMAIL_HOLDER_ACCESS_KEY:-}
       LAKE_S3_GMAIL_HOLDER_SECRET_KEY: ${LAKE_S3_GMAIL_HOLDER_SECRET_KEY:-}
       LAKE_CATALOG_GMAIL_INGEST_DSN: ${LAKE_CATALOG_GMAIL_INGEST_DSN:-}
+      # The explorer drive's role, passed SO THAT verify can prove its bounds
+      # by attempt (system_3 #14178; security C1.5). Nothing else here uses it.
+      LAKE_CATALOG_DRIVE_DSN: ${LAKE_CATALOG_DRIVE_DSN:-}
       # KEK for layer-2 envelope encryption of sensitivity=high blobs (§9, #4134).
       # Defaulted rather than `:?` so a skeleton with no high-sensitivity data
       # still seeds; the fixtures loader fails closed only when it actually
@@ -182,6 +185,9 @@ services:
       # The Gmail key holder's probes, which verify runs as the holder's key
       # and role (system_3 #14169).
       - ./scripts/lake_gmail_ingest_grants.py:/work/lake_gmail_ingest_grants.py:ro
+      # The explorer drive role's probes, which verify runs as that role
+      # (system_3 #14178).
+      - ./scripts/lake_drive_grants.py:/work/lake_drive_grants.py:ro
       - ./scripts/lake_skeleton_fixtures.py:/work/fixtures.py:ro
       # The at-rest checker (#4299 / #4273-A1), layer 2 of #4273. Mounted at
       # /work so its own `sys.path.insert(_HERE, "kek"/"lake")` resolves
