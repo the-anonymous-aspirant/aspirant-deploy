@@ -885,9 +885,13 @@ GMAIL_INGEST_UPDATE_TABLES="ducklake_table_stats ducklake_table_column_stats"
 # no live table resolves to nothing, so the role can write nothing for it:
 # the tables are the owner's to make.
 #
-# What stays open: ducklake_snapshot and ducklake_snapshot_changes carry no
-# table_id, so the role can still add snapshot rows. That moves ordering, not
-# content (docs/LAKE_SKELETON.md).
+# ducklake_snapshot carries no table_id, but each row carries the counters
+# the owner's next commit builds on (schema_version, next_catalog_id,
+# next_file_id). A forged snapshot with low counters would make the owner's
+# commits collide until someone deleted it by hand (security, c90672 and
+# c90692 on #14215). So the role may add a snapshot only after the latest,
+# with no counter below the latest's (`gmail_ingest_forward`). What stays
+# open is in docs/LAKE_SKELETON.md, "What stays open".
 GMAIL_INGEST_LAKE_TABLES="asset_inventory ingest_runs"
 GMAIL_INGEST_RLS_TABLES="ducklake_data_file ducklake_file_column_stats ducklake_table_stats ducklake_table_column_stats"
 
@@ -901,7 +905,7 @@ gmail_ingest_rls_sql() {
   cat <<SQL
 BEGIN;
 CREATE OR REPLACE FUNCTION public.gmail_ingest_tables() RETURNS SETOF bigint
-  LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public
+  LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp
   AS 'SELECT t.table_id FROM public.ducklake_table t
         JOIN public.ducklake_schema s ON s.schema_id = t.schema_id
        WHERE s.schema_name = ''main'' AND s.end_snapshot IS NULL
@@ -924,7 +928,19 @@ DROP POLICY IF EXISTS gmail_ingest_update ON public.$t;
 CREATE POLICY gmail_ingest_update ON public.$t FOR UPDATE TO $role USING ($in_list) WITH CHECK ($in_list);
 SQL
   done
+  local floor="" c
+  for c in schema_version next_catalog_id next_file_id; do
+    floor="$floor AND $c >= (SELECT coalesce(max($c), 0) FROM public.ducklake_snapshot)"
+  done
   cat <<SQL
+ALTER TABLE public.ducklake_snapshot ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS read_all ON public.ducklake_snapshot;
+CREATE POLICY read_all ON public.ducklake_snapshot FOR SELECT USING (true);
+DROP POLICY IF EXISTS gmail_ingest_insert ON public.ducklake_snapshot;
+CREATE POLICY gmail_ingest_insert ON public.ducklake_snapshot FOR INSERT TO $role WITH CHECK (true);
+DROP POLICY IF EXISTS gmail_ingest_forward ON public.ducklake_snapshot;
+CREATE POLICY gmail_ingest_forward ON public.ducklake_snapshot AS RESTRICTIVE FOR INSERT TO $role
+  WITH CHECK (snapshot_id > (SELECT coalesce(max(snapshot_id), -1) FROM public.ducklake_snapshot)$floor);
 DROP POLICY IF EXISTS gmail_ingest_relative ON public.ducklake_data_file;
 CREATE POLICY gmail_ingest_relative ON public.ducklake_data_file AS RESTRICTIVE
   FOR INSERT TO $role WITH CHECK (path_is_relative);

@@ -70,7 +70,7 @@ if printf '%s\n' "$rls_fn" | grep -q 'FORCE ROW LEVEL'; then
 else
   pass "row-level security is not FORCEd: the owner's writes are untouched"
 fi
-if printf '%s\n' "$rls_fn" | grep -q 'SECURITY DEFINER SET search_path = pg_catalog, public' &&
+if printf '%s\n' "$rls_fn" | grep -q 'SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp$' &&
    printf '%s\n' "$rls_fn" | grep -q 'REVOKE ALL ON FUNCTION public.gmail_ingest_tables() FROM PUBLIC;'; then
   pass "the table function pins its search_path and is not executable by PUBLIC"
 else
@@ -266,6 +266,12 @@ con = lake_ingest._connect_lake(b["staging"], os.environ["LAKE_S3_ENDPOINT"], os
 if sys.argv[1] == "make":
     con.execute("CREATE TABLE lake.curated.graft_target (x INTEGER, note VARCHAR)")
     con.execute("INSERT INTO lake.curated.graft_target VALUES (1, 'SYNTHETIC owner row')")
+if sys.argv[1] == "add":
+    try:
+        con.execute("INSERT INTO lake.curated.graft_target VALUES (3, 'SYNTHETIC owner write')")
+    except Exception as exc:  # noqa: BLE001
+        print("OWNER failed", type(exc).__name__, str(exc).splitlines()[0][:160])
+        sys.exit(0)
 print("ROWS", con.execute("SELECT count(*) FROM lake.curated.graft_target").fetchone()[0])
 EOF
 owner_rows() { lake "$work/owner.env" /source/graft_owner.py "$1" 2>&1 | sed -n 's/^ROWS //p'; }
@@ -480,7 +486,7 @@ widen "UPDATE on ducklake_table_stats revoked" "Gmail holder role can UPDATE duc
 # Row-level security (#14215): each policy loosened, or the table list
 # widened, turns exactly its probe red. `restore_rls` re-runs the bootstrap's
 # own SQL.
-restore_rls() { gmail_ingest_rls_sql | catalog_psql -q >/dev/null; }
+restore_rls() { { echo "SET client_min_messages TO warning;"; gmail_ingest_rls_sql; } | catalog_psql -q >/dev/null; }
 widen "the Gmail table list widened to every table" "Gmail holder role CANNOT add a data file to a table outside the Gmail tables" \
   'catalog_psql -q -c "CREATE OR REPLACE FUNCTION public.gmail_ingest_tables() RETURNS SETOF bigint LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public AS \$\$SELECT table_id FROM public.ducklake_table\$\$" >/dev/null' \
   'restore_rls'
@@ -504,6 +510,21 @@ widen "row-level security off on table_column_stats" "row-level security is on f
   'restore_rls'
 # Replacing a function takes both its ownership and CREATE on its schema, so
 # the control hands the role both.
+widen "the forward-only snapshot policy dropped" "Gmail holder role CANNOT add a snapshot with next_file_id below the latest" \
+  'catalog_psql -q -c "DROP POLICY gmail_ingest_forward ON public.ducklake_snapshot" >/dev/null' \
+  'restore_rls'
+# The function as it would be without its qualified names: the role's
+# temp tables come first on its path.
+cat >"$work/shadow_fn.sql" <<'EOF'
+CREATE OR REPLACE FUNCTION public.gmail_ingest_tables() RETURNS SETOF bigint
+  LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_temp, pg_catalog, public
+  AS $$SELECT t.table_id FROM ducklake_table t JOIN ducklake_schema s ON s.schema_id = t.schema_id
+       WHERE s.schema_name = 'main' AND s.end_snapshot IS NULL AND t.end_snapshot IS NULL
+         AND t.table_name IN ('asset_inventory', 'ingest_runs')$$;
+EOF
+widen "the table function reading a shadowable path" "a temp table shadowing ducklake_table does not widen the Gmail tables" \
+  'catalog_psql -q <"$work/shadow_fn.sql" >/dev/null' \
+  'restore_rls'
 # Narrowed: each permissive policy, or the table list, taken away turns the
 # probe that shows the role may still do its job red, so the refusals above
 # cannot pass by the role being able to do nothing.
@@ -521,6 +542,9 @@ widen "the column-stats UPDATE policy dropped" "Gmail holder role can UPDATE duc
   'restore_rls'
 widen "the data-file read policy dropped" "Gmail holder role reads ducklake_data_file" \
   'catalog_psql -q -c "DROP POLICY read_all ON public.ducklake_data_file" >/dev/null' \
+  'restore_rls'
+widen "the snapshot INSERT policy dropped" "Gmail holder role can add a snapshot after the latest" \
+  'catalog_psql -q -c "DROP POLICY gmail_ingest_insert ON public.ducklake_snapshot" >/dev/null' \
   'restore_rls'
 widen "the Gmail table list emptied" "Gmail holder role can add a data file to a Gmail table, by a relative path" \
   'catalog_psql -q -c "CREATE OR REPLACE FUNCTION public.gmail_ingest_tables() RETURNS SETOF bigint LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public AS \$\$SELECT NULL::bigint WHERE false\$\$" >/dev/null' \
@@ -546,6 +570,56 @@ if [ "$(graft)" = "GRAFT refused by row-level security" ]; then
 else
   fail "the restored policies do not refuse the graft"
 fi
+
+echo
+echo "a forged snapshot, as the role, and the owner's next write (security c90672, c90692):"
+cat >"$work/src/snap_forge.py" <<'EOF'
+import os, sys, duckdb
+con = duckdb.connect(); con.execute("LOAD postgres")
+con.execute("ATTACH '" + os.environ["LAKE_CATALOG_GMAIL_INGEST_DSN"] + "' AS gh (TYPE postgres)")
+sid, sv, nc, nf = con.execute("SELECT * FROM postgres_query('gh', 'SELECT snapshot_id, schema_version, next_catalog_id, "
+                              "next_file_id FROM ducklake_snapshot ORDER BY snapshot_id DESC LIMIT 1')").fetchone()
+if sys.argv[1] == "low":  # counters back to the start, as a forger would set them
+    nc, nf = 1, 0
+try:
+    con.execute("CALL postgres_execute('gh', 'INSERT INTO public.ducklake_snapshot (snapshot_id, snapshot_time, "
+                f"schema_version, next_catalog_id, next_file_id) VALUES ({sid + 1}, now(), {sv}, {nc}, {nf})')")
+    print("SNAP committed", sid + 1)
+except Exception as exc:  # noqa: BLE001
+    print("SNAP refused by row-level security" if "row-level security" in str(exc).lower()
+          else "SNAP failed: " + type(exc).__name__)
+EOF
+forge() { lake "$work/holder.env" /source/snap_forge.py "$1" 2>&1 | grep '^SNAP' || echo "SNAP did not run"; }
+owner_add() { lake "$work/owner.env" /source/graft_owner.py add 2>&1 | grep -E '^(ROWS|OWNER) ' || echo "OWNER did not run"; }
+s1="$(forge low)"
+if [ "$s1" = "SNAP refused by row-level security" ]; then pass "a snapshot with low counters is refused"; else fail "a low-counter snapshot was not refused" "$s1"; fi
+s2="$(forge even)"
+w2="$(owner_add)"
+case "$s2|$w2" in
+  "SNAP committed "*"|ROWS "*) pass "a forward snapshot the role may add leaves the owner's next write working ($w2)" ;;
+  *) fail "after a forward snapshot by the role, the owner's write" "$s2; $w2" ;;
+esac
+# The measurement behind the policy: with it off, the same forged snapshot
+# lands, and the owner's next write is what the residual would have been.
+catalog_psql -q -c "DROP POLICY gmail_ingest_forward ON public.ducklake_snapshot" >/dev/null
+s3="$(forge low)"
+w3="$(owner_add)"
+echo "  (measured: with the policy off, '$s3', then the owner's write: '$w3')"
+forged="${s3#SNAP committed }"
+case "$forged" in
+  ''|*[!0-9]*) ;;
+  *) catalog_psql -q -c "DELETE FROM public.ducklake_snapshot WHERE snapshot_id = $forged" >/dev/null ;;
+esac
+restore_rls
+case "$s3|$w3" in
+  "SNAP committed "*"|OWNER failed"*) pass "without the policy, a forged low snapshot lands and the owner's next write fails" ;;
+  *) fail "the forged-snapshot measurement did not show the failure the policy guards" "$s3; $w3" ;;
+esac
+w4="$(owner_add)"
+case "$w4" in
+  "ROWS "*) pass "the forged row deleted by hand, the owner writes again ($w4)" ;;
+  *) fail "the owner could not write after the forged row was deleted" "$w4" ;;
+esac
 
 echo
 if [ "$fails" -ne 0 ]; then

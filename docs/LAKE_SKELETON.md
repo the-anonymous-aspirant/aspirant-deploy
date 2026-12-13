@@ -550,10 +550,22 @@ missing, and re-asserts every grant on each run:
   write goes on that list. A name with no live table returns nothing, so the
   role can write nothing for it. RLS is not `FORCE`d, so the tables' owner,
   `ducklake`, is not subject to it.
-- **What stays open.** `ducklake_snapshot` and `ducklake_snapshot_changes`
-  carry no `table_id`, so the role can still add snapshot rows. That can
-  disturb the order of snapshots, but cannot attach data to a table outside
-  the list.
+- **The role's snapshots go forward only.** `ducklake_snapshot` carries no
+  `table_id`, but each row carries the counters that the owner's next commit
+  builds on: `schema_version`, `next_catalog_id` and `next_file_id`.
+  - **Without a limit,** the role could add a snapshot with low counters.
+    `tests/lake_gmail_ingest_grants_unit.sh` measures this with the policy off.
+    The forged snapshot commits, and the owner's next write then fails
+    ("Failed to commit DuckLake transaction"). Every lake write stays stopped
+    until someone deletes the forged row by hand.
+  - **So row-level security is on here too.** The restrictive
+    `gmail_ingest_forward` admits a snapshot from the role only if it comes
+    after the latest, with no counter below the latest's. A forward snapshot
+    leaves the owner's next write working, and the test shows that as well.
+- **What stays open.** The role can still add `ducklake_snapshot_changes`
+  rows, and forward snapshots with no data. Neither attaches data to a table
+  outside the list. A forward snapshot only skips ids. Two snapshots racing
+  for the same id are settled by its primary key.
 
   One case was tried once and not tested further. #14186 accepted a
   `ducklake_file_column_stats` row with a Gmail `table_id` that named a
@@ -583,6 +595,8 @@ each probe is shown to go red.
 The row-level security has probes of its own, each an attempt rolled back:
 - a data file, file stats or table stats for a table outside the list;
 - a data file by an absolute path;
+- a snapshot with one counter below the latest's;
+- a temp table that shadows `ducklake_table`, which must not widen the list;
 - an `UPDATE` of another table's stats, whose row count must be 0;
 - a replacement of the function.
 
@@ -591,6 +605,7 @@ refusal has an accepted twin for a Gmail table, so the refusals cannot pass
 because the role can do nothing at all. The twins are:
 - a relative data file;
 - stats rows;
+- a forward snapshot;
 - an `UPDATE` that touches every Gmail stats row;
 - reads of all four tables.
 

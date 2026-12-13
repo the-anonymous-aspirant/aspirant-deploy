@@ -21,7 +21,9 @@ without touching a row of the live catalog.
 
 **Its rows** (#14215) go only to the Gmail tables. Row-level security on the
 four DuckLake tables that carry a `table_id` refuses a row for any other table,
-and a data file by an absolute path; `prove_row_bounds` attempts each.
+and a data file by an absolute path. Its snapshots go forward only, with no
+counter below the latest's, since a forged low one stops the owner's writes;
+`prove_row_bounds` attempts each.
 
 No probe prints a credential, a DSN or a row: only labels, counts, and the
 class of a refusal.
@@ -69,7 +71,10 @@ RLS_POLICIES = {
     "ducklake_file_column_stats": ("gmail_ingest_insert", "read_all"),
     "ducklake_table_stats": ("gmail_ingest_insert", "gmail_ingest_update", "read_all"),
     "ducklake_table_column_stats": ("gmail_ingest_insert", "gmail_ingest_update", "read_all"),
+    # No table_id; its policy keeps the role's snapshots forward-only.
+    "ducklake_snapshot": ("gmail_ingest_forward", "gmail_ingest_insert", "read_all"),
 }
+SNAPSHOT_COUNTERS = ("schema_version", "next_catalog_id", "next_file_id")
 
 
 # --- the key ---------------------------------------------------------------
@@ -190,6 +195,34 @@ def _rows_touched(con, alias: str, sql: str) -> int | None:
                      "RAISE EXCEPTION 'gmail_probe_rows=%', n; END $$")
     found = re.search(r"gmail_probe_rows=(\d+)", error or "")
     return int(found.group(1)) if found else None
+
+
+def _snapshot_probes(con, alias: str) -> list[tuple[str, bool, str]]:
+    """The role's snapshots go forward only (security, c90672 and c90692):
+    a snapshot after the latest with no counter below it is accepted, and one
+    counter set below the latest's is refused by the policy. Rolled back."""
+    cols = ", ".join(SNAPSHOT_COUNTERS)
+    latest = _query(con, alias,
+                    f"SELECT snapshot_id, {cols} FROM public.ducklake_snapshot ORDER BY snapshot_id DESC LIMIT 1")
+    if not latest:
+        return [("Gmail holder role can add a snapshot after the latest", False,
+                 "not yet: the catalog has no snapshot")]
+    sid, *counters = (int(v) for v in latest[0])
+
+    def attempt(values):
+        return _execute(con, alias, _rolled_back(
+            f"INSERT INTO public.ducklake_snapshot (snapshot_id, snapshot_time, {cols}) "
+            f"VALUES ({sid + 1}, now(), {', '.join(str(v) for v in values)})"))
+
+    results = []
+    ok, detail = _rls_accepted(attempt(counters))
+    results.append(("Gmail holder role can add a snapshot after the latest", ok, detail))
+    for i, name in enumerate(SNAPSHOT_COUNTERS):
+        low = list(counters)
+        low[i] = counters[i] - 1
+        ok, detail = _rls_refused(attempt(low))
+        results.append((f"Gmail holder role CANNOT add a snapshot with {name} below the latest", ok, detail))
+    return results
 
 
 def _pg_ok(error: str | None) -> tuple[bool, str]:
@@ -317,7 +350,7 @@ def prove_row_bounds(con, alias: str, present: set[str]) -> list[tuple[str, bool
     public.gmail_ingest_tables(): a probe that asked the function which tables
     are outside it could not see the function widened."""
     results = []
-    tables = [t for t in RLS_TABLES if t in present]
+    tables = [t for t in RLS_POLICIES if t in present]
 
     policies: dict[str, set[str]] = {}
     for table, name in _query(con, alias, "SELECT tablename, policyname FROM pg_catalog.pg_policies WHERE schemaname = 'public'"):
@@ -427,6 +460,32 @@ def prove_row_bounds(con, alias: str, present: set[str]) -> list[tuple[str, bool
             f"touched {touched} of the {theirs} row(s) it can read" if theirs
             else "not yet: no other lake table has a stats row to probe",
         ))
+
+    if "ducklake_snapshot" in present:
+        results += _snapshot_probes(con, alias)
+
+    # A temp table named like the catalog's must not widen the list: the
+    # function reads schema-qualified tables, and pg_temp is last on its path.
+    # Every live table is renamed into the list in the shadow, so a function
+    # that read it would return them all.
+    error = _execute(con, alias,
+        "DO $$ DECLARE n bigint; BEGIN "
+        "CREATE TEMP TABLE ducklake_table AS SELECT * FROM public.ducklake_table; "
+        "CREATE TEMP TABLE ducklake_schema AS SELECT * FROM public.ducklake_schema; "
+        "UPDATE pg_temp.ducklake_table SET table_name = 'asset_inventory'; "
+        "UPDATE pg_temp.ducklake_schema SET schema_name = 'main'; "
+        "SELECT count(*) INTO n FROM public.gmail_ingest_tables(); "
+        "RAISE EXCEPTION 'gmail_probe_rows=%', n; END $$")
+    found = re.search(r"gmail_probe_rows=(\d+)", error or "")
+    if found:
+        shadow = int(found.group(1))
+        ok = shadow == len(by_name)
+        detail = f"{shadow} table(s) under the shadow, {len(by_name)} by name, of {len(by_name) + len(others)} live"
+    elif error and "temporary tables" in error.lower():
+        ok, detail = True, "the role cannot make temp tables"
+    else:
+        ok, detail = False, "the probe did not run"
+    results.append(("a temp table shadowing ducklake_table does not widen the Gmail tables", ok, detail))
 
     ok, detail = _pg_refused(_execute(con, alias, _rolled_back(
         "CREATE OR REPLACE FUNCTION public.gmail_ingest_tables() RETURNS SETOF bigint "
