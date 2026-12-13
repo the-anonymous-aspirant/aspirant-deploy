@@ -868,6 +868,70 @@ SQL
 # stdin, with the same no-log settings and redaction as the blocks above.
 GMAIL_INGEST_INSERT_TABLES="ducklake_snapshot ducklake_snapshot_changes ducklake_data_file ducklake_file_column_stats ducklake_table_stats ducklake_table_column_stats"
 GMAIL_INGEST_UPDATE_TABLES="ducklake_table_stats ducklake_table_column_stats"
+
+# Row-level security keeps the role's rows to the Gmail tables (system_3
+# #14215, from #14186 c90666). The grants above are per catalog table, so
+# without it the role could add a data file to ANY lake table: #14186 grafted
+# a staging file onto a curated table that way, and the explorer's read-only
+# key then read the grafted row. With it, the four tables below that carry a
+# table_id take the role's rows only for the live tables named in
+# GMAIL_INGEST_LAKE_TABLES, and ducklake_data_file takes only a path relative
+# to its table's own. Reads are unchanged (`read_all`). RLS is not FORCEd, so
+# the tables' owner, `ducklake`, is not subject to it.
+#
+# The list is by name in schema main, resolved live by
+# public.gmail_ingest_tables(). A table the holder starts to write (#12989's
+# modeling steps) goes here, and its probe follows from the list. A name with
+# no live table resolves to nothing, so the role can write nothing for it:
+# the tables are the owner's to make.
+#
+# What stays open: ducklake_snapshot and ducklake_snapshot_changes carry no
+# table_id, so the role can still add snapshot rows. That moves ordering, not
+# content (docs/LAKE_SKELETON.md).
+GMAIL_INGEST_LAKE_TABLES="asset_inventory ingest_runs"
+GMAIL_INGEST_RLS_TABLES="ducklake_data_file ducklake_file_column_stats ducklake_table_stats ducklake_table_column_stats"
+
+# The SQL, printed for bootstrap_gmail_ingest_role's session. One
+# transaction, so no reader ever sees a table with RLS on and `read_all`
+# not yet re-made.
+gmail_ingest_rls_sql() {
+  local names="" t
+  for t in $GMAIL_INGEST_LAKE_TABLES; do names="${names:+$names, }''$t''"; done
+  local role="$CATALOG_GMAIL_INGEST_ROLE" in_list="table_id IN (SELECT public.gmail_ingest_tables())"
+  cat <<SQL
+BEGIN;
+CREATE OR REPLACE FUNCTION public.gmail_ingest_tables() RETURNS SETOF bigint
+  LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public
+  AS 'SELECT t.table_id FROM public.ducklake_table t
+        JOIN public.ducklake_schema s ON s.schema_id = t.schema_id
+       WHERE s.schema_name = ''main'' AND s.end_snapshot IS NULL
+         AND t.end_snapshot IS NULL AND t.table_name IN ($names)';
+REVOKE ALL ON FUNCTION public.gmail_ingest_tables() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.gmail_ingest_tables() TO $role;
+SQL
+  for t in $GMAIL_INGEST_RLS_TABLES; do
+    cat <<SQL
+ALTER TABLE public.$t ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS read_all ON public.$t;
+CREATE POLICY read_all ON public.$t FOR SELECT USING (true);
+DROP POLICY IF EXISTS gmail_ingest_insert ON public.$t;
+CREATE POLICY gmail_ingest_insert ON public.$t FOR INSERT TO $role WITH CHECK ($in_list);
+SQL
+  done
+  for t in $GMAIL_INGEST_UPDATE_TABLES; do
+    cat <<SQL
+DROP POLICY IF EXISTS gmail_ingest_update ON public.$t;
+CREATE POLICY gmail_ingest_update ON public.$t FOR UPDATE TO $role USING ($in_list) WITH CHECK ($in_list);
+SQL
+  done
+  cat <<SQL
+DROP POLICY IF EXISTS gmail_ingest_relative ON public.ducklake_data_file;
+CREATE POLICY gmail_ingest_relative ON public.ducklake_data_file AS RESTRICTIVE
+  FOR INSERT TO $role WITH CHECK (path_is_relative);
+COMMIT;
+SQL
+}
+
 bootstrap_gmail_ingest_role() {
   local pw
   # `|| true`, as in bootstrap_catalog_role: the cell's env file has no line
@@ -911,6 +975,7 @@ END
 \$\$;
 GRANT INSERT ON $inserts TO $CATALOG_GMAIL_INGEST_ROLE;
 GRANT UPDATE ON $updates TO $CATALOG_GMAIL_INGEST_ROLE;
+$(gmail_ingest_rls_sql)
 SQL
 )" || rc=$?
   if [ "$rc" -ne 0 ]; then
