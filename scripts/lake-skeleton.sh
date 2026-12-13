@@ -764,7 +764,10 @@ SQL
 # stdin, with the same no-log settings and redaction as the blocks above.
 bootstrap_gmail_linker_role() {
   local pw
-  pw="$(grep '^LAKE_CATALOG_GMAIL_LINKER_PASSWORD=' "$ENV_FILE" 2>/dev/null | cut -d= -f2-)"
+  # `|| true`, as in bootstrap_catalog_role: an env file made before the
+  # linker existed has no line for it, and without the guard `set -e` ends
+  # `up` here with no message (system_3 #14194, as #12113 was).
+  pw="$({ grep '^LAKE_CATALOG_GMAIL_LINKER_PASSWORD=' "$ENV_FILE" 2>/dev/null || true; } | cut -d= -f2-)"
   if [ -z "$pw" ] || [ "$pw" = "pending" ]; then
     pw="$(openssl rand -hex 24)"
     env_set LAKE_CATALOG_GMAIL_LINKER_PASSWORD "$pw"
