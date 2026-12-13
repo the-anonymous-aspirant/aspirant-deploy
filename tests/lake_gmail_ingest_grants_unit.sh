@@ -99,7 +99,11 @@ CATALOG_IMAGE="$(sed -n 's/^    image: \(.*lake-catalog-postgres:.*\)$/\1/p' "$C
 # mirror is neither present nor pullable, use its public upstream instead:
 # the garage mirror has dxflrs/garage:v2.3.0's layers exactly, and the
 # catalog mirror is a stock postgres:16-alpine. Grants behave the same
-# across 16.x.
+# across 16.x. Each upstream is named by digest as well as tag, read from the
+# registry on 2026-12-13, so a moved tag cannot change what a run tests
+# (system_3 #14198).
+UPSTREAM_GARAGE=dxflrs/garage:v2.3.0@sha256:866bd13ed2038ba7e7190e840482bc27234c4afaf77be8cfa439ae088c1e4690
+UPSTREAM_CATALOG=postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
 pinned_or_upstream() {  # pinned_or_upstream <pinned> <upstream>
   if docker image inspect "$1" >/dev/null 2>&1 || docker pull -q "$1" >/dev/null 2>&1; then
     echo "$1"
@@ -108,8 +112,8 @@ pinned_or_upstream() {  # pinned_or_upstream <pinned> <upstream>
     echo "$2"
   fi
 }
-GARAGE_IMAGE="$(pinned_or_upstream "$GARAGE_IMAGE" dxflrs/garage:v2.3.0)"
-CATALOG_IMAGE="$(pinned_or_upstream "$CATALOG_IMAGE" postgres:16-alpine)"
+GARAGE_IMAGE="$(pinned_or_upstream "$GARAGE_IMAGE" "$UPSTREAM_GARAGE")"
+CATALOG_IMAGE="$(pinned_or_upstream "$CATALOG_IMAGE" "$UPSTREAM_CATALOG")"
 LAKE_IMAGE="${LAKE_TEST_IMAGE:-aspirant-lake-duckdb:local}"
 EXT_DIR="${LAKE_DUCKDB_EXT_DIR:-$HOME/.duckdb/extensions}"
 run="ggt-$(openssl rand -hex 4)"
