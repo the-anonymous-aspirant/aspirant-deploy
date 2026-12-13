@@ -452,6 +452,7 @@ LAKE_S3_INTERMEDIATE_BUCKET=lake-intermediate
 LAKE_S3_CURATED_BUCKET=lake-curated
 EXPLORER_S3_STAGING_ACCESS_KEY=GKnewstaging
 EXPLORER_S3_STAGING_SECRET_KEY=newstagingsecret0123
+LAKE_CATALOG_DRIVE_DSN=postgresql://explorer_drive:newdrivepw0123@lake-skeleton-catalog:5432/lake_catalog_skeleton
 EOF
 # A deploy .env from before #9601: the read-only pair and no staging keys at
 # all, which check must report as missing rather than pass over.
@@ -469,8 +470,8 @@ chmod 644 "$DEPLOY_ENV"  # the mode the cell's deploy .env was found at
 rc=0; out="$(explorer_env_check)" || rc=$?
 assert_rc "check fails when the deploy .env holds the previous credentials" "1" "$rc"
 assert_eq "and names each drifted key" "3" "$(grep -c 'differs from' <<<"$out")"
-assert_eq "and each upload key and bucket name the deploy .env lacks" "7" "$(grep -c 'is missing from' <<<"$out")"
-if grep -qE 'oldsecret|newsecret|oldpw|newpw|stagingsecret' <<<"$out"; then
+assert_eq "and each upload key, bucket name and the drive DSN the deploy .env lacks" "8" "$(grep -c 'is missing from' <<<"$out")"
+if grep -qE 'oldsecret|newsecret|oldpw|newpw|stagingsecret|drivepw' <<<"$out"; then
   FAIL=$((FAIL + 1)); echo "[FAIL] check output contains a credential value"
 else
   PASS=$((PASS + 1)); echo "[PASS] check output contains no credential value"
@@ -491,6 +492,9 @@ for pair in LAKE_S3_LANDING_BUCKET=lake-landing LAKE_S3_RAW_BUCKET=lake-raw \
             LAKE_S3_INTERMEDIATE_BUCKET=lake-intermediate LAKE_S3_CURATED_BUCKET=lake-curated; do
   assert_eq "sync adds the bucket name ${pair%%=*}" "$pair" "$(grep "^${pair%%=*}=" "$DEPLOY_ENV")"
 done
+assert_eq "sync adds the drive DSN under the name compose reads (#14178)" \
+  "LAKE_DRIVE_DSN=postgresql://explorer_drive:newdrivepw0123@lake-skeleton-catalog:5432/lake_catalog_skeleton" \
+  "$(grep '^LAKE_DRIVE_DSN=' "$DEPLOY_ENV")"
 assert_eq "sync leaves other keys alone" "UNRELATED=keep-me" "$(grep '^UNRELATED=' "$DEPLOY_ENV")"
 # The backup exists only while a sync is in flight (#11381, security c69938):
 # after a sync whose check passes, no copy of the old served secrets is left,

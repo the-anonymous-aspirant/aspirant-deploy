@@ -164,6 +164,7 @@ services:
       EXPLORER_S3_STAGING_ACCESS_KEY: ""
       EXPLORER_S3_STAGING_SECRET_KEY: ""
       LAKE_CATALOG_DSN: ""
+      LAKE_DRIVE_DSN: ""
       # Copies of failed invoice-import uploads (system_3 #10536 / #10563,
       # security ruling c65222). The server keeps each failed file here, under
       # a server-built name, for its window (168 h at most, enforced in code;
@@ -947,6 +948,11 @@ services:
       LAKE_S3_LANDING_BUCKET: ${LAKE_S3_LANDING_BUCKET:-}
       LAKE_S3_STAGING_ACCESS_KEY_ID: ${EXPLORER_S3_STAGING_ACCESS_KEY:-}
       LAKE_S3_STAGING_SECRET_ACCESS_KEY: ${EXPLORER_S3_STAGING_SECRET_KEY:-}
+      # The drive's records (system_3 #14178, #14089; security c89672 C1.3):
+      # explorer_drive's DSN, a second setting beside LAKE_CATALOG_DSN, which
+      # stays explorer_ro's and READ_ONLY. `explorer-env sync` copies it from
+      # the lake's env file. Inert until the explorer reads it (#14183).
+      LAKE_DRIVE_DSN: ${LAKE_DRIVE_DSN:-}
       # Decrypt-on-read for `sensitivity=high` objects (system_3 #10777;
       # C1's read path, corpus/system_3_gmail_lake_read_path.md §1). On only
       # when `lake-skeleton.sh explorer-decrypt-up` sets EXPLORER_DECRYPT for
