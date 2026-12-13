@@ -123,8 +123,11 @@ ro_pw="$(openssl rand -hex 16)"
 printf 'POSTGRES_USER=ducklake\nPOSTGRES_DB=lake_catalog_skeleton\nPOSTGRES_PASSWORD=%s\n' "$owner_pw" >"$work/pg.env"
 chmod 600 "$work/pg.env"
 docker network create "$run" >/dev/null
+# A stock postgres:16-alpine, named by digest so a moved tag cannot change
+# what a run tests (system_3 #14198; the same image as
+# lake_gmail_ingest_grants_unit.sh's catalog fallback).
 docker run -d --name "$run-pg" --network "$run" --network-alias lake-skeleton-catalog \
-  --env-file "$work/pg.env" postgres:16-alpine >/dev/null
+  --env-file "$work/pg.env" postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6 >/dev/null
 ready=0
 for _ in $(seq 1 60); do
   if docker exec "$run-pg" pg_isready -h 127.0.0.1 -U ducklake -d lake_catalog_skeleton >/dev/null 2>&1; then ready=1; break; fi
