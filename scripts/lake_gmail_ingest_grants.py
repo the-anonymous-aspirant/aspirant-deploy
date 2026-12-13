@@ -21,9 +21,9 @@ without touching a row of the live catalog.
 
 **Its rows** (#14215) go only to the Gmail tables. Row-level security on the
 four DuckLake tables that carry a `table_id` refuses a row for any other table,
-and a data file by an absolute path. Its snapshots go forward only, with no
-counter below the latest's, since a forged low one stops the owner's writes;
-`prove_row_bounds` attempts each.
+and a data file by an absolute path. Its snapshot must be exactly the next
+one, since a forged one with counters too low or near 2^63-1 stops the owner's
+writes; `prove_row_bounds` attempts each.
 
 No probe prints a credential, a DSN or a row: only labels, counts, and the
 class of a refusal.
@@ -75,6 +75,9 @@ RLS_POLICIES = {
     "ducklake_snapshot": ("gmail_ingest_forward", "gmail_ingest_insert", "read_all"),
 }
 SNAPSHOT_COUNTERS = ("schema_version", "next_catalog_id", "next_file_id")
+# How far one of the role's snapshots may move next_file_id. Kept in step with
+# lake-skeleton.sh's GMAIL_INGEST_FILE_ID_STEP by the unit test.
+FILE_ID_STEP = 10000
 
 
 # --- the key ---------------------------------------------------------------
@@ -198,30 +201,42 @@ def _rows_touched(con, alias: str, sql: str) -> int | None:
 
 
 def _snapshot_probes(con, alias: str) -> list[tuple[str, bool, str]]:
-    """The role's snapshots go forward only (security, c90672 and c90692):
-    a snapshot after the latest with no counter below it is accepted, and one
-    counter set below the latest's is refused by the policy. Rolled back."""
+    """The role's snapshot must be exactly the next one (security, c90672,
+    c90692, c90702): snapshot_id the latest's plus one, schema_version and
+    next_catalog_id the latest's, next_file_id within FILE_ID_STEP above the
+    latest's. Low counters stop the owner's commits on colliding ids, and far
+    high ones on overflow. Each limit is attempted on both sides, next to an
+    accepted snapshot, all rolled back."""
     cols = ", ".join(SNAPSHOT_COUNTERS)
     latest = _query(con, alias,
                     f"SELECT snapshot_id, {cols} FROM public.ducklake_snapshot ORDER BY snapshot_id DESC LIMIT 1")
     if not latest:
-        return [("Gmail holder role can add a snapshot after the latest", False,
-                 "not yet: the catalog has no snapshot")]
-    sid, *counters = (int(v) for v in latest[0])
+        return [("Gmail holder role can add the next snapshot", False, "not yet: the catalog has no snapshot")]
+    sid, sv, nc, nf = (int(v) for v in latest[0])
 
-    def attempt(values):
+    def attempt(snap, values):
         return _execute(con, alias, _rolled_back(
             f"INSERT INTO public.ducklake_snapshot (snapshot_id, snapshot_time, {cols}) "
-            f"VALUES ({sid + 1}, now(), {', '.join(str(v) for v in values)})"))
+            f"VALUES ({snap}, now(), {', '.join(str(v) for v in values)})"))
 
     results = []
-    ok, detail = _rls_accepted(attempt(counters))
-    results.append(("Gmail holder role can add a snapshot after the latest", ok, detail))
-    for i, name in enumerate(SNAPSHOT_COUNTERS):
-        low = list(counters)
-        low[i] = counters[i] - 1
-        ok, detail = _rls_refused(attempt(low))
-        results.append((f"Gmail holder role CANNOT add a snapshot with {name} below the latest", ok, detail))
+    for label, snap, values in (
+        ("the next snapshot", sid + 1, (sv, nc, nf)),
+        ("the next snapshot, next_file_id at the top of its bound", sid + 1, (sv, nc, nf + FILE_ID_STEP)),
+    ):
+        ok, detail = _rls_accepted(attempt(snap, values))
+        results.append((f"Gmail holder role can add {label}", ok, detail))
+    for label, snap, values in (
+        ("snapshot_id past the next", sid + 2, (sv, nc, nf)),
+        ("schema_version below the latest", sid + 1, (sv - 1, nc, nf)),
+        ("schema_version above the latest", sid + 1, (sv + 1, nc, nf)),
+        ("next_catalog_id below the latest", sid + 1, (sv, nc - 1, nf)),
+        ("next_catalog_id above the latest", sid + 1, (sv, nc + 1, nf)),
+        ("next_file_id below the latest", sid + 1, (sv, nc, nf - 1)),
+        ("next_file_id above its bound", sid + 1, (sv, nc, nf + FILE_ID_STEP + 1)),
+    ):
+        ok, detail = _rls_refused(attempt(snap, values))
+        results.append((f"Gmail holder role CANNOT add a snapshot with {label}", ok, detail))
     return results
 
 

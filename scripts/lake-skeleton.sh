@@ -889,10 +889,15 @@ GMAIL_INGEST_UPDATE_TABLES="ducklake_table_stats ducklake_table_column_stats"
 # the owner's next commit builds on (schema_version, next_catalog_id,
 # next_file_id). A forged snapshot with low counters would make the owner's
 # commits collide until someone deleted it by hand (security, c90672 and
-# c90692 on #14215). So the role may add a snapshot only after the latest,
-# with no counter below the latest's (`gmail_ingest_forward`). What stays
-# open is in docs/LAKE_SKELETON.md, "What stays open".
+# c90692 on #14215), and so would one near 2^63-1, which the owner's next
+# commit overflows adding to (c90702). An append makes no catalog entries, so
+# the role's snapshot must be exactly the next one: snapshot_id the latest's
+# plus one, schema_version and next_catalog_id the latest's, and next_file_id
+# no lower than the latest's and at most GMAIL_INGEST_FILE_ID_STEP above it
+# (`gmail_ingest_forward`). What stays open is in docs/LAKE_SKELETON.md,
+# "What stays open".
 GMAIL_INGEST_LAKE_TABLES="asset_inventory ingest_runs"
+GMAIL_INGEST_FILE_ID_STEP=10000
 GMAIL_INGEST_RLS_TABLES="ducklake_data_file ducklake_file_column_stats ducklake_table_stats ducklake_table_column_stats"
 
 # The SQL, printed for bootstrap_gmail_ingest_role's session. One
@@ -928,10 +933,12 @@ DROP POLICY IF EXISTS gmail_ingest_update ON public.$t;
 CREATE POLICY gmail_ingest_update ON public.$t FOR UPDATE TO $role USING ($in_list) WITH CHECK ($in_list);
 SQL
   done
-  local floor="" c
-  for c in schema_version next_catalog_id next_file_id; do
-    floor="$floor AND $c >= (SELECT coalesce(max($c), 0) FROM public.ducklake_snapshot)"
-  done
+  local latest="FROM public.ducklake_snapshot ORDER BY snapshot_id DESC LIMIT 1"
+  local next="snapshot_id = (SELECT snapshot_id + 1 $latest)
+    AND schema_version = (SELECT schema_version $latest)
+    AND next_catalog_id = (SELECT next_catalog_id $latest)
+    AND next_file_id >= (SELECT next_file_id $latest)
+    AND next_file_id <= (SELECT next_file_id + $GMAIL_INGEST_FILE_ID_STEP $latest)"
   cat <<SQL
 ALTER TABLE public.ducklake_snapshot ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS read_all ON public.ducklake_snapshot;
@@ -940,7 +947,7 @@ DROP POLICY IF EXISTS gmail_ingest_insert ON public.ducklake_snapshot;
 CREATE POLICY gmail_ingest_insert ON public.ducklake_snapshot FOR INSERT TO $role WITH CHECK (true);
 DROP POLICY IF EXISTS gmail_ingest_forward ON public.ducklake_snapshot;
 CREATE POLICY gmail_ingest_forward ON public.ducklake_snapshot AS RESTRICTIVE FOR INSERT TO $role
-  WITH CHECK (snapshot_id > (SELECT coalesce(max(snapshot_id), -1) FROM public.ducklake_snapshot)$floor);
+  WITH CHECK ($next);
 DROP POLICY IF EXISTS gmail_ingest_relative ON public.ducklake_data_file;
 CREATE POLICY gmail_ingest_relative ON public.ducklake_data_file AS RESTRICTIVE
   FOR INSERT TO $role WITH CHECK (path_is_relative);

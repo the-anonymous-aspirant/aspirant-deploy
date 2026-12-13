@@ -59,6 +59,9 @@ py_rls="$(python3 -c "import sys; sys.path.insert(0, 'scripts'); import lake_gma
 py_lake="$(python3 -c "import sys; sys.path.insert(0, 'scripts'); import lake_gmail_ingest_grants as g; print(' '.join(g.GMAIL_LAKE_TABLES))")"
 if [ -n "$skel_rls" ] && [ "$skel_rls" = "$py_rls" ]; then pass "row-security tables agree ($skel_rls)"; else fail "row-security tables differ" "$skel_rls | $py_rls"; fi
 if [ -n "$skel_lake" ] && [ "$skel_lake" = "$py_lake" ]; then pass "the Gmail lake tables agree ($skel_lake)"; else fail "the Gmail lake tables differ" "$skel_lake | $py_lake"; fi
+skel_step="$(sed -n 's/^GMAIL_INGEST_FILE_ID_STEP=\([0-9]*\)$/\1/p' "$SKEL")"
+py_step="$(python3 -c "import sys; sys.path.insert(0, 'scripts'); import lake_gmail_ingest_grants as g; print(g.FILE_ID_STEP)")"
+if [ -n "$skel_step" ] && [ "$skel_step" = "$py_step" ]; then pass "the snapshot file-id bound agrees ($skel_step)"; else fail "the snapshot file-id bound differs" "$skel_step | $py_step"; fi
 rls_fn="$(sed -n '/^gmail_ingest_rls_sql() {/,/^}/p' "$SKEL")"
 if [ -n "$rls_fn" ] && sed -n '/^bootstrap_gmail_ingest_role() {/,/^}/p' "$SKEL" | grep -qx '\$(gmail_ingest_rls_sql)'; then
   pass "the role's bootstrap carries the row-level security"
@@ -197,7 +200,7 @@ chmod 600 "$ENV_FILE"
 LANDING_BUCKET=lake-landing RAW_BUCKET=lake-raw STAGING_LAYER_BUCKET=lake-staging
 INTERMEDIATE_BUCKET=lake-intermediate CURATED_BUCKET=lake-curated
 LAYER_BUCKETS=("$RAW_BUCKET" "$STAGING_LAYER_BUCKET" "$INTERMEDIATE_BUCKET" "$CURATED_BUCKET")
-eval "$(grep -E '^(KEY_NAME|RO_KEY_NAME|STAGING_KEY_NAME|LISTER_KEY_NAME|GMAIL_HOLDER_KEY_NAME|CATALOG_GMAIL_INGEST_ROLE|GMAIL_INGEST_INSERT_TABLES|GMAIL_INGEST_UPDATE_TABLES|GMAIL_INGEST_LAKE_TABLES|GMAIL_INGEST_RLS_TABLES)=' "$SKEL")"
+eval "$(grep -E '^(KEY_NAME|RO_KEY_NAME|STAGING_KEY_NAME|LISTER_KEY_NAME|GMAIL_HOLDER_KEY_NAME|CATALOG_GMAIL_INGEST_ROLE|GMAIL_INGEST_INSERT_TABLES|GMAIL_INGEST_UPDATE_TABLES|GMAIL_INGEST_LAKE_TABLES|GMAIL_INGEST_RLS_TABLES|GMAIL_INGEST_FILE_ID_STEP)=' "$SKEL")"
 garage_cli() { docker exec -e GARAGE_CONFIG_FILE=/etc/garage/garage.toml "$run-garage" /garage "$@"; }
 catalog_psql() { docker exec -i "$run-pg" psql -v ON_ERROR_STOP=1 -U ducklake -d lake_catalog_skeleton "$@"; }
 env_set() { sed -i "/^$1=/d" "$ENV_FILE"; printf '%s=%s\n' "$1" "$2" >>"$ENV_FILE"; }
@@ -363,6 +366,17 @@ cat >"$work/src/manifest3.json" <<'EOF'
 {"dataset_id": "synthetic-holder-probe", "source": "synthetic",
  "records": [{"path": "three.txt", "sensitivity": "normal"}]}
 EOF
+# Two guards refuse it. A create moves schema_version, so the next-snapshot
+# policy refuses it first (#14215):
+if lake "$work/holder.env" /work/lake_ingest.py /source/manifest3.json >"$work/ingest3.out" 2>&1; then
+  fail "the holder CREATED a lake table"
+elif grep -qE 'row-level security policy( "[a-z_]+")? for table "ducklake_snapshot"' "$work/ingest3.out"; then
+  pass "the holder cannot create a lake table: its snapshot is refused by row-level security"
+else
+  fail "the holder's create was not refused by the snapshot policy" "$(grep -vE '^\s*$|▕' "$work/ingest3.out" | tail -n 1)"
+fi
+# and with that policy off, the table grants refuse it on their own.
+catalog_psql -q -c "DROP POLICY gmail_ingest_forward ON public.ducklake_snapshot" >/dev/null
 if lake "$work/holder.env" /work/lake_ingest.py /source/manifest3.json >"$work/ingest3.out" 2>&1; then
   fail "the holder CREATED a lake table"
 elif grep -qE 'permission denied for table ducklake_(table|column|schema)([^_a-z]|$)' "$work/ingest3.out"; then
@@ -370,6 +384,7 @@ elif grep -qE 'permission denied for table ducklake_(table|column|schema)([^_a-z
 else
   fail "the holder's create failed for another reason" "$(grep -vE '^\s*$|▕' "$work/ingest3.out" | tail -n 1)"
 fi
+{ echo "SET client_min_messages TO warning;"; gmail_ingest_rls_sql; } | catalog_psql -q >/dev/null
 lake "$work/owner.env" -c '
 import os, lake_ingest, layout
 b = layout.buckets_from_env(os.environ)
@@ -510,8 +525,23 @@ widen "row-level security off on table_column_stats" "row-level security is on f
   'restore_rls'
 # Replacing a function takes both its ownership and CREATE on its schema, so
 # the control hands the role both.
-widen "the forward-only snapshot policy dropped" "Gmail holder role CANNOT add a snapshot with next_file_id below the latest" \
+widen "the next-snapshot policy dropped" "Gmail holder role CANNOT add a snapshot with next_file_id below the latest" \
   'catalog_psql -q -c "DROP POLICY gmail_ingest_forward ON public.ducklake_snapshot" >/dev/null' \
+  'restore_rls'
+# The policy as it was before its upper bound (c90702): forward only.
+cat >"$work/forward_only.sql" <<'EOF'
+DROP POLICY gmail_ingest_forward ON public.ducklake_snapshot;
+CREATE POLICY gmail_ingest_forward ON public.ducklake_snapshot AS RESTRICTIVE FOR INSERT TO gmail_ingest
+  WITH CHECK (snapshot_id > (SELECT max(snapshot_id) FROM public.ducklake_snapshot)
+    AND schema_version >= (SELECT max(schema_version) FROM public.ducklake_snapshot)
+    AND next_catalog_id >= (SELECT max(next_catalog_id) FROM public.ducklake_snapshot)
+    AND next_file_id >= (SELECT max(next_file_id) FROM public.ducklake_snapshot));
+EOF
+widen "the next-snapshot policy with no upper bound" "Gmail holder role CANNOT add a snapshot with next_file_id above its bound" \
+  'catalog_psql -q <"$work/forward_only.sql" >/dev/null' \
+  'restore_rls'
+widen "the next-snapshot policy with no upper bound" "Gmail holder role CANNOT add a snapshot with snapshot_id past the next" \
+  'catalog_psql -q <"$work/forward_only.sql" >/dev/null' \
   'restore_rls'
 # The function as it would be without its qualified names: the role's
 # temp tables come first on its path.
@@ -543,7 +573,7 @@ widen "the column-stats UPDATE policy dropped" "Gmail holder role can UPDATE duc
 widen "the data-file read policy dropped" "Gmail holder role reads ducklake_data_file" \
   'catalog_psql -q -c "DROP POLICY read_all ON public.ducklake_data_file" >/dev/null' \
   'restore_rls'
-widen "the snapshot INSERT policy dropped" "Gmail holder role can add a snapshot after the latest" \
+widen "the snapshot INSERT policy dropped" "Gmail holder role can add the next snapshot" \
   'catalog_psql -q -c "DROP POLICY gmail_ingest_insert ON public.ducklake_snapshot" >/dev/null' \
   'restore_rls'
 widen "the Gmail table list emptied" "Gmail holder role can add a data file to a Gmail table, by a relative path" \
@@ -579,12 +609,16 @@ con = duckdb.connect(); con.execute("LOAD postgres")
 con.execute("ATTACH '" + os.environ["LAKE_CATALOG_GMAIL_INGEST_DSN"] + "' AS gh (TYPE postgres)")
 sid, sv, nc, nf = con.execute("SELECT * FROM postgres_query('gh', 'SELECT snapshot_id, schema_version, next_catalog_id, "
                               "next_file_id FROM ducklake_snapshot ORDER BY snapshot_id DESC LIMIT 1')").fetchone()
+TOP = 2 ** 63 - 1
 if sys.argv[1] == "low":  # counters back to the start, as a forger would set them
     nc, nf = 1, 0
+if sys.argv[1] == "high_file":  # next_file_id at the top of bigint
+    nf = TOP
+next_id = TOP if sys.argv[1] == "high_id" else sid + 1  # the snapshot id at the top of bigint
 try:
     con.execute("CALL postgres_execute('gh', 'INSERT INTO public.ducklake_snapshot (snapshot_id, snapshot_time, "
-                f"schema_version, next_catalog_id, next_file_id) VALUES ({sid + 1}, now(), {sv}, {nc}, {nf})')")
-    print("SNAP committed", sid + 1)
+                f"schema_version, next_catalog_id, next_file_id) VALUES ({next_id}, now(), {sv}, {nc}, {nf})')")
+    print("SNAP committed", next_id)
 except Exception as exc:  # noqa: BLE001
     print("SNAP refused by row-level security" if "row-level security" in str(exc).lower()
           else "SNAP failed: " + type(exc).__name__)
@@ -599,22 +633,29 @@ case "$s2|$w2" in
   "SNAP committed "*"|ROWS "*) pass "a forward snapshot the role may add leaves the owner's next write working ($w2)" ;;
   *) fail "after a forward snapshot by the role, the owner's write" "$s2; $w2" ;;
 esac
-# The measurement behind the policy: with it off, the same forged snapshot
+for mode in high_id high_file; do
+  r="$(forge "$mode")"
+  if [ "$r" = "SNAP refused by row-level security" ]; then pass "a far-forward snapshot ($mode) is refused"; else fail "a far-forward snapshot ($mode) was not refused" "$r"; fi
+done
+# The measurements behind the policy: with it off, each forged snapshot
 # lands, and the owner's next write is what the residual would have been.
-catalog_psql -q -c "DROP POLICY gmail_ingest_forward ON public.ducklake_snapshot" >/dev/null
-s3="$(forge low)"
-w3="$(owner_add)"
-echo "  (measured: with the policy off, '$s3', then the owner's write: '$w3')"
-forged="${s3#SNAP committed }"
-case "$forged" in
-  ''|*[!0-9]*) ;;
-  *) catalog_psql -q -c "DELETE FROM public.ducklake_snapshot WHERE snapshot_id = $forged" >/dev/null ;;
-esac
-restore_rls
-case "$s3|$w3" in
-  "SNAP committed "*"|OWNER failed"*) pass "without the policy, a forged low snapshot lands and the owner's next write fails" ;;
-  *) fail "the forged-snapshot measurement did not show the failure the policy guards" "$s3; $w3" ;;
-esac
+# The forged row is then deleted by hand, as the operator would have to.
+for mode in low high_id high_file; do
+  catalog_psql -q -c "DROP POLICY gmail_ingest_forward ON public.ducklake_snapshot" >/dev/null
+  s3="$(forge "$mode")"
+  w3="$(owner_add)"
+  echo "  (measured, $mode: with the policy off, '$s3', then the owner's write: '$w3')"
+  forged="${s3#SNAP committed }"
+  case "$forged" in
+    ''|*[!0-9]*) ;;
+    *) catalog_psql -q -c "DELETE FROM public.ducklake_snapshot WHERE snapshot_id = $forged" >/dev/null ;;
+  esac
+  restore_rls
+  case "$s3|$w3" in
+    "SNAP committed "*"|OWNER failed"*) pass "without the policy, a forged $mode snapshot lands and the owner's next write fails" ;;
+    *) fail "the $mode measurement did not show the failure the policy guards" "$s3; $w3" ;;
+  esac
+done
 w4="$(owner_add)"
 case "$w4" in
   "ROWS "*) pass "the forged row deleted by hand, the owner writes again ($w4)" ;;
