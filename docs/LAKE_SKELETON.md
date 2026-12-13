@@ -575,6 +575,15 @@ missing, and re-asserts every grant on each run:
   rows, and the next snapshot with no data in it, which moves `next_file_id`
   by at most 10000. Neither attaches data to a table outside the list.
   Two snapshots racing for the same id are settled by its primary key.
+
+  One case was tried once and not tested further. #14186 accepted a
+  `ducklake_file_column_stats` row with a Gmail `table_id` that named a
+  curated file's `data_file_id`. The curated read was unchanged: DuckLake did
+  not use the row.
+
+  The key's delete on raw and staging is per bucket and cannot be narrowed
+  below that. It is named as a residual in the holder's install notes
+  (system_3 #14171).
 - **The link keeps `gmail_linker`,** above, which is narrower than anything
   new would be.
 
