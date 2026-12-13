@@ -497,6 +497,53 @@ flag. Every write it attempts is rolled back. `explorer_ro` can read the
 table. `tests/lake_gmail_link_unit.sh` runs the same probes, and the job,
 against a throwaway Postgres 16 with `up`'s own bootstrap.
 
+### The Gmail key holder's grants (system_3 #14169)
+
+The Gmail key holder (#14104) runs the pull, the ingest and the link once a
+day, as plain processes in a service with no docker socket. So it cannot
+borrow the owner's credentials the way `lake-skeleton.sh ingest` does. Security's
+condition 3 (c83518 on system_3 #12990) gives it its own key and its own
+catalog role, each as narrow as those steps need. `up` makes both, only when
+missing, and re-asserts every grant on each run:
+
+- **The key,** `lake-skeleton-gmail-holder`: **write** on the raw bucket, and
+  no read or list there, because the ingest PUTs each encrypted object and
+  reads none back. **Read and write** on the staging layer, DuckLake's
+  `DATA_PATH`, because the ingest reads `asset_inventory` to skip what it has
+  already loaded. Nothing on landing, intermediate or curated. Its pair is
+  `LAKE_S3_GMAIL_HOLDER_ACCESS_KEY` / `_SECRET_KEY`.
+- **The role,** `gmail_ingest`: it may **append** rows to the lake's existing
+  tables, and nothing more. A DuckLake append, read off Postgres's own
+  statement log on a scratch catalog, needs `SELECT` on the `ducklake_*`
+  metadata tables, `INSERT` on `ducklake_snapshot`, `ducklake_snapshot_changes`,
+  `ducklake_data_file` and `ducklake_file_column_stats`, and `INSERT` (the
+  first append to an empty table) and `UPDATE` (every later one) on
+  `ducklake_table_stats` and `ducklake_table_column_stats`. Those are its
+  grants. Creating, altering or dropping a lake table writes
+  `ducklake_table`, `ducklake_column` or `ducklake_schema`, and deleting rows
+  writes `ducklake_delete_file`. The role can only read those four, so it
+  cannot change the lake's shape. When the ingest's contract grows a column,
+  the owner migrates the table first; until then the holder's ingest is
+  refused. The role owns nothing, has no `CREATE` on the schema, and cannot
+  read `staged_uploads`, `staged_uploads_read` or `gmail_attachment_links`.
+  Its DSN is `LAKE_CATALOG_GMAIL_INGEST_DSN`.
+- **The link keeps `gmail_linker`,** above, which is narrower than anything
+  new would be.
+
+`up` runs the role's bootstrap after `ensure-schemas`, whose `ATTACH` as the
+owner creates the DuckLake tables the grants name.
+
+`verify` proves both by attempt, as the key and the role themselves
+(`scripts/lake_gmail_ingest_grants.py`). The key writes raw and is refused a
+read there, reads and writes staging, and is refused every list, read and
+write on the other three buckets. Each object it writes is a probe, deleted at
+once. The role's write probes each match no row and are rolled back, so they
+prove a grant without touching the catalog. `tests/lake_gmail_ingest_grants_unit.sh`
+runs the same probes against a throwaway Garage and Postgres, with `up`'s own
+bootstrap functions. It also runs the real ingest as the key and role, checks
+that they cannot create a table, and widens or narrows one grant at a time, so
+each probe is shown to go red.
+
 ### Rotating the explorer's credentials (system_3 #11381)
 
 When a leak exposes the explorer's catalog password or its read-only key, the

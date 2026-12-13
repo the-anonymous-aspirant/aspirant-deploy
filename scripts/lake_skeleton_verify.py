@@ -691,6 +691,50 @@ else:
             ok, detail = False, type(exc).__name__
         check("Explorer catalog role can SELECT gmail_attachment_links", ok, detail)
 
+# --- 10. the Gmail key holder's key and role are bounded (system_3 #14169) ---
+#
+# Security's condition 3 (c83518 on #12990), as the key and the role
+# themselves. The key writes raw but cannot read it, reads and writes the
+# staging layer, and is refused everything on landing, intermediate and
+# curated. The role can append to the lake (each write probe matches no row
+# and is rolled back) and is refused every write that would change the lake's
+# shape or delete a row, any DDL, and any read of a table that is not
+# DuckLake's. The probes live in lake_gmail_ingest_grants so its own test runs
+# the same ones against a throwaway Garage and Postgres.
+HOLDER_KEY = os.environ.get("LAKE_S3_GMAIL_HOLDER_ACCESS_KEY", "")
+HOLDER_SECRET = os.environ.get("LAKE_S3_GMAIL_HOLDER_SECRET_KEY", "")
+HOLDER_DSN = os.environ.get("LAKE_CATALOG_GMAIL_INGEST_DSN", "")
+if "pending" in (HOLDER_KEY, HOLDER_SECRET, HOLDER_DSN) or not (HOLDER_KEY and HOLDER_SECRET and HOLDER_DSN):
+    check(
+        "Gmail key holder is provisioned",
+        False,
+        "LAKE_S3_GMAIL_HOLDER_* / LAKE_CATALOG_GMAIL_INGEST_DSN absent — run 'lake-skeleton.sh up'",
+    )
+else:
+    import lake_gmail_ingest_grants
+
+    gh = boto3.client(
+        "s3",
+        endpoint_url=f"http://{ENDPOINT}",
+        aws_access_key_id=HOLDER_KEY,
+        aws_secret_access_key=HOLDER_SECRET,
+        region_name=REGION,
+    )
+    for label, ok, detail in lake_gmail_ingest_grants.prove_key_bounds(gh, BUCKETS):
+        check(label, ok, detail)
+
+    ghc = duckdb.connect()
+    ghc.execute("LOAD postgres")
+    try:
+        ghc.execute(f"ATTACH '{HOLDER_DSN}' AS gh_cat (TYPE postgres)")
+        attached, att_detail = True, "attached"
+    except Exception as exc:  # noqa: BLE001 - the DSN is never printed
+        attached, att_detail = False, type(exc).__name__
+    check("Gmail holder role can connect", attached, att_detail)
+    if attached:
+        for label, ok, detail in lake_gmail_ingest_grants.prove_catalog_bounds(ghc, "gh_cat"):
+            check(label, ok, detail)
+
 print()
 if failures:
     print(f"FAILED: {len(failures)} check(s) — {', '.join(failures)}")
