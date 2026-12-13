@@ -337,6 +337,8 @@ services:
       dockerfile: Dockerfile-Explorer
     environment:
       LAKE_CATALOG_DSN: ${LAKE_CATALOG_DSN:-postgresql://lake:lake@catalog:5432/lake}
+      # The drive's records, a second DSN (system_3 #14178): see docker-compose.yml.
+      LAKE_DRIVE_DSN: ${LAKE_DRIVE_DSN:-}
       LAKE_S3_ENDPOINT: garage:3900
       # One bucket per layer (system_3 #12991). The explorer reads raw files
       # and the staging layer's tables (the DuckLake data path); the curated

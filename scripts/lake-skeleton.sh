@@ -20,6 +20,8 @@
 #                              into the deploy .env (system_3 #9074)
 #   lake-skeleton.sh rotate-explorer-ro
 #                              give explorer_ro a new password (#11381)
+#   lake-skeleton.sh rotate-explorer-drive
+#                              give explorer_drive a new password (#14178)
 #   lake-skeleton.sh explorer-decrypt-up
 #                              recreate explorer-api with decrypt-on-read and
 #                              type its key at the terminal (#10777, #12965)
@@ -153,6 +155,15 @@ CATALOG_GMAIL_LINKER_ROLE="gmail_linker"
 # gmail_linker role.
 GMAIL_HOLDER_KEY_NAME="lake-skeleton-gmail-holder"
 CATALOG_GMAIL_INGEST_ROLE="gmail_ingest"
+
+# The explorer drive's catalog role (system_3 #14178, D1 of #14089; security
+# c89672 on #14088, C1.2). It writes the drive's own records in schema
+# `drive` (scripts/lake/drive.sql) and nothing else: SELECT, INSERT and
+# UPDATE on drive.buckets and drive.items, INSERT only on drive.events, no
+# DELETE anywhere, and nothing in `public`, where DuckLake's own metadata is
+# (report 1380 E7). The explorer's DuckLake attach keeps explorer_ro and
+# READ_ONLY. The drive DSN is a second, separate setting (C1.3).
+CATALOG_DRIVE_ROLE="explorer_drive"
 
 ENV_FILE="$ROOT/lake-skeleton.env"
 
@@ -501,6 +512,9 @@ LAKE_S3_GMAIL_HOLDER_ACCESS_KEY=pending
 LAKE_S3_GMAIL_HOLDER_SECRET_KEY=pending
 LAKE_CATALOG_GMAIL_INGEST_PASSWORD=pending
 LAKE_CATALOG_GMAIL_INGEST_DSN=pending
+# The explorer drive's catalog role (#14178).
+LAKE_CATALOG_DRIVE_PASSWORD=pending
+LAKE_CATALOG_DRIVE_DSN=pending
 LAKE_CATALOG_RO_PASSWORD=pending
 LAKE_CATALOG_RO_DSN=pending
 EOF
@@ -1011,6 +1025,61 @@ SQL
     "postgresql://$CATALOG_GMAIL_INGEST_ROLE:$pw@lake-skeleton-catalog:5432/lake_catalog_skeleton"
 }
 
+# The explorer drive's records and its role (system_3 #14178; security c89672
+# on #14088, C1.1 and C1.2). scripts/lake/drive.sql makes the schema, its
+# tables and the limits that hold in the database (C3.2), as ducklake, in one
+# transaction, so no role the explorer holds owns any of it. Then the role:
+# created if missing, its password set over psql's stdin with the same no-log
+# settings and redaction as the blocks above, and every grant re-asserted
+# after a REVOKE ALL, so a run puts back what an earlier one may have widened.
+bootstrap_drive() {
+  local pw err rc=0
+  err="$(catalog_psql -1 2>&1 >/dev/null <"$SRC_DIR/scripts/lake/drive.sql")" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "refusing: the drive's schema SQL failed (psql exit $rc):" >&2
+    printf '%s\n' "$err" >&2
+    return 1
+  fi
+
+  pw="$({ grep '^LAKE_CATALOG_DRIVE_PASSWORD=' "$ENV_FILE" 2>/dev/null || true; } | cut -d= -f2-)"
+  if [ -z "$pw" ] || [ "$pw" = "pending" ]; then
+    pw="$(openssl rand -hex 24)"
+    env_set LAKE_CATALOG_DRIVE_PASSWORD "$pw"
+  fi
+
+  rc=0
+  err="$(catalog_psql 2>&1 >/dev/null <<SQL
+SET log_min_error_statement TO panic;
+SET log_statement TO 'none';
+SET pg_stat_statements.track_utility TO off;
+DO \$\$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '$CATALOG_DRIVE_ROLE') THEN
+    CREATE ROLE $CATALOG_DRIVE_ROLE LOGIN;
+  END IF;
+END
+\$\$;
+ALTER ROLE $CATALOG_DRIVE_ROLE WITH PASSWORD '$pw' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+REVOKE ALL ON SCHEMA public FROM $CATALOG_DRIVE_ROLE;
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM $CATALOG_DRIVE_ROLE;
+REVOKE ALL ON SCHEMA drive FROM $CATALOG_DRIVE_ROLE;
+REVOKE ALL ON ALL TABLES IN SCHEMA drive FROM $CATALOG_DRIVE_ROLE;
+GRANT CONNECT ON DATABASE lake_catalog_skeleton TO $CATALOG_DRIVE_ROLE;
+GRANT USAGE ON SCHEMA drive TO $CATALOG_DRIVE_ROLE;
+GRANT SELECT, INSERT, UPDATE ON drive.buckets, drive.items TO $CATALOG_DRIVE_ROLE;
+GRANT INSERT ON drive.events TO $CATALOG_DRIVE_ROLE;
+SQL
+)" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "refusing: the drive role's catalog SQL failed (psql exit $rc); its error, password redacted:" >&2
+    printf '%s\n' "${err//"$pw"/<redacted>}" >&2
+    return 1
+  fi
+
+  env_set LAKE_CATALOG_DRIVE_DSN \
+    "postgresql://$CATALOG_DRIVE_ROLE:$pw@lake-skeleton-catalog:5432/lake_catalog_skeleton"
+}
+
 # The write-denial proof lives in lake_skeleton_verify.py, not here.
 #
 # It belongs with the other acceptance checks because that is what it is: the
@@ -1119,6 +1188,7 @@ EXPLORER_ENV_MAP=(
   "LAKE_S3_CURATED_BUCKET=LAKE_S3_CURATED_BUCKET"
   "EXPLORER_S3_STAGING_ACCESS_KEY=EXPLORER_S3_STAGING_ACCESS_KEY"
   "EXPLORER_S3_STAGING_SECRET_KEY=EXPLORER_S3_STAGING_SECRET_KEY"
+  "LAKE_DRIVE_DSN=LAKE_CATALOG_DRIVE_DSN"
 )
 
 env_get() {
@@ -1913,6 +1983,7 @@ case "${1:-}" in
     bootstrap_catalog_role
     bootstrap_staging_lister_role
     bootstrap_gmail_linker_role
+    bootstrap_drive
     # The intermediate and curated schemas, each with its own bucket as its
     # data path (scripts/lake/layout.py). Refuses, and so stops `up`, if one
     # already holds tables under another path.
@@ -1928,6 +1999,7 @@ case "${1:-}" in
     echo "landing lister issued: '$LISTER_KEY_NAME' (read on landing) + catalog role '$CATALOG_LISTER_ROLE'"
     echo "gmail linker issued: catalog role '$CATALOG_GMAIL_LINKER_ROLE' (INSERT on gmail_attachment_links only)"
     echo "gmail key holder issued: '$GMAIL_HOLDER_KEY_NAME' (write on raw, read-write on staging) + catalog role '$CATALOG_GMAIL_INGEST_ROLE' (append only)"
+    echo "explorer drive issued: schema 'drive' + catalog role '$CATALOG_DRIVE_ROLE' (its records only, no DELETE)"
     echo "their read-only-ness is PROVEN by 'verify', not asserted here — run it next"
     echo "explorer credentials in $DEPLOY_ENV_FILE:"
     explorer_env_check ||
@@ -2087,6 +2159,20 @@ case "${1:-}" in
         exit 1
         ;;
     esac
+    ;;
+
+  rotate-explorer-drive)
+    # A new explorer_drive password, as rotate-explorer-ro does for explorer_ro
+    # (security c89672 on #14088, C1.2). bootstrap_drive re-runs drive.sql,
+    # which changes nothing on a current catalog, then sets the password.
+    wait_healthy catalog
+    env_set LAKE_CATALOG_DRIVE_PASSWORD pending
+    bootstrap_drive
+    echo "rotated: explorer_drive has a new password, in the catalog and in $ENV_FILE."
+    echo "explorer-api cannot open new drive connections until it has it. Now run:"
+    echo "  $0 explorer-env sync"
+    echo "and recreate explorer-api: explorer-decrypt-up if it decrypts (docs/LAKE_SKELETON.md),"
+    echo "otherwise: docker compose --profile explorer up -d --force-recreate explorer-api"
     ;;
 
   rotate-explorer-ro)
