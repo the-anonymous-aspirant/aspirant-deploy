@@ -218,10 +218,18 @@ else
   fail "the owner could not make the contract tables" "$(tail -n 1 "$work/owner.out")"
 fi
 
-if bootstrap_gmail_ingest_role && bootstrap_gmail_ingest_role; then
-  pass "bootstrap_gmail_ingest_role runs, and runs again"
+# Run as `up` runs it: plain statements under set -e, from an env file with
+# no line for the role yet, as on the cell. Inside an `if`, bash would ignore
+# set -e, and an unguarded `grep | cut` read would pass here but stop `up`
+# with no message (system_3 #14194).
+set +e
+( set -e; bootstrap_gmail_ingest_role; bootstrap_gmail_ingest_role; echo "the up-like run reached its end" ) >"$work/up_like.out" 2>&1
+up_rc=$?
+set -e
+if [ "$up_rc" = 0 ] && [ "$(tail -n 1 "$work/up_like.out")" = "the up-like run reached its end" ]; then
+  pass "bootstrap_gmail_ingest_role runs, and runs again, as 'up' runs it, from an env file with no line for it"
 else
-  fail "bootstrap_gmail_ingest_role failed"
+  fail "bootstrap_gmail_ingest_role stopped a set -e run" "rc=$up_rc: $(tail -n 3 "$work/up_like.out" | tr '\n' ' ')"
 fi
 for k in LAKE_S3_GMAIL_HOLDER_ACCESS_KEY LAKE_S3_GMAIL_HOLDER_SECRET_KEY LAKE_CATALOG_GMAIL_INGEST_PASSWORD LAKE_CATALOG_GMAIL_INGEST_DSN; do
   v="$(envval "$k")"

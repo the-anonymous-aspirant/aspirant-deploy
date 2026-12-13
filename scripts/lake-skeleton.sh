@@ -867,7 +867,10 @@ GMAIL_INGEST_INSERT_TABLES="ducklake_snapshot ducklake_snapshot_changes ducklake
 GMAIL_INGEST_UPDATE_TABLES="ducklake_table_stats ducklake_table_column_stats"
 bootstrap_gmail_ingest_role() {
   local pw
-  pw="$(grep '^LAKE_CATALOG_GMAIL_INGEST_PASSWORD=' "$ENV_FILE" 2>/dev/null | cut -d= -f2-)"
+  # `|| true`, as in bootstrap_catalog_role: the cell's env file has no line
+  # for this role before its first `up`, and without the guard `set -e` ends
+  # `up` here with no message (system_3 #14194, as #12113 was).
+  pw="$({ grep '^LAKE_CATALOG_GMAIL_INGEST_PASSWORD=' "$ENV_FILE" 2>/dev/null || true; } | cut -d= -f2-)"
   if [ -z "$pw" ] || [ "$pw" = "pending" ]; then
     pw="$(openssl rand -hex 24)"
     env_set LAKE_CATALOG_GMAIL_INGEST_PASSWORD "$pw"
