@@ -527,6 +527,63 @@ missing, and re-asserts every grant on each run:
   refused. The role owns nothing, has no `CREATE` on the schema, and cannot
   read `staged_uploads`, `staged_uploads_read` or `gmail_attachment_links`.
   Its DSN is `LAKE_CATALOG_GMAIL_INGEST_DSN`.
+- **The role's rows stay on the Gmail tables** (system_3 #14215). The grants
+  are per catalog table, so on their own they let the role add a data file to
+  *any* lake table. #14186 showed this on a throwaway stack. The holder's key
+  wrote a parquet file to staging, and its role alone then added a data file
+  row for a curated table, by that file's absolute path. The owner and the
+  explorer's read-only key both read the grafted row. Row-level security
+  closes this. It is on for `ducklake_data_file`, `ducklake_file_column_stats`,
+  `ducklake_table_stats` and `ducklake_table_column_stats`, the four that
+  carry a `table_id`, and it has four kinds of policy:
+  - `read_all` lets every role read every row, as before;
+  - `gmail_ingest_insert` lets `gmail_ingest` insert only for the tables
+    `public.gmail_ingest_tables()` returns;
+  - `gmail_ingest_update` does the same for updates of the two stats tables;
+  - the restrictive `gmail_ingest_relative` on `ducklake_data_file` admits
+    only a path relative to its table's own.
+
+  The function is `SECURITY DEFINER`, with its `search_path` pinned, and only
+  `gmail_ingest` may run it. It returns the live tables named in
+  `lake-skeleton.sh`'s `GMAIL_INGEST_LAKE_TABLES`, in schema `main`, which
+  today are `asset_inventory` and `ingest_runs`. A table the holder starts to
+  write goes on that list. A name with no live table returns nothing, so the
+  role can write nothing for it. RLS is not `FORCE`d, so the tables' owner,
+  `ducklake`, is not subject to it.
+- **The role's snapshot must be exactly the next one.** `ducklake_snapshot`
+  carries no `table_id`, but each row carries the counters that the owner's
+  next commit builds on: `schema_version`, `next_catalog_id` and
+  `next_file_id`.
+  - **Without a limit,** the role could add a snapshot that stops every lake
+    write. `tests/lake_gmail_ingest_grants_unit.sh` measures three such
+    snapshots with the policy off: low counters, a `snapshot_id` of 2^63-1,
+    and a `next_file_id` of 2^63-1. Each forged snapshot commits, and the
+    owner's next write then fails ("Failed to commit DuckLake transaction").
+    Writes stay stopped until someone deletes the forged row by hand.
+  - **So row-level security is on here too.** An append makes no catalog
+    entries, so the restrictive `gmail_ingest_forward` admits a snapshot from
+    the role only on these terms:
+    - its `snapshot_id` is the latest's plus one;
+    - its `schema_version` and `next_catalog_id` are the latest's;
+    - its `next_file_id` is no lower than the latest's, and at most
+      `GMAIL_INGEST_FILE_ID_STEP` (10000) above it.
+
+    The real ingest passes under it. A create of a table moves
+    `schema_version`, so the policy refuses that too, as well as the table
+    grants. The next snapshot leaves the owner's next write working.
+- **What stays open.** The role can still add `ducklake_snapshot_changes`
+  rows, and the next snapshot with no data in it, which moves `next_file_id`
+  by at most 10000. Neither attaches data to a table outside the list.
+  Two snapshots racing for the same id are settled by its primary key.
+
+  One case was tried once and not tested further. #14186 accepted a
+  `ducklake_file_column_stats` row with a Gmail `table_id` that named a
+  curated file's `data_file_id`. The curated read was unchanged: DuckLake did
+  not use the row.
+
+  The key's delete on raw and staging is per bucket and cannot be narrowed
+  below that. It is named as a residual in the holder's install notes
+  (system_3 #14171).
 - **The link keeps `gmail_linker`,** above, which is narrower than anything
   new would be.
 
@@ -543,6 +600,32 @@ runs the same probes against a throwaway Garage and Postgres, with `up`'s own
 bootstrap functions. It also runs the real ingest as the key and role, checks
 that they cannot create a table, and widens or narrows one grant at a time, so
 each probe is shown to go red.
+
+The row-level security has probes of its own, each an attempt rolled back:
+- a data file, file stats or table stats for a table outside the list;
+- a data file by an absolute path;
+- a snapshot other than exactly the next one, one limit at a time, from
+  below and from above;
+- a temp table that shadows `ducklake_table`, which must not widen the list;
+- an `UPDATE` of another table's stats, whose row count must be 0;
+- a replacement of the function.
+
+Each must be refused by the policy itself, not by a missing privilege. Each
+refusal has an accepted twin for a Gmail table, so the refusals cannot pass
+because the role can do nothing at all. The twins are:
+- a relative data file;
+- stats rows;
+- the next snapshot, at both ends of its `next_file_id` bound;
+- an `UPDATE` that touches every Gmail stats row;
+- reads of all four tables.
+
+A probe that counts rows first reads that a row exists. If none does, verify
+prints a named "not yet" FAIL, for example on a lake with no ingest yet. The
+probes find "a table outside the list" by name, never through the function,
+so they would see the function widened. The unit test also attempts the
+#14186 graft end to end and sees it refused. It loosens each policy in turn
+and sees its probe go red. With RLS off, the same graft lands and the owner
+reads the holder's row, which shows the test can see what the policies stop.
 
 ### The explorer drive's records (system_3 #14178)
 

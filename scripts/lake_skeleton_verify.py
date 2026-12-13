@@ -699,7 +699,8 @@ else:
 # curated. The role can append to the lake (each write probe matches no row
 # and is rolled back) and is refused every write that would change the lake's
 # shape or delete a row, any DDL, and any read of a table that is not
-# DuckLake's. The probes live in lake_gmail_ingest_grants so its own test runs
+# DuckLake's, and row-level security keeps its rows to the Gmail tables
+# (#14215). The probes live in lake_gmail_ingest_grants so its own test runs
 # the same ones against a throwaway Garage and Postgres.
 HOLDER_KEY = os.environ.get("LAKE_S3_GMAIL_HOLDER_ACCESS_KEY", "")
 HOLDER_SECRET = os.environ.get("LAKE_S3_GMAIL_HOLDER_SECRET_KEY", "")
