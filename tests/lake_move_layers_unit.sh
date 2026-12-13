@@ -327,7 +327,7 @@ check "up writes the bucket names right after the bootstrap" "1" \
 check "the verb is dispatched" "1" "$(grep -c '^    move_layers || exit 1$' ./scripts/lake-skeleton.sh)"
 check "destroy's guard knows the move's marker and run directory" "1" \
   "$(grep -c '"\$LAYERS_MARKER"|"\$LAYERS_RUN_DIR"' ./scripts/lake-skeleton.sh)"
-check "the usage text lists move-layers" "1" "$(sed -n '3,34p' ./scripts/lake-skeleton.sh | grep -c 'lake-skeleton.sh move-layers')"
+check "the usage text lists move-layers" "1" "$(sed -n '3,/^set -euo pipefail$/p' ./scripts/lake-skeleton.sh | grep -c 'lake-skeleton.sh move-layers')"
 
 # lake_writers_running itself, with the docker stub.
 : > "$CALLS"

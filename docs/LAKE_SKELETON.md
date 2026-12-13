@@ -547,7 +547,8 @@ Security's conditions (c89672 on #14088, report 1380), and how they are met:
   - a destination is an open place in Raw or an operator bucket;
   - every update moves `version` on by one;
   - names follow C3.4: no empty name, `.`, `..`, `/` or `\`, no control or
-    bidi character, no space at either end, at most 255 bytes. They are
+    bidi character, no space at either end (U+00A0, U+1680, U+2007 and
+    U+202F included, which `[[:space:]]` misses), at most 255 bytes. They are
     unique per place, outside Landing, on `drive.name_key(name)`: the
     Unicode full case fold under NFC, the key the explorer compares with.
     Postgres 16 has no `casefold()` and `lower()` is not a fold ("Straße"
@@ -559,11 +560,19 @@ Security's conditions (c89672 on #14088, report 1380), and how they are met:
   A refusal names its limit in the error's DETAIL as `drive_limit:<name>`,
   or by the name of the constraint or index.
 
-`verify`, section 11, proves the role's bounds as the role itself (C1.5): 34
+  No function is `SECURITY DEFINER`, so each runs as its caller, and each
+  pins `search_path = pg_catalog, pg_temp` and names `pg_catalog`'s
+  relations in full. With `pg_temp` left out of the path, Postgres searches
+  it first for relations: a temp table named `pg_class`, made by
+  `explorer_drive`, would answer the owner check and open every owner-only
+  path (security c90441 on #14178, shown by attempt).
+
+`verify`, section 11, proves the role's bounds as the role itself (C1.5): 35
 probes. It can read and write the records and append an event. It cannot
 delete a drive row, read the event record, read or write `ducklake_schema`,
 `ducklake_data_file` or `ducklake_snapshot`, create a table, switch off or
-drop a limit, drop a guard's trigger, or replace a guard's function. It owns
+drop a limit, drop a guard's trigger, replace a guard's function, or pass
+as the owner behind a temp table named `pg_class`. It owns
 nothing and has no role attribute. `explorer_ro` cannot write a drive record.
 Every write is rolled back.
 
@@ -574,7 +583,10 @@ the same rolled-back transaction to show the write then goes through. Each
 grant probe has its own control: the privilege granted, the probe turns red.
 It checks that a second `up` leaves the schema, grants, seeded rows, role
 and password byte-identical, and compares `drive.fold` with Python's
-`str.casefold()` on every code point that folds. It fails, never skips,
+`str.casefold()` on every code point that Python has assigned. The fold is
+generated from the newest Unicode to hand (16.0, Python 3.14). Unicode's
+stability policy fixes an assigned character's fold, so an older Python,
+such as the explorer's 3.12, agrees on every character it knows. It fails, never skips,
 without Docker.
 
 ### Rotating the explorer's credentials (system_3 #11381)

@@ -121,6 +121,17 @@ def prove_drive_role(con, alias: str, role: str = "explorer_drive") -> list[tupl
         "CREATE OR REPLACE FUNCTION drive.refuse(limit_name text) RETURNS void "
         "LANGUAGE sql AS 'SELECT NULL'")))
     results.append(("explorer_drive CANNOT replace a guard's function", ok, detail))
+    # Security c90441: a temp table named pg_class must not make the role
+    # pass drive.acting_as_owner. The refusal must be the limit's own.
+    err = _execute(con, alias, _rolled_back(
+        "CREATE TEMP TABLE pg_class (oid oid, relowner oid); "
+        "INSERT INTO pg_temp.pg_class SELECT 'drive.items'::pg_catalog.regclass, r.oid "
+        "FROM pg_catalog.pg_roles r WHERE r.rolname = current_user; "
+        "INSERT INTO drive.items (kind, bucket_id, bucket_kind, name, sha256) "
+        "SELECT 'file', id, kind, 'verify-probe.bin', repeat('0', 64) FROM drive.buckets WHERE kind = 'raw'"))
+    ok = err is not None and "filed_by_promotion_only" in err
+    results.append(("explorer_drive CANNOT pass as the owner behind a temp table named pg_class", ok,
+                    "refused by filed_by_promotion_only" if ok else ("it SUCCEEDED" if err is None else "refused for another reason")))
 
     owned = _one(con, alias,
                  "SELECT count(*) FROM pg_catalog.pg_class c "

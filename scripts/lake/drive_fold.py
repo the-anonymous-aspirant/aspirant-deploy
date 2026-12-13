@@ -8,10 +8,18 @@ and "Straße" folds to "strasse". So drive.sql carries the fold as data:
 replace() for each character that folds to several, then one translate() for
 every character that folds to one other. The output is Python's
 str.casefold() for every code point, which is what the explorer compares
-with. tests/lake_drive_unit.sh checks the function against str.casefold()
-for every code point that folds.
+with.
 
-Usage: python3 scripts/lake/drive_fold.py
+Generate with the newest Python to hand. Unicode's stability policy fixes a
+character's case folding once it is assigned, so a newer Unicode only adds
+folds, for characters an older one has not assigned. The block is then a
+superset of every older Python's folds: the explorer, on an older Python,
+compares the same way for every character it knows. tests/lake_drive_unit.sh
+checks the function against the running Python's str.casefold() on every code
+point that Python has assigned, and requires the block's body to be this
+script's output when the Unicode versions are equal.
+
+Usage: python3 scripts/lake/drive_fold.py   (the block was made on 3.14)
 Paste the output over the generated block in scripts/lake/drive.sql.
 """
 
@@ -48,7 +56,7 @@ def sql() -> str:
         f"{unicodedata.unidata_version}: {len(one)} single and {len(multi)} multiple folds.\n"
         "CREATE OR REPLACE FUNCTION drive.fold(t text) RETURNS text\n"
         "LANGUAGE sql IMMUTABLE PARALLEL SAFE\n"
-        "SET search_path = pg_catalog\n"
+        "SET search_path = pg_catalog, pg_temp\n"
         "AS $fn$\n"
         f"  SELECT translate({expr},\n"
         f"    '{src}',\n"
