@@ -140,6 +140,22 @@ CATALOG_LISTER_ROLE="staging_lister"
 # the catalog owner, so the role owns nothing and explorer_ro can read it.
 CATALOG_GMAIL_LINKER_ROLE="gmail_linker"
 
+# The Gmail key holder's own grants (system_3 #14169, #14104-B1; security c83518
+# condition 3 on #12990). The holder runs the pull, the ingest and the link as
+# plain processes, with no docker socket, so it cannot borrow the owner's
+# credentials the way `lake-skeleton.sh ingest` does. Its key is WRITE-only on
+# the raw bucket, where the ingest PUTs the encrypted objects and reads none
+# back, and read-write on the staging layer, DuckLake's DATA_PATH. It has
+# nothing on landing, intermediate or curated. Its catalog role can APPEND
+# rows to the lake's existing tables and nothing more: SELECT on the DuckLake
+# metadata tables, INSERT on the six a commit adds to, and UPDATE on the two
+# stats tables among them that a later commit rewrites. It holds no INSERT or UPDATE on
+# ducklake_table, ducklake_column or ducklake_schema, so it cannot create,
+# alter or drop a lake table, and it owns nothing. The link keeps its own
+# gmail_linker role.
+GMAIL_HOLDER_KEY_NAME="lake-skeleton-gmail-holder"
+CATALOG_GMAIL_INGEST_ROLE="gmail_ingest"
+
 # The explorer drive's catalog role (system_3 #14178, D1 of #14089; security
 # c89672 on #14088, C1.2). It writes the drive's own records in schema
 # `drive` (scripts/lake/drive.sql) and nothing else: SELECT, INSERT and
@@ -491,6 +507,11 @@ LAKE_CATALOG_STAGING_LISTER_DSN=pending
 # The Gmail attachment linker's catalog role (#11557).
 LAKE_CATALOG_GMAIL_LINKER_PASSWORD=pending
 LAKE_CATALOG_GMAIL_LINKER_DSN=pending
+# The Gmail key holder's key and catalog role (#14169).
+LAKE_S3_GMAIL_HOLDER_ACCESS_KEY=pending
+LAKE_S3_GMAIL_HOLDER_SECRET_KEY=pending
+LAKE_CATALOG_GMAIL_INGEST_PASSWORD=pending
+LAKE_CATALOG_GMAIL_INGEST_DSN=pending
 # The explorer drive's catalog role (#14178).
 LAKE_CATALOG_DRIVE_PASSWORD=pending
 LAKE_CATALOG_DRIVE_DSN=pending
@@ -588,6 +609,18 @@ bootstrap_garage() {
     garage_cli bucket deny --read --write "$b" --key "$LISTER_KEY_NAME" >/dev/null 2>&1 || true
   done
 
+  # The Gmail key holder (#14169): WRITE on raw, READ and WRITE on the
+  # staging layer, nothing on landing, intermediate or curated.
+  if ! garage_cli key info "$GMAIL_HOLDER_KEY_NAME" >/dev/null 2>&1; then
+    garage_cli key create "$GMAIL_HOLDER_KEY_NAME" >/dev/null
+  fi
+  garage_cli bucket allow --write "$RAW_BUCKET" --key "$GMAIL_HOLDER_KEY_NAME" >/dev/null
+  garage_cli bucket deny --read "$RAW_BUCKET" --key "$GMAIL_HOLDER_KEY_NAME" >/dev/null 2>&1 || true
+  garage_cli bucket allow --read --write "$STAGING_LAYER_BUCKET" --key "$GMAIL_HOLDER_KEY_NAME" >/dev/null
+  for b in "$LANDING_BUCKET" "$INTERMEDIATE_BUCKET" "$CURATED_BUCKET"; do
+    garage_cli bucket deny --read --write "$b" --key "$GMAIL_HOLDER_KEY_NAME" >/dev/null 2>&1 || true
+  done
+
   local key_id secret ro_key_id ro_secret
   key_id="$(garage_cli key info "$KEY_NAME" --show-secret | awk '/Key ID:/ {print $3}')"
   secret="$(garage_cli key info "$KEY_NAME" --show-secret | awk '/Secret key:/ {print $3}')"
@@ -614,6 +647,12 @@ bootstrap_garage() {
   li_secret="$(garage_cli key info "$LISTER_KEY_NAME" --show-secret | awk '/Secret key:/ {print $3}')"
   env_set LAKE_S3_STAGING_LISTER_ACCESS_KEY "$li_key_id"
   env_set LAKE_S3_STAGING_LISTER_SECRET_KEY "$li_secret"
+
+  local gh_key_id gh_secret
+  gh_key_id="$(garage_cli key info "$GMAIL_HOLDER_KEY_NAME" --show-secret | awk '/Key ID:/ {print $3}')"
+  gh_secret="$(garage_cli key info "$GMAIL_HOLDER_KEY_NAME" --show-secret | awk '/Secret key:/ {print $3}')"
+  env_set LAKE_S3_GMAIL_HOLDER_ACCESS_KEY "$gh_key_id"
+  env_set LAKE_S3_GMAIL_HOLDER_SECRET_KEY "$gh_secret"
 }
 
 # The five bucket names, apart from bootstrap_garage (system_3 #12991-A2).
@@ -778,7 +817,10 @@ SQL
 # stdin, with the same no-log settings and redaction as the blocks above.
 bootstrap_gmail_linker_role() {
   local pw
-  pw="$(grep '^LAKE_CATALOG_GMAIL_LINKER_PASSWORD=' "$ENV_FILE" 2>/dev/null | cut -d= -f2-)"
+  # `|| true`, as in bootstrap_catalog_role: an env file made before the
+  # linker existed has no line for it, and without the guard `set -e` ends
+  # `up` here with no message (system_3 #14194, as #12113 was).
+  pw="$({ grep '^LAKE_CATALOG_GMAIL_LINKER_PASSWORD=' "$ENV_FILE" 2>/dev/null || true; } | cut -d= -f2-)"
   if [ -z "$pw" ] || [ "$pw" = "pending" ]; then
     pw="$(openssl rand -hex 24)"
     env_set LAKE_CATALOG_GMAIL_LINKER_PASSWORD "$pw"
@@ -819,6 +861,80 @@ SQL
 
   env_set LAKE_CATALOG_GMAIL_LINKER_DSN \
     "postgresql://$CATALOG_GMAIL_LINKER_ROLE:$pw@lake-skeleton-catalog:5432/lake_catalog_skeleton"
+}
+
+# The Gmail key holder's catalog role (system_3 #14169; security c83518
+# condition 3 on #12990): it appends rows to the lake's existing tables and
+# can do nothing else. A DuckLake append, read off Postgres's own statement
+# log on a scratch catalog, SELECTs the metadata tables, INSERTs into
+# ducklake_snapshot, ducklake_snapshot_changes, ducklake_data_file and
+# ducklake_file_column_stats, and UPDATEs ducklake_table_stats and
+# ducklake_table_column_stats. The first append to an empty table INSERTs
+# those two stats rows instead (the unit test's real ingest found it). Those
+# are its grants. A lake table is created,
+# altered or dropped by writing ducklake_table, ducklake_column or
+# ducklake_schema, which it can only read; a row is deleted through
+# ducklake_delete_file, which it can only read. So the role cannot change the
+# lake's shape, and an ingest whose contract grew a column refuses until the
+# owner migrates it. The DuckLake tables must exist: `up` runs this after
+# ensure-schemas, whose ATTACH as the owner creates them. Idempotent; every
+# grant is re-asserted after a REVOKE ALL. The password reaches psql on
+# stdin, with the same no-log settings and redaction as the blocks above.
+GMAIL_INGEST_INSERT_TABLES="ducklake_snapshot ducklake_snapshot_changes ducklake_data_file ducklake_file_column_stats ducklake_table_stats ducklake_table_column_stats"
+GMAIL_INGEST_UPDATE_TABLES="ducklake_table_stats ducklake_table_column_stats"
+bootstrap_gmail_ingest_role() {
+  local pw
+  # `|| true`, as in bootstrap_catalog_role: the cell's env file has no line
+  # for this role before its first `up`, and without the guard `set -e` ends
+  # `up` here with no message (system_3 #14194, as #12113 was).
+  pw="$({ grep '^LAKE_CATALOG_GMAIL_INGEST_PASSWORD=' "$ENV_FILE" 2>/dev/null || true; } | cut -d= -f2-)"
+  if [ -z "$pw" ] || [ "$pw" = "pending" ]; then
+    pw="$(openssl rand -hex 24)"
+    env_set LAKE_CATALOG_GMAIL_INGEST_PASSWORD "$pw"
+  fi
+  local inserts updates t
+  inserts="" updates=""
+  for t in $GMAIL_INGEST_INSERT_TABLES; do inserts="${inserts:+$inserts, }public.$t"; done
+  for t in $GMAIL_INGEST_UPDATE_TABLES; do updates="${updates:+$updates, }public.$t"; done
+
+  local err rc=0
+  err="$(catalog_psql 2>&1 >/dev/null <<SQL
+SET log_min_error_statement TO panic;
+SET log_statement TO 'none';
+SET pg_stat_statements.track_utility TO off;
+DO \$\$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '$CATALOG_GMAIL_INGEST_ROLE') THEN
+    CREATE ROLE $CATALOG_GMAIL_INGEST_ROLE LOGIN;
+  END IF;
+END
+\$\$;
+ALTER ROLE $CATALOG_GMAIL_INGEST_ROLE WITH PASSWORD '$pw';
+REVOKE ALL ON SCHEMA public FROM $CATALOG_GMAIL_INGEST_ROLE;
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM $CATALOG_GMAIL_INGEST_ROLE;
+GRANT CONNECT ON DATABASE lake_catalog_skeleton TO $CATALOG_GMAIL_INGEST_ROLE;
+GRANT USAGE ON SCHEMA public TO $CATALOG_GMAIL_INGEST_ROLE;
+DO \$\$
+DECLARE t text;
+BEGIN
+  FOR t IN SELECT tablename FROM pg_catalog.pg_tables
+           WHERE schemaname = 'public' AND tablename LIKE 'ducklake\_%' LOOP
+    EXECUTE format('GRANT SELECT ON public.%I TO $CATALOG_GMAIL_INGEST_ROLE', t);
+  END LOOP;
+END
+\$\$;
+GRANT INSERT ON $inserts TO $CATALOG_GMAIL_INGEST_ROLE;
+GRANT UPDATE ON $updates TO $CATALOG_GMAIL_INGEST_ROLE;
+SQL
+)" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "refusing: the gmail holder's catalog SQL failed (psql exit $rc); its error, password redacted:" >&2
+    printf '%s\n' "${err//"$pw"/<redacted>}" >&2
+    return 1
+  fi
+
+  env_set LAKE_CATALOG_GMAIL_INGEST_DSN \
+    "postgresql://$CATALOG_GMAIL_INGEST_ROLE:$pw@lake-skeleton-catalog:5432/lake_catalog_skeleton"
 }
 
 # The explorer drive's records and its role (system_3 #14178; security c89672
@@ -1784,6 +1900,9 @@ case "${1:-}" in
     # data path (scripts/lake/layout.py). Refuses, and so stops `up`, if one
     # already holds tables under another path.
     compose --profile client run --rm duckdb /work/lake/layout.py ensure-schemas
+    # After ensure-schemas: its ATTACH as the owner is what creates the
+    # DuckLake tables this role is granted on.
+    bootstrap_gmail_ingest_role
     echo "lake skeleton up on $ROOT, blocks in $DATA_DIR (credentials in $ENV_FILE)"
     echo "buckets: landing '$LANDING_BUCKET', raw '$RAW_BUCKET', staging '$STAGING_LAYER_BUCKET'," \
          "intermediate '$INTERMEDIATE_BUCKET', curated '$CURATED_BUCKET'"
@@ -1791,6 +1910,7 @@ case "${1:-}" in
     echo "explorer write-only upload key issued: '$STAGING_KEY_NAME' on bucket '$LANDING_BUCKET'"
     echo "landing lister issued: '$LISTER_KEY_NAME' (read on landing) + catalog role '$CATALOG_LISTER_ROLE'"
     echo "gmail linker issued: catalog role '$CATALOG_GMAIL_LINKER_ROLE' (INSERT on gmail_attachment_links only)"
+    echo "gmail key holder issued: '$GMAIL_HOLDER_KEY_NAME' (write on raw, read-write on staging) + catalog role '$CATALOG_GMAIL_INGEST_ROLE' (append only)"
     echo "explorer drive issued: schema 'drive' + catalog role '$CATALOG_DRIVE_ROLE' (its records only, no DELETE)"
     echo "their read-only-ness is PROVEN by 'verify', not asserted here — run it next"
     echo "explorer credentials in $DEPLOY_ENV_FILE:"

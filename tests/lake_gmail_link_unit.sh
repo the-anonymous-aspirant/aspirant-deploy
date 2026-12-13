@@ -78,6 +78,28 @@ else
 fi
 if grep -q '^    bootstrap_gmail_linker_role$' "$SKEL"; then pass "'up' runs the bootstrap"; else fail "'up' does not run the bootstrap"; fi
 
+# An env file made before a role existed has no line for its password, and
+# under pipefail a grep that matches nothing fails the assignment; `up` then
+# stops with no message (system_3 #12113, and again #14194 at the linker's
+# read). Every such read must carry `|| true`.
+pw_reads() { grep -E '^ *pw="\$\(.*grep .\^LAKE_[A-Z_]+_PASSWORD=. "\$ENV_FILE"' "$1"; }
+unguarded() { pw_reads "$1" | grep -vF '|| true' || true; }
+n_reads="$(pw_reads "$SKEL" | wc -l)"
+if [ "$n_reads" -ge 3 ] && [ -z "$(unguarded "$SKEL")" ]; then
+  pass "all $n_reads password reads of the env file are guarded with || true"
+else
+  fail "a password read of the env file would stop 'up' silently when its line is missing" "$n_reads read(s); unguarded: $(unguarded "$SKEL")"
+fi
+# Control: fe75179's linker line, put back in a copy, is caught.
+ctl="$(mktemp)"
+sed 's#^  pw="$({ grep \(.^LAKE_CATALOG_GMAIL_LINKER_PASSWORD=. "$ENV_FILE" 2>/dev/null\) || true; } | cut -d= -f2-)"#  pw="$(grep \1 | cut -d= -f2-)"#' "$SKEL" >"$ctl"
+if [ -n "$(unguarded "$ctl")" ]; then
+  pass "  control: the unguarded linker read of fe75179 is caught"
+else
+  fail "  control: the check does not see an unguarded read"
+fi
+rm -f "$ctl"
+
 echo
 echo "suite 2: the job and the role against a real Postgres:"
 if ! command -v docker >/dev/null 2>&1; then
@@ -128,10 +150,23 @@ CATALOG_GMAIL_LINKER_ROLE=gmail_linker
 catalog_psql() { docker exec -i "$run-pg" psql -v ON_ERROR_STOP=1 -U ducklake -d lake_catalog_skeleton "$@"; }
 env_set() { sed -i "/^$1=/d" "$ENV_FILE"; printf '%s=%s\n' "$1" "$2" >>"$ENV_FILE"; }
 eval "$fn"
-if bootstrap_gmail_linker_role && bootstrap_gmail_linker_role; then
-  pass "bootstrap_gmail_linker_role runs, and runs again"
+# Run as `up` runs it: plain statements in a fresh bash under
+# set -euo pipefail. Inside an `if` here, bash would ignore set -e, and that
+# is how #14194's silent stop got past this test. The env file has no linker
+# line yet, as on the cell.
+{
+  echo 'set -euo pipefail'
+  declare -p ENV_FILE CATALOG_RO_ROLE CATALOG_GMAIL_LINKER_ROLE run
+  declare -f catalog_psql env_set bootstrap_gmail_linker_role
+  echo 'bootstrap_gmail_linker_role'
+  echo 'bootstrap_gmail_linker_role'
+  echo 'echo "the up-like run reached its end"'
+} >"$work/up_like.sh"
+up_out="$(bash "$work/up_like.sh" 2>&1)" && up_rc=0 || up_rc=$?
+if [ "$up_rc" = 0 ] && [ "$(tail -n 1 <<<"$up_out")" = "the up-like run reached its end" ]; then
+  pass "bootstrap_gmail_linker_role runs, and runs again, as 'up' runs it, from an env file with no linker line"
 else
-  fail "bootstrap_gmail_linker_role failed"
+  fail "bootstrap_gmail_linker_role stopped a set -e run" "rc=$up_rc: $(tail -n 3 <<<"$up_out" | tr '\n' ' ')"
 fi
 {
   grep '^LAKE_CATALOG_GMAIL_LINKER_DSN=' "$ENV_FILE"

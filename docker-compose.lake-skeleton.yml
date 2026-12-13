@@ -148,6 +148,11 @@ services:
       # The Gmail linker's role, passed SO THAT verify can prove its bounds by
       # attempt (system_3 #11557, A6c). Nothing else here uses it.
       LAKE_CATALOG_GMAIL_LINKER_DSN: ${LAKE_CATALOG_GMAIL_LINKER_DSN:-}
+      # The Gmail key holder's key and role, passed SO THAT verify can prove
+      # their bounds by attempt (system_3 #14169). Nothing else here uses them.
+      LAKE_S3_GMAIL_HOLDER_ACCESS_KEY: ${LAKE_S3_GMAIL_HOLDER_ACCESS_KEY:-}
+      LAKE_S3_GMAIL_HOLDER_SECRET_KEY: ${LAKE_S3_GMAIL_HOLDER_SECRET_KEY:-}
+      LAKE_CATALOG_GMAIL_INGEST_DSN: ${LAKE_CATALOG_GMAIL_INGEST_DSN:-}
       # The explorer drive's role, passed SO THAT verify can prove its bounds
       # by attempt (system_3 #14178; security C1.5). Nothing else here uses it.
       LAKE_CATALOG_DRIVE_DSN: ${LAKE_CATALOG_DRIVE_DSN:-}
@@ -177,6 +182,9 @@ services:
       # The Gmail linker, whose prove_bounds verify calls as the linker's role
       # (system_3 #11557, A6c).
       - ./scripts/lake_gmail_link.py:/work/lake_gmail_link.py:ro
+      # The Gmail key holder's probes, which verify runs as the holder's key
+      # and role (system_3 #14169).
+      - ./scripts/lake_gmail_ingest_grants.py:/work/lake_gmail_ingest_grants.py:ro
       # The explorer drive role's probes, which verify runs as that role
       # (system_3 #14178).
       - ./scripts/lake_drive_grants.py:/work/lake_drive_grants.py:ro
