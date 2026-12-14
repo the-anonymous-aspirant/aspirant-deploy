@@ -55,5 +55,10 @@ jobs:
         docker run --rm -v "$HOME/.duckdb/extensions:/root/.duckdb/extensions" \
           aspirant-lake-duckdb:local -c \
           'import duckdb; c = duckdb.connect(); [c.install_extension(e) for e in ("ducklake", "httpfs", "postgres")]; print("installed:", sorted(r[0] for r in c.execute("SELECT extension_name FROM duckdb_extensions() WHERE installed").fetchall()))'
+    # tests/lake_backup_unit.sh drives a real restic (system_3 #14250): its
+    # deduplication and retention are restic's own, so they are not faked.
+    # Ubuntu's package, the one the cell runs (0.16.4 on 24.04).
+    - name: restic
+      run: sudo apt-get update -qq && sudo apt-get install -y -qq restic && restic version
     - name: Unit suites
       run: bash tests/run_unit.sh
