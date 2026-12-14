@@ -457,6 +457,15 @@ the cell's crontab. How it holds no key, and what it writes:
   when it wrote a ledger row. Never a file name. A failure is named on stderr
   by upload id and error type only. It exits 0 when nothing failed, even with
   `high` uploads waiting, and 1 when an upload failed.
+- **No network of its own** (system_3 #14289). `promoter-normal` runs in
+  garage's network namespace (`network_mode: service:garage`), so it reaches
+  `garage` and `catalog` by name as before but adds no interface to the
+  `lake` bridge. When it joined the bridge, each 5-minute run added and then
+  removed a veth, and every Chromium on the host took that as a network
+  change and aborted its requests in flight (`net::ERR_NETWORK_CHANGED`),
+  which failed the fleet's browser tests at each firing. To check it, watch
+  `docker events --filter type=network` across a firing: it shows no
+  `connect` or `disconnect` on `aspirant-lake-skeleton_lake`.
 
 ### The Gmail attachment linker (system_3 #11557)
 

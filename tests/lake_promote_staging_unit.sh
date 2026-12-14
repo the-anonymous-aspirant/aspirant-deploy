@@ -127,6 +127,16 @@ do
     fail "promoter-normal does not mount ${mount}"
   fi
 done
+# system_3 #14289: the cron's run joins garage's network namespace, so it
+# adds no veth to the lake bridge. A container that joined the bridge every 5
+# minutes made every Chromium on the host abort its requests in flight.
+if printf '%s\n' "$promoter_block" | grep -qE '^    network_mode: service:garage$' \
+   && ! printf '%s\n' "$promoter_block" | grep -qE '^    networks:'; then
+  pass "promoter-normal runs in garage's network namespace, with no network of its own"
+else
+  fail "promoter-normal joins a network of its own" \
+       "each run would add and remove a veth on the lake bridge (system_3 #14289)"
+fi
 promote_verb="$(awk '/^  promote\)$/{on=1} on; on && /^    ;;$/{exit}' scripts/lake-skeleton.sh)"
 if printf '%s\n' "$promote_verb" | grep -qF -- '--profile client run --rm promoter-normal /work/promote.py'; then
   pass "promote --normal-only runs in promoter-normal"
@@ -154,12 +164,15 @@ env = svc.get("environment") or {}
 names = list(env) if isinstance(env, dict) else [e.split("=", 1)[0] for e in env]
 vols = [v.get("target", "") if isinstance(v, dict) else str(v) for v in svc.get("volumes") or []]
 bad = [n for n in names if "KEK" in n] + [v for v in vols if "lake_kek" in v or v == "/scratch-spool"]
+# system_3 #14289: no interface of its own on the lake bridge.
+if svc.get("network_mode") != "service:garage" or svc.get("networks"):
+    bad.append("network_mode %r, networks %r" % (svc.get("network_mode"), svc.get("networks")))
 print("ok" if not bad else "bad: " + ", ".join(bad))
 ' 2>&1 || true)"
   if [ "$verdict" = "ok" ]; then
-    pass "compose config: promoter-normal has no LAKE_KEK* variable and no key or spool mount"
+    pass "compose config: promoter-normal has no LAKE_KEK* variable, no key or spool mount, and garage's network"
   else
-    fail "compose config: promoter-normal carries key material" "$verdict"
+    fail "compose config: promoter-normal carries key material or a network of its own" "$verdict"
   fi
 else
   fail "docker not available; cannot render promoter-normal with compose config"
