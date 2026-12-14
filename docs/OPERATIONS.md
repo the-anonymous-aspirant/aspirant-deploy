@@ -488,7 +488,7 @@ A finished one-shot is not in `docker compose ps`, so `auto-pull.sh` never treat
 
 The go-live order, moving the tables and then setting both switches, is #9324-C1.
 
-`aspirant_signal_ro` reads `proxy_request_log`'s five granted columns. That grant travels with the table, and `db-roles.sh` gives the role USAGE on `aspirant_server` once the table is there. Its `search_path` is left alone: system_3 finds the table's schema itself.
+`aspirant_signal_ro` reads six granted columns of `proxy_request_log`: `upstream`, `latency_ms`, `timeout_ms`, `created_at`, `status_code` and `source`. It is never granted `route`, the one column that links to a member. That grant travels with the table, and `db-roles.sh` gives the role USAGE on `aspirant_server` once the table is there. Its `search_path` is left alone: system_3 finds the table's schema itself.
 
 `tests/db_roles_unit.sh` boots a throwaway `pgvector/pgvector:pg16` and runs each service image's real startup database code. It runs it first as the superuser, then as the service's role after `move`, and then checks:
 - every refusal above;

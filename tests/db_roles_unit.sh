@@ -144,7 +144,7 @@ psql_as aspirant_admin "
   INSERT INTO users (username, email) VALUES ('admin', 'Admin@Example.com');
   CREATE ROLE aspirant_signal_ro LOGIN PASSWORD '$SIGNAL_PW';
   GRANT USAGE ON SCHEMA public TO aspirant_signal_ro;
-  GRANT SELECT (created_at, upstream, latency_ms, status_code, timeout_ms) ON proxy_request_log TO aspirant_signal_ro;
+  GRANT SELECT (created_at, upstream, latency_ms, status_code, timeout_ms, source) ON proxy_request_log TO aspirant_signal_ro;
   INSERT INTO proxy_request_log (route, upstream, status_code, latency_ms, timeout_ms, created_at)
     VALUES ('/seed', 'seed', 200, 5, 1000, now())" >/dev/null
 SERVER_TABLES="$(psql_as aspirant_admin "SELECT count(*) FROM pg_tables WHERE schemaname = 'public'")"
