@@ -320,12 +320,15 @@ refused, not remade, because a new password cannot open the old repository.
    sudo install -d -o aspirant -g aspirant -m 700 /lake/lake-backup
    ```
 
-2. After the first backup, take the offline copy. Read the file once, at a
-   terminal on the cell, and keep what it prints off the cell:
+2. After the first backup, take the offline copy. Read the file once, from
+   your own machine, and keep what it prints off the cell:
 
    ```bash
-   cat /lake/lake-backup/lake-backup.pass
+   ssh <cell> cat /lake/lake-backup/lake-backup.pass
    ```
+
+   Never print it inside tmux on the cell: the fleet's agents read pane
+   scrollback with `tmux capture-pane`.
 
    Keep it apart from the KEK, and never on the SSD or inside a repository.
    Until this copy exists, no snapshot can be recovered once the cell is lost.
