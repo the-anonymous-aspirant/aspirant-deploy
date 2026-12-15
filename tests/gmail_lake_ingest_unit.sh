@@ -5,7 +5,7 @@
 #   1. tests/gmail_lake_ingest_roundtrip.py — B1's export through the real
 #      ingest runner against moto S3 and a real DuckDB, then verify-at-rest over
 #      the bucket. Needs cryptography + boto3 + moto + duckdb, none of which the
-#      cell's host python carries, so it runs in python:3.11-slim exactly like
+#      cell's host python carries, so it runs in the unit image (tests/unit-python) like
 #      tests/lake_ingest_unit.sh (aspirant-deploy has no Makefile; the container
 #      is the test surface, per CONVENTIONS.md).
 #
@@ -17,11 +17,11 @@
 # test process, and every message is the synthetic fixture mailbox. No
 # production key material is touched and nothing is persisted.
 #
-# Usage: ./tests/gmail_lake_ingest_unit.sh   (LAKE_TEST_IMAGE overrides the base image)
+# Usage: ./tests/gmail_lake_ingest_unit.sh   (Python in tests/unit-python's image)
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-IMAGE="${LAKE_TEST_IMAGE:-python:3.11-slim}"
+. tests/unit_python.sh
 fails=0
 pass() { echo "  [PASS] $1"; }
 fail() { echo "  [FAIL] $1${2:+ — $2}"; fails=$((fails + 1)); }
@@ -48,13 +48,12 @@ rm -f /tmp/gmail_wrapper_unit.$$
 # LAKE_REQUIREMENTS line): an unpinned duckdb wheel died with "Illegal
 # instruction" on the cell (2026-11-01), and the runner that will load real
 # mail runs on exactly these versions anyway.
+IMAGE="$(unit_python_image)" || exit 1
 echo "== container: B1's export through the runner, verify-at-rest over the bucket (${IMAGE})"
 if docker run --rm \
     -v "$PWD:/repo:ro" -w /repo -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 \
     "$IMAGE" \
-    sh -c "pip install --quiet --disable-pip-version-check --timeout 120 --retries 5 \
-        cryptography==46.0.3 boto3==1.40.47 duckdb==1.5.4 moto \
-      && python tests/gmail_lake_ingest_roundtrip.py"; then
+    sh -c "python tests/gmail_lake_ingest_roundtrip.py"; then
   pass "tests/gmail_lake_ingest_roundtrip.py"
 else
   fail "tests/gmail_lake_ingest_roundtrip.py"

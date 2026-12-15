@@ -12,8 +12,8 @@
 #   2. tests/lake_gmail_link_roundtrip.py against a REAL Postgres: a throwaway
 #      postgres:16-alpine on a network of its own, with lake-skeleton.sh's own
 #      bootstrap_gmail_linker_role run against it (twice: it is idempotent).
-#      The job and the A6c probes then run as the role, from python:3.11-slim
-#      with the lake image's duckdb pin and the host's cached postgres
+#      The job and the A6c probes then run as the role, from the unit image
+#      (tests/unit-python) with the lake image's duckdb pin and the host's cached postgres
 #      extension. A grant question is settled by the attempt, not the docs.
 #      Then the real gmail-linker service, run with `ls`, must see exactly
 #      links.json at /source, with a negative control on the old directory mount.
@@ -23,13 +23,13 @@
 # the real lake: the catalog is a container of this script's own.
 #
 # Usage: ./tests/lake_gmail_link_unit.sh
-#   Requires docker for suite 2. LAKE_TEST_IMAGE overrides the python image.
+#   Requires docker for suite 2. The Python is tests/unit-python's image (tests/unit_python.sh).
 
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-IMAGE="${LAKE_TEST_IMAGE:-python:3.11-slim}"
+. tests/unit_python.sh
 JOB=scripts/lake_gmail_link.py
 SKEL=scripts/lake-skeleton.sh
 COMPOSE=docker-compose.lake-skeleton.yml
@@ -177,12 +177,12 @@ fi
   printf 'TEST_RO_DSN=postgresql://explorer_ro:%s@lake-skeleton-catalog:5432/lake_catalog_skeleton\n' "$ro_pw"
 } >"$work/run.env"
 
+IMAGE="$(unit_python_image)" || exit 1
 # Pinned to the lake client image's duckdb (an unpinned one dies on this CPU,
 # system_3 #9526), with the host's cached extensions, as compose mounts them.
 docker run --rm --network "$run" --env-file "$work/run.env" \
   -v "$PWD:/repo:ro" -v "$EXT_DIR:/root/.duckdb/extensions:ro" -w /repo "$IMAGE" \
-  sh -c "pip install --quiet --disable-pip-version-check --root-user-action=ignore --timeout 120 --retries 5 duckdb==1.5.4 \
-    && python tests/lake_gmail_link_roundtrip.py" || fails=$((fails + 1))
+  sh -c "python tests/lake_gmail_link_roundtrip.py" || fails=$((fails + 1))
 
 # The linker's mount (security c75631 on #12146): the real gmail-linker service,
 # run with `ls` in place of the job, must see exactly links.json at /source,

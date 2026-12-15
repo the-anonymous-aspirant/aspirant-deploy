@@ -5,17 +5,17 @@
 #
 #   1. the static checks below, on the host: the verify goes through the module
 #      and the shared constants rather than carrying its own copies.
-#   2. tests/lake_skeleton_content.py, in python:3.11-slim with the lake client
+#   2. tests/lake_skeleton_content.py, in the unit image (tests/unit-python) with the lake client
 #      image's pinned DuckDB: each check against a fixtures-only lake, a lake
 #      holding fixtures beside real rows, and a lake of real rows only.
 #
 # Every value is invented. No lake, key or credential is touched.
 #
 # Usage: ./tests/lake_skeleton_content_unit.sh
-#   Requires docker for suite 2. Set LAKE_TEST_IMAGE to override the base image.
+#   Requires docker for suite 2. The Python is tests/unit-python's image (tests/unit_python.sh).
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-IMAGE="${LAKE_TEST_IMAGE:-python:3.11-slim}"
+. tests/unit_python.sh
 fails=0
 pass() { echo "  [PASS] $1"; }
 fail() { echo "  [FAIL] $1${2:+ — $2}"; fails=$((fails + 1)); }
@@ -50,13 +50,13 @@ else
   # LAKE_REQUIREMENTS line), as tests/lake_promote_staging_unit.sh is: an
   # unpinned duckdb wheel dies with "Illegal instruction" on this CPU
   # (system_3 #8810, #9526).
+  IMAGE="$(unit_python_image)" || exit 1
   echo "Running the content checks' tests in ${IMAGE} ..."
   docker run --rm \
     -v "$PWD:/repo:ro" \
     -w /repo \
     "$IMAGE" \
-    sh -c "pip install --quiet --disable-pip-version-check --timeout 120 --retries 5 duckdb==1.5.4 \
-      && python tests/lake_skeleton_content.py" || fails=$((fails + 1))
+    sh -c "python tests/lake_skeleton_content.py" || fails=$((fails + 1))
 fi
 
 echo

@@ -19,7 +19,8 @@
 #      decryptor would report a plaintext write as encrypted, which is the one
 #      failure it exists to catch.
 #
-#   3. the header drift guard, in python:3.11-slim with cryptography installed.
+#   3. the header drift guard, in the unit image (tests/unit-python), which
+#      carries cryptography.
 #      The harness mirrors dek_envelope's two magics and two struct formats so
 #      it can run on the pinned client image, which predates the cryptography
 #      dependency (#4290). A mirror on trust is a fork; this is what makes it a
@@ -30,14 +31,17 @@
 # anything, precisely so it needs no crypto.
 #
 # Usage: ./tests/lake_verify_at_rest_unit.sh
-#   Suite 3 needs docker. Set LAKE_TEST_IMAGE to override the base image.
+#   Suite 3 needs docker. The Python is tests/unit-python's image (tests/unit_python.sh).
 
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 PY="${PYTHON:-python3}"
-IMAGE="${LAKE_TEST_IMAGE:-python:3.11-slim}"
+# The fallback check needs an image with NO cryptography, so it keeps the bare
+# base; it installs nothing, so it makes no PyPI request either.
+BARE_IMAGE="python:3.11-slim"
+. tests/unit_python.sh
 HARNESS=scripts/lake_verify_at_rest.py
 fails=0
 
@@ -191,8 +195,8 @@ else
   # no cryptography, so suite 1 exercises the fallback, but that is an accident
   # of the host rather than a property of the test. Pin it: a slim image with
   # nothing installed must take the fallback and still pass.
-  echo "Fallback branch in ${IMAGE} with NO cryptography (the pinned client image's situation):"
-  docker run --rm -v "$PWD:/repo:ro" -w /repo "$IMAGE" python - <<'FALLBACK' \
+  echo "Fallback branch in ${BARE_IMAGE} with NO cryptography (the pinned client image's situation):"
+  docker run --rm -v "$PWD:/repo:ro" -w /repo "$BARE_IMAGE" python - <<'FALLBACK' \
     && pass "the harness runs on an image that cannot import dek_envelope" \
     || fail "the harness does not survive a missing cryptography" \
             "the pinned client image is exactly this environment (#4290)"
@@ -207,10 +211,10 @@ sys.exit(0 if h._self_test() else 1)
 FALLBACK
 
   echo
+  IMAGE="$(unit_python_image)" || exit 1
   echo "Header drift guard in ${IMAGE} (needs cryptography to import dek_envelope):"
   docker run --rm -v "$PWD:/repo:ro" -w /repo "$IMAGE" \
-    sh -c "pip install --quiet --disable-pip-version-check cryptography \
-      && python - <<'DRIFT'
+    sh -c "python - <<'DRIFT'
 import importlib.util, sys
 sys.path.insert(0, 'scripts/kek')
 sys.path.insert(0, 'scripts/lake')

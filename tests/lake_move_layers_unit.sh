@@ -12,7 +12,7 @@ set -uo pipefail
 #      what the verb refuses, and that the env file names the layer buckets
 #      only once move_layers.py has finished.
 #
-#   2. tests/lake_move_layers_roundtrip.py, in python:3.11-slim: the move
+#   2. tests/lake_move_layers_roundtrip.py, in the unit image (tests/unit-python): the move
 #      itself against moto S3 and a real DuckLake catalog. The full move, a
 #      corrupted copy that stops before the catalog, an interrupted copy that
 #      resumes without copying twice, a death after commit (a), and the
@@ -340,19 +340,18 @@ unset FAKE_RUNNING
 # --- suite 2 (container): the move itself ----------------------------------------
 
 echo
-IMAGE="python:3.11-slim"
+. tests/unit_python.sh
 EXT_DIR="${LAKE_DUCKDB_EXT_DIR:-$HOME/.duckdb/extensions}"
 if ! command -v docker >/dev/null 2>&1 || ! command docker info >/dev/null 2>&1; then
   echo "[SKIP] docker not available; cannot run the move round-trip" >&2
 else
   # duckdb pinned to the lake client image's own version (Dockerfile-LakeDuckDB),
   # with the host's cached extensions, as tests/lake_gmail_link_unit.sh does.
+  IMAGE="$(unit_python_image)" || exit 1
   echo "Running the move round-trip in ${IMAGE} ..."
   if command docker run --rm \
        -v "$PWD:/repo:ro" -v "$EXT_DIR:/root/.duckdb/extensions:ro" -w /repo "$IMAGE" \
-       sh -c "pip install --quiet --disable-pip-version-check --root-user-action=ignore --timeout 120 --retries 5 \
-           duckdb==1.5.4 boto3==1.40.47 'moto[server]' \
-         && python tests/lake_move_layers_roundtrip.py"; then
+       sh -c "python tests/lake_move_layers_roundtrip.py"; then
     pass "the move round-trip"
   else
     fail "the move round-trip"
