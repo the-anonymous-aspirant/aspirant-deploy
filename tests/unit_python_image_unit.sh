@@ -7,8 +7,10 @@
 # They now run in the image tests/unit_python.sh builds once from
 # tests/unit-python/. This suite holds that in place:
 #
-#   1. host, no docker: no suite runs `pip install` (a negative control shows
-#      the check catches one), and the image's tag changes when its pins do.
+#   1. host, no docker: no suite runs `pip install`, and none runs a bare
+#      python:<version> image, which a pruned host would pull from Docker Hub
+#      (#14455). A negative control shows each check catches one. The image's
+#      tag changes when its pins do.
 #   2. container: every pinned package imports at its pinned version with the
 #      network off, so a run after the first needs no PyPI.
 #
@@ -39,6 +41,25 @@ if [ -n "$(pip_installers "$probe")" ]; then
   pass "negative control: the check finds a pip install"
 else
   fail "negative control: the check misses a pip install, so its pass means nothing"
+fi
+rm -f "$probe"
+
+# The files given that name a bare python:<version> image on a line that is
+# not a comment. Such a tag is pulled whenever a prune has removed it (#14455).
+bare_pythons() { grep -lE '^[^#]*python:[0-9]' "$@" 2>/dev/null; }
+# This file is left out: its negative control below writes a bare tag.
+found="$(bare_pythons $(ls tests/*.sh | grep -v "/unit_python_image_unit.sh$"))"
+if [ -z "$found" ]; then
+  pass "no suite runs a bare python image, so none pulls from Docker Hub"
+else
+  fail "a suite runs a bare python image, which a pruned host pulls" "$(echo $found)"
+fi
+probe="$(mktemp)"
+printf '  docker run --rm python:3.11-slim python - <<EOF\n' >"$probe"
+if [ -n "$(bare_pythons "$probe")" ]; then
+  pass "negative control: the check finds a bare python image"
+else
+  fail "negative control: the check misses a bare python image, so its pass means nothing"
 fi
 rm -f "$probe"
 
