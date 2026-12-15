@@ -8,20 +8,21 @@ set -euo pipefail
 # here instead of being allowed to drag the cheap suite behind a container.
 #
 # Usage: ./tests/lake_catalog_ddl.sh
-#   Requires docker. Set LAKE_TEST_IMAGE to override the base image.
+#   Requires docker. The Python is tests/unit-python's image (tests/unit_python.sh).
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-IMAGE="${LAKE_TEST_IMAGE:-python:3.11-slim}"
+. tests/unit_python.sh
 
 if ! command -v docker >/dev/null 2>&1; then
   echo "[SKIP] docker not available; cannot run the catalog DDL checks" >&2
   exit 0
 fi
 
+IMAGE="$(unit_python_image)" || exit 1
 echo "Running the catalog DDL checks in ${IMAGE} ..."
 docker run --rm \
   -v "$PWD:/repo:ro" \
   -w /repo \
   "$IMAGE" \
-  sh -c "pip install --quiet --disable-pip-version-check --timeout 120 --retries 5 duckdb==1.5.4 && python tests/lake_catalog_ddl.py"
+  sh -c "python tests/lake_catalog_ddl.py"

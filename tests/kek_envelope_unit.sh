@@ -6,8 +6,8 @@
 # The reference implementation depends on `cryptography`, which the cell's host
 # python does not carry (and aspirant-deploy has no Makefile, so `make verify`
 # is not the surface here -- the container is). This runs the module's own
-# --self-test inside python:3.11-slim with `cryptography` pip-installed, exactly
-# the way the ingest runner (child D, #4134) will carry it.
+# --self-test inside the unit image (tests/unit-python), which carries
+# `cryptography`, the way the ingest runner (child D, #4134) carries it.
 #
 # The self-test uses an EPHEMERAL synthetic KEK generated inside the container;
 # it never touches the production KEK and persists nothing. It exercises the
@@ -15,22 +15,23 @@
 # the three tamper/wrong-key negative cases.
 #
 # Usage: ./tests/kek_envelope_unit.sh
-#   Requires docker. Set KEK_TEST_IMAGE to override the base image.
+#   Requires docker. The Python is tests/unit-python's image (tests/unit_python.sh).
 
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-IMAGE="${KEK_TEST_IMAGE:-python:3.11-slim}"
+. tests/unit_python.sh
 
 if ! command -v docker >/dev/null 2>&1; then
   echo "[SKIP] docker not available; cannot run the crypto self-test" >&2
   exit 0
 fi
 
+IMAGE="$(unit_python_image)" || exit 1
 echo "Running the wrapped-DEK round-trip self-test in ${IMAGE} ..."
 docker run --rm \
   -v "$PWD/scripts/kek:/kek:ro" \
   -w /kek \
   "$IMAGE" \
-  sh -c "pip install --quiet --disable-pip-version-check cryptography && python dek_envelope.py --self-test"
+  sh -c "python dek_envelope.py --self-test"

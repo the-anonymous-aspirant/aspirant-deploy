@@ -11,18 +11,18 @@
 #      the catalog owner and grants the role only what one run needs.
 #
 #   2. tests/lake_list_staged_roundtrip.py: the job end to end against moto S3
-#      and a real DuckDB, in python:3.11-slim with the lake image's pins.
+#      and a real DuckDB, in the unit image (tests/unit-python), with the lake image's pins.
 #
 # Every fixture is obviously fake. Nothing here reaches the real lake.
 #
 # Usage: ./tests/lake_list_staged_unit.sh
-#   Requires docker for suite 2. Set LAKE_TEST_IMAGE to override the base image.
+#   Requires docker for suite 2. The Python is tests/unit-python's image (tests/unit_python.sh).
 
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-IMAGE="${LAKE_TEST_IMAGE:-python:3.11-slim}"
+. tests/unit_python.sh
 JOB=scripts/lake_list_staged.py
 SKEL=scripts/lake-skeleton.sh
 COMPOSE=docker-compose.lake-skeleton.yml
@@ -132,15 +132,14 @@ echo "round trip:"
 if ! command -v docker >/dev/null 2>&1; then
   echo "[SKIP] docker not available; cannot run the round trip" >&2
 else
+  IMAGE="$(unit_python_image)" || exit 1
   # Pinned to the lake client image's versions, as the promotion runner's
   # suite is (system_3 #8810, #9526: an unpinned duckdb dies on this CPU).
   docker run --rm \
     -v "$PWD:/repo:ro" \
     -w /repo \
     "$IMAGE" \
-    sh -c "pip install --quiet --disable-pip-version-check --timeout 120 --retries 5 \
-        boto3==1.40.47 duckdb==1.5.4 pytz==2025.2 moto \
-      && python tests/lake_list_staged_roundtrip.py" || fails=$((fails + 1))
+    sh -c "python tests/lake_list_staged_roundtrip.py" || fails=$((fails + 1))
 fi
 
 echo

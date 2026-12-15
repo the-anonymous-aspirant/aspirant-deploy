@@ -8,7 +8,7 @@
 #   1. tests/lake_ingest_roundtrip.py — drives the runner end-to-end against
 #      moto S3 and a real DuckDB. Needs cryptography + boto3 + moto + duckdb,
 #      none of which the cell's host python carries, so it runs in
-#      python:3.11-slim like tests/envelope_ingest_unit.sh and
+#      the unit image (tests/unit-python) like tests/envelope_ingest_unit.sh and
 #      tests/lake_catalog_ddl.sh (aspirant-deploy has no Makefile; the container
 #      is the test surface, per CONVENTIONS.md).
 #
@@ -24,13 +24,13 @@
 # material is touched and nothing is persisted.
 #
 # Usage: ./tests/lake_ingest_unit.sh
-#   Requires docker for suite 1. Set LAKE_TEST_IMAGE to override the base image.
+#   Requires docker for suite 1. The Python is tests/unit-python's image (tests/unit_python.sh).
 
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-IMAGE="${LAKE_TEST_IMAGE:-python:3.11-slim}"
+. tests/unit_python.sh
 fails=0
 
 pass() { echo "  [PASS] $1"; }
@@ -105,16 +105,16 @@ else
   # Pinned to the lake client image's own versions (Dockerfile-LakeDuckDB's
   # LAKE_REQUIREMENTS line). An unpinned duckdb wheel died with "Illegal
   # instruction" on the cell (system_3 #8810, #9526), and the runner that loads
-  # real data runs on exactly these versions. pip gets a timeout and retries
-  # because this uplink drops PyPI reads.
+  # real data runs on exactly these versions. The pins are in
+  # tests/unit-python/requirements.txt; the image is built once, so a slow
+  # PyPI no longer fails this run (system_3 #14342).
+  IMAGE="$(unit_python_image)" || exit 1
   echo "Running the ingest round-trip in ${IMAGE} ..."
   docker run --rm \
     -v "$PWD:/repo:ro" \
     -w /repo \
     "$IMAGE" \
-    sh -c "pip install --quiet --disable-pip-version-check --timeout 120 --retries 5 \
-        cryptography==46.0.3 boto3==1.40.47 duckdb==1.5.4 moto \
-      && python tests/lake_ingest_roundtrip.py" || fails=$((fails + 1))
+    sh -c "python tests/lake_ingest_roundtrip.py" || fails=$((fails + 1))
 fi
 
 echo

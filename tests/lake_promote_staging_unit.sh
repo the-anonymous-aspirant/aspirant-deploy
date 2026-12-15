@@ -8,7 +8,7 @@
 #   1. tests/lake_promote_staging_roundtrip.py — drives the runner end-to-end
 #      against moto S3 and a real DuckDB. Needs cryptography + boto3 + moto +
 #      duckdb, none of which the cell's host python carries, so it runs in
-#      python:3.11-slim, same as tests/lake_ingest_unit.sh.
+#      the unit image (tests/unit-python), same as tests/lake_ingest_unit.sh.
 #
 #   2. the static checks below — run on the host, no docker. They assert the
 #      structural property the round-trip cannot: that the runner still
@@ -20,13 +20,13 @@
 # material is touched and nothing is persisted.
 #
 # Usage: ./tests/lake_promote_staging_unit.sh
-#   Requires docker for suite 1. Set LAKE_TEST_IMAGE to override the base image.
+#   Requires docker for suite 1. The Python is tests/unit-python's image (tests/unit_python.sh).
 
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-IMAGE="${LAKE_TEST_IMAGE:-python:3.11-slim}"
+. tests/unit_python.sh
 fails=0
 
 pass() { echo "  [PASS] $1"; }
@@ -280,14 +280,13 @@ else
   # LAKE_REQUIREMENTS line) — the same pin tests/lake_ingest_unit.sh uses, and
   # for the same reason (system_3 #8810, #9526: an unpinned duckdb wheel dies
   # with "Illegal instruction" on this CPU).
+  IMAGE="$(unit_python_image)" || exit 1
   echo "Running the promotion round-trip in ${IMAGE} ..."
   docker run --rm \
     -v "$PWD:/repo:ro" \
     -w /repo \
     "$IMAGE" \
-    sh -c "pip install --quiet --disable-pip-version-check --timeout 120 --retries 5 \
-        cryptography==46.0.3 boto3==1.40.47 duckdb==1.5.4 moto \
-      && python tests/lake_promote_staging_roundtrip.py" || fails=$((fails + 1))
+    sh -c "python tests/lake_promote_staging_roundtrip.py" || fails=$((fails + 1))
 fi
 
 echo

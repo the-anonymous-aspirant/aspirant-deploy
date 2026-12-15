@@ -1,0 +1,11 @@
+# The packages the unit suites' roundtrips import (system_3 #14342), each
+# pinned. duckdb, pytz, boto3 and cryptography match Dockerfile-LakeDuckDB's
+# LAKE_REQUIREMENTS, so a roundtrip tests the versions the cell runs. moto is
+# the S3 stand-in; [server] adds the HTTP endpoint DuckDB's httpfs talks to in
+# lake_move_layers_roundtrip.py. A change here changes the image's tag, so the
+# next suite builds the new image once.
+duckdb==1.5.4
+pytz==2025.2
+boto3==1.40.47
+cryptography==46.0.3
+moto[server]==5.2.7
