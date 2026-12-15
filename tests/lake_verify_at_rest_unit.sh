@@ -38,9 +38,6 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 PY="${PYTHON:-python3}"
-# The fallback check needs an image with NO cryptography, so it keeps the bare
-# base; it installs nothing, so it makes no PyPI request either.
-BARE_IMAGE="python:3.11-slim"
 . tests/unit_python.sh
 HARNESS=scripts/lake_verify_at_rest.py
 fails=0
@@ -193,10 +190,15 @@ else
   # Both import branches have to be covered, and which one the HOST takes
   # depends on what happens to be installed there — today the cell's python3 has
   # no cryptography, so suite 1 exercises the fallback, but that is an accident
-  # of the host rather than a property of the test. Pin it: a slim image with
-  # nothing installed must take the fallback and still pass.
-  echo "Fallback branch in ${BARE_IMAGE} with NO cryptography (the pinned client image's situation):"
-  docker run --rm -v "$PWD:/repo:ro" -w /repo "$BARE_IMAGE" python - <<'FALLBACK' \
+  # of the host rather than a property of the test. Pin it: a Python with
+  # nothing installed must take the fallback and still pass. `python -S` skips
+  # site-packages, so the unit image's Python is stdlib-only here, as a bare
+  # python:3.11-slim is, with no second image to pull (system_3 #14455). `-i`
+  # hands the heredoc to the container: without it python read an empty stdin
+  # and exited 0, so this check passed without running from #4299 to #14455.
+  IMAGE="$(unit_python_image)" || exit 1
+  echo "Fallback branch in ${IMAGE} under python -S, NO cryptography (the pinned client image's situation):"
+  docker run --rm -i -v "$PWD:/repo:ro" -w /repo "$IMAGE" python -S - <<'FALLBACK' \
     && pass "the harness runs on an image that cannot import dek_envelope" \
     || fail "the harness does not survive a missing cryptography" \
             "the pinned client image is exactly this environment (#4290)"
@@ -211,7 +213,6 @@ sys.exit(0 if h._self_test() else 1)
 FALLBACK
 
   echo
-  IMAGE="$(unit_python_image)" || exit 1
   echo "Header drift guard in ${IMAGE} (needs cryptography to import dek_envelope):"
   docker run --rm -v "$PWD:/repo:ro" -w /repo "$IMAGE" \
     sh -c "python - <<'DRIFT'
