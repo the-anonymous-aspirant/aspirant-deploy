@@ -36,6 +36,9 @@
 #   lake-skeleton.sh move-layers
 #                              move the lake into one bucket per layer, by
 #                              hand in a stop window (#12991-A2)
+#   lake-skeleton.sh backup    one restic snapshot of the catalog, Garage's
+#                              metadata and its blocks, in every backup
+#                              target (system_3 #14250; nightly by cron)
 #
 # `destroy` was the point, not an afterthought: under §11.0 this stack ran
 # before encryption existed, so its safety rested on being genuinely
@@ -1392,7 +1395,7 @@ mark_fixtures_only_if_fresh() {
 # a verb added later drops it without an edit here.
 drop_fixtures_marker_for_verb() {
   case "${1:-}" in
-    ""|up|seed|verify|verify-at-rest|status|down|destroy) ;;
+    ""|up|seed|verify|verify-at-rest|status|down|destroy|backup) ;;
     *) rm -f -- "$ROOT/$FIXTURES_MARKER" ;;
   esac
 }
@@ -1948,6 +1951,238 @@ holder_explorer_api_deliver() {
   return "$accept_rc"
 }
 
+# --- backup (system_3 #14250, B1 of #12473) ---------------------------------
+#
+# One restic snapshot of the lake, in every target that
+# lake_backup_targets lists (below). Run nightly by cron (#14252) and by
+# hand. In order, and a failed step stops the run and is named:
+#   1. the catalog: pg_dump -Fc inside the catalog container, into a 0700
+#      staging directory under ROOT (on /lake, LUKS), its exit code checked;
+#   2. Garage's metadata: `garage meta snapshot`, then a copy of the newest
+#      snapshot into the staging directory. Garage writes it as root, so it
+#      is copied, not moved; the copy has the same path every night, which
+#      lets restic find each night's parent snapshot and skip unchanged files.
+#      Garage keeps its own two newest snapshots and deletes older ones;
+#   3. per target: `restic backup` of the staging directory and DATA_DIR as
+#      one snapshot, then `restic forget --prune` to the retention below.
+#      Every target is tried. Any that fails fails the run and is named.
+# The catalog is dumped first and the blocks are read last. Lake objects are
+# only added, so every object the dump names is in the metadata snapshot, and
+# every block that snapshot names is on disk before restic reads DATA_DIR.
+# The staging directory is emptied when the run ends, and at the start of the
+# next run if a kill left it behind.
+#
+# The password (security c91076, path c91081 on system_3 #14250):
+# $LAKE_BACKUP_PASSWORD_FILE, default /lake/lake-backup/lake-backup.pass, mode
+# 0600, made on the first run from 32 random bytes. It lives outside ROOT, so
+# `destroy` never takes the key with the lake it is the backup of, and off
+# /data, so losing /data does not take the key with the first repository. The
+# operator makes /lake/lake-backup once (`backup` prints the command and stops
+# while it is missing; there is no fallback), and an override under ROOT or
+# /data is refused. The value reaches restic only as RESTIC_PASSWORD_FILE, a
+# path: never an argv, an environment value or the output. When a target
+# already holds a repository, a missing password file is refused, not made: a
+# new password cannot open an old repository. The operator keeps an offline
+# copy, apart from the KEK; the SSD is useless off the box without it.
+LAKE_BACKUP_KEEP_DAILY=14
+LAKE_BACKUP_KEEP_WEEKLY=8
+LAKE_BACKUP_KEEP_MONTHLY=12
+LAKE_BACKUP_HOST="lake-skeleton"
+LAKE_BACKUP_TAG="lake-nightly"
+LAKE_BACKUP_STAGE_NAME="backup-stage"
+
+# The targets. Two restic repositories, both encrypted with the one password:
+#
+#   data  $LAKE_BACKUP_DATA_REPO, default /data/aspirant/backups/lake. On the
+#         mirrored data volume, beside the aspirant_db dumps. Always used: a
+#         run that cannot write it fails.
+#   ssd   $LAKE_BACKUP_SSD_MOUNT/lake-restic, mount point default
+#         /mnt/lake-backup. The SSD that is taken off the box. Used only when
+#         `findmnt` shows a filesystem mounted at exactly that point, so an
+#         unplugged SSD never sends the backup into the bare mount directory
+#         on the root disk. Otherwise skipped, with one line naming it.
+#
+# Both share one box with the lake until the SSD is rotated off it. A copy
+# that never leaves the box does not survive the box (system_3 #3356).
+# Defined here, not in a file of their own: the tests that cut a guard out of
+# a copy of this script run that copy from another directory.
+LAKE_BACKUP_DATA_REPO="${LAKE_BACKUP_DATA_REPO:-/data/aspirant/backups/lake}"
+LAKE_BACKUP_SSD_MOUNT="${LAKE_BACKUP_SSD_MOUNT:-/mnt/lake-backup}"
+
+# Prints one "<name> <repository>" line per target to use now, on stdout, and
+# one "skipped: ..." line per target left out, on stderr. Never fails: a
+# missing target is reported by the caller's own write to it.
+lake_backup_targets() {
+  printf 'data %s\n' "$LAKE_BACKUP_DATA_REPO"
+  if findmnt -rn --mountpoint "$LAKE_BACKUP_SSD_MOUNT" >/dev/null 2>&1; then
+    printf 'ssd %s\n' "$LAKE_BACKUP_SSD_MOUNT/lake-restic"
+  else
+    echo "skipped: $LAKE_BACKUP_SSD_MOUNT not mounted (the ssd target)" >&2
+  fi
+}
+
+# $1 the password file, then each target repository. Returns 0 when the file
+# is ready to use, making it when no repository exists yet.
+backup_password_ready() {
+  local pass="$1" repo mode dir resolved
+  shift
+  resolved="$(realpath -m -- "$pass")"
+  case "$resolved/" in
+    "$(realpath -m -- "$ROOT")"/*)
+      echo "refusing: LAKE_BACKUP_PASSWORD_FILE=$pass is under ROOT ($ROOT);" \
+           "destroy would delete the key with the lake it backs up" >&2
+      return 1
+      ;;
+    /data/*)
+      echo "refusing: LAKE_BACKUP_PASSWORD_FILE=$pass is under /data, the first" \
+           "repository's disk; losing /data would take the key with it" >&2
+      return 1
+      ;;
+  esac
+  dir="$(dirname -- "$resolved")"
+  if [ ! -d "$dir" ]; then
+    echo "refusing: $dir does not exist. Make it once, then run backup again:" \
+         "sudo install -d -o $(id -un) -g $(id -gn) -m 700 $dir" >&2
+    return 1
+  fi
+  if [ -e "$pass" ]; then
+    mode="$(stat -c %a -- "$pass")"
+    if [ "$mode" != "600" ]; then
+      echo "refusing: $pass is mode $mode; the backup password must be 600" >&2
+      return 1
+    fi
+    if [ ! -s "$pass" ]; then
+      echo "refusing: $pass is empty" >&2
+      return 1
+    fi
+    return 0
+  fi
+  for repo in "$@"; do
+    if [ -e "$repo/config" ]; then
+      echo "refusing: $repo holds a restic repository, but its password file" \
+           "$pass is missing. Restore it from the operator's offline copy;" \
+           "a new password cannot open that repository." >&2
+      return 1
+    fi
+  done
+  # The value goes from /dev/urandom through a pipe into a file beside the
+  # target, then is renamed into place: never an argv, never printed.
+  if ! (umask 077 && head -c 32 /dev/urandom | base64 -w0 > "$pass.new") ||
+     ! mv -- "$pass.new" "$pass"; then
+    rm -f -- "$pass.new"
+    echo "backup failed at: making the password file $pass" >&2
+    return 1
+  fi
+  echo "made the backup password file $pass (0600). Keep an offline copy of it:" \
+       "every backup, the SSD's included, is unreadable without it."
+}
+
+# restic against repository $1 with the password file, the rest as arguments.
+backup_restic() {
+  local repo="$1"
+  shift
+  RESTIC_PASSWORD_FILE="$LAKE_BACKUP_PASSWORD_FILE" restic -r "$repo" "$@"
+}
+
+# $1 a target's name, $2 its repository. Initialises it on first use, then
+# takes the snapshot and applies the retention.
+backup_to_target() {
+  local name="$1" repo="$2" stage="$3"
+  if [ ! -e "$repo/config" ]; then
+    if [ -n "$(find "$repo" -mindepth 1 -print -quit 2>/dev/null)" ]; then
+      echo "backup failed at: $name: $repo is not empty and holds no restic" \
+           "repository; refusing to initialise over it" >&2
+      return 1
+    fi
+    backup_restic "$repo" init --quiet ||
+      { echo "backup failed at: $name: restic init $repo" >&2; return 1; }
+    echo "$name: initialised a restic repository at $repo"
+  fi
+  backup_restic "$repo" backup --quiet --host "$LAKE_BACKUP_HOST" \
+    --tag "$LAKE_BACKUP_TAG" -- "$stage" "$DATA_DIR" ||
+    { echo "backup failed at: $name: restic backup into $repo" >&2; return 1; }
+  backup_restic "$repo" forget --quiet --prune --host "$LAKE_BACKUP_HOST" \
+    --tag "$LAKE_BACKUP_TAG" --keep-daily "$LAKE_BACKUP_KEEP_DAILY" \
+    --keep-weekly "$LAKE_BACKUP_KEEP_WEEKLY" \
+    --keep-monthly "$LAKE_BACKUP_KEEP_MONTHLY" ||
+    { echo "backup failed at: $name: restic forget --prune in $repo" >&2; return 1; }
+  echo "$name: snapshot saved in $repo"
+}
+
+# Steps 1 and 2 into $1, the empty staging directory.
+backup_stage() {
+  local stage="$1" snaps newest
+  if ! docker exec lake-skeleton-catalog \
+       pg_dump -Fc -U ducklake -d lake_catalog_skeleton > "$stage/catalog.dump"; then
+    echo "backup failed at: catalog dump (pg_dump in lake-skeleton-catalog)" >&2
+    return 1
+  fi
+  if [ ! -s "$stage/catalog.dump" ]; then
+    echo "backup failed at: catalog dump (pg_dump wrote nothing)" >&2
+    return 1
+  fi
+  garage_cli meta snapshot >/dev/null ||
+    { echo "backup failed at: garage meta snapshot" >&2; return 1; }
+  snaps="$ROOT/garage/meta/snapshots"
+  newest="$(find "$snaps" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null |
+            LC_ALL=C sort | tail -n 1)"
+  if [ -z "$newest" ]; then
+    echo "backup failed at: garage meta snapshot (none in $snaps)" >&2
+    return 1
+  fi
+  cp -R -- "$snaps/$newest" "$stage/garage-meta" ||
+    { echo "backup failed at: copying $snaps/$newest" >&2; return 1; }
+  # Garage v2.3.0 writes one file, <snapshot>/db.lmdb, before the command
+  # returns, and names the directory to the second. Two snapshots in one
+  # second leave an empty directory (seen on a throwaway Garage, 2026-12-14).
+  # A metadata copy without the file would be a backup that cannot restore.
+  if [ ! -s "$stage/garage-meta/db.lmdb" ]; then
+    echo "backup failed at: garage meta snapshot ($snaps/$newest holds no db.lmdb)" >&2
+    return 1
+  fi
+}
+
+backup_lake() {
+  local lock name repo i failed=0 used=0
+  local -a repos=() names=()
+  # No trace of this verb (security c91076 condition 1), and every file it
+  # makes is this user's alone: the dump, the metadata copy, the password.
+  set +x
+  umask 077
+  LAKE_BACKUP_PASSWORD_FILE="${LAKE_BACKUP_PASSWORD_FILE:-/lake/lake-backup/lake-backup.pass}"
+  lock="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/lake-backup.lock"
+  exec 7>"$lock"
+  if ! flock -n 7; then
+    echo "refusing: $lock is held; another backup run is still going" >&2
+    return 1
+  fi
+  while read -r name repo; do
+    names+=("$name")
+    repos+=("$repo")
+  done < <(lake_backup_targets)
+  backup_password_ready "$LAKE_BACKUP_PASSWORD_FILE" "${repos[@]}" || return 1
+  # Global, for the traps: emptied on EXIT, INT and TERM (security c91076
+  # condition 5). _cleanup_kek_file keeps stage_real_kek's own EXIT trap.
+  backup_stage_dir="$ROOT/$LAKE_BACKUP_STAGE_NAME"
+  trap 'rm -rf -- "$backup_stage_dir"; _cleanup_kek_file' EXIT
+  trap 'rm -rf -- "$backup_stage_dir"; _cleanup_kek_file; exit 130' INT TERM
+  rm -rf -- "$backup_stage_dir"
+  mkdir -m 700 -- "$backup_stage_dir" ||
+    { echo "backup failed at: making $backup_stage_dir" >&2; return 1; }
+  backup_stage "$backup_stage_dir" || return 1
+  for i in "${!repos[@]}"; do
+    used=$((used + 1))
+    backup_to_target "${names[$i]}" "${repos[$i]}" "$backup_stage_dir" ||
+      failed=$((failed + 1))
+  done
+  rm -rf -- "$backup_stage_dir"
+  if [ "$failed" -gt 0 ]; then
+    echo "backup: FAILED in $failed of $used target(s)" >&2
+    return 1
+  fi
+  echo "backup: ok in $used target(s)"
+}
+
 # Structural, not per-verb (#10492): every verb below that can reach `compose`
 # with a real KEK loaded gets the tmpfs-file guard, so a future verb cannot
 # forget it the way `promote` and `verify-at-rest` did. `seed` is the one
@@ -2367,6 +2602,10 @@ case "${1:-}" in
     move_lake || exit 1
     ;;
 
+  backup)
+    backup_lake || exit 1
+    ;;
+
   move-layers)
     move_layers || exit 1
     ;;
@@ -2383,7 +2622,7 @@ case "${1:-}" in
     ;;
 
   *)
-    sed -n '3,36p' "${BASH_SOURCE[0]}"
+    sed -n '3,39p' "${BASH_SOURCE[0]}"
     exit 1
     ;;
 esac

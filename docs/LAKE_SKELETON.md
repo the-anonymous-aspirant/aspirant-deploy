@@ -262,6 +262,116 @@ scripts/lake-skeleton.sh move-layers                  # prints each step and the
 docker compose --profile explorer up -d explorer-api  # or explorer-decrypt-up if it decrypts
 ```
 
+## Backup (system_3 #14250)
+
+`scripts/lake-skeleton.sh backup` takes one restic snapshot of the whole lake.
+A cron runs it every night (system_3 #14252), and it can be run by hand at any
+time. One snapshot holds three things, taken in this order:
+
+1. **The catalog**: `pg_dump -Fc` of `lake_catalog_skeleton`, which holds the
+   wrapped keys and never the KEK.
+2. **Garage's metadata**: a `garage meta snapshot`, copied out of Garage's
+   own snapshot directory.
+3. **Garage's blocks**: `$LAKE_SKELETON_DATA_DIR`. A `high` object is only
+   ever ciphertext here.
+
+The catalog is dumped first and the blocks are read last. Lake objects are
+only added, so everything the dump names is in the metadata snapshot, and
+everything that snapshot names is on disk before restic reads the blocks. The
+dump and the metadata copy are staged in `$LAKE_SKELETON_ROOT/backup-stage`
+(0700, on `/lake`) and removed when the run ends. They have the same paths
+every night, so restic finds the previous snapshot and skips unchanged files.
+An unchanged lake adds a few KiB, and a new 400 kB block adds about 400 kB
+(`tests/lake_backup_unit.sh`).
+
+**Targets** (`lake_backup_targets` in `scripts/lake-skeleton.sh`):
+
+| Target | Repository | When |
+|---|---|---|
+| `data` | `/data/aspirant/backups/lake` (`LAKE_BACKUP_DATA_REPO`) | always; a failed write fails the run |
+| `ssd` | `<mount>/lake-restic`, mount `/mnt/lake-backup` (`LAKE_BACKUP_SSD_MOUNT`) | only while `findmnt` shows a filesystem mounted exactly there; otherwise the run prints `skipped: /mnt/lake-backup not mounted` |
+
+To add the SSD, mount it at `/mnt/lake-backup` (or set
+`LAKE_BACKUP_SSD_MOUNT`) and give this user write access to it. The next run creates
+its repository. No code changes. Every target is tried, even after one fails,
+and the run fails if any did.
+
+**Retention**: 14 daily, 8 weekly and 12 monthly snapshots, by `restic forget
+--prune` after each backup. restic also keeps the oldest snapshot while a rule
+has buckets it cannot yet fill, so a young repository keeps its first one.
+
+**The password.** restic always encrypts. The password is in
+`$LAKE_BACKUP_PASSWORD_FILE`, by default `/lake/lake-backup/lake-backup.pass`,
+mode 0600 (security c91076 and c91081 on system_3 #14250). The first run makes
+it from 32 random bytes, and it reaches restic only as `RESTIC_PASSWORD_FILE`,
+a path. It is never in an argv, an environment value or the output. It lives
+outside `$LAKE_SKELETON_ROOT`, so `destroy` never deletes the key along with
+the lake it backs up. It is also off `/data`, so losing `/data` does not take
+the key with the first repository. A `LAKE_BACKUP_PASSWORD_FILE` under either
+is refused. If a repository already exists, a missing password file is
+refused, not remade, because a new password cannot open the old repository.
+
+**The operator's two steps, once, before the first backup:**
+
+1. Make the password's directory. `backup` stops and prints this command
+   while the directory is missing, and never falls back to another place:
+
+   ```bash
+   sudo install -d -o aspirant -g aspirant -m 700 /lake/lake-backup
+   ```
+
+2. After the first backup, take the offline copy. Read the file once, from
+   your own machine, and keep what it prints off the cell:
+
+   ```bash
+   ssh <cell> cat /lake/lake-backup/lake-backup.pass
+   ```
+
+   Never print it inside tmux on the cell: the fleet's agents read pane
+   scrollback with `tmux capture-pane`.
+
+   Keep it apart from the KEK, and never on the SSD or inside a repository.
+   Until this copy exists, no snapshot can be recovered once the cell is lost.
+
+**Reading a backup**, from the cell:
+
+```bash
+export RESTIC_PASSWORD_FILE=/lake/lake-backup/lake-backup.pass
+restic -r /data/aspirant/backups/lake snapshots
+restic -r /data/aspirant/backups/lake restore latest --target /scratch/restore-check
+```
+
+A restore needs two things that are not on the cell's disks: this password,
+to open the snapshot, and the KEK, to read a `high` object in it. The monthly
+restore test (system_3 #14251) restores the newest snapshot into a throwaway
+Garage and Postgres and compares it with the live lake.
+
+**What a snapshot does not hold.** From Garage's metadata directory it holds
+only the `garage meta snapshot` copy, one `db.lmdb` file (checked on a
+throwaway Garage v2.3.0 from the pinned image, 2026-12-14). It does not hold
+Garage's `node_key`, `cluster_layout`, `data_layout` or `peer_list`, nor
+`config/garage.toml`, nor `lake-skeleton.env` with the S3 keys and catalog
+passwords. On a rebuilt cell, `up` makes all of these again: new credentials
+(then `explorer-env sync`), a new node key and a new layout. Whether a restored
+`db.lmdb` serves its objects under a new node and layout is for #14251's
+restore test to establish. Until it does, restoring Garage's metadata onto a
+rebuilt cell is unproven.
+
+**Why restic.** It was compared with two other ways of keeping nightly copies:
+
+- *borg* also deduplicates and encrypts. It is not installed on the cell
+  (`command -v borg` finds nothing), and borg 2 repositories cannot be read
+  by borg 1, so a copy read years from now depends on the borg major version
+  at hand.
+- *rsync into hard-linked daily directories* needs nothing new, but it stores
+  a changed file again in full and does not encrypt, so the SSD would need
+  LUKS of its own before it could leave the box.
+
+restic 0.16.4 is already installed on the cell from Ubuntu's archive
+(`dpkg -l restic`: `0.16.4-2ubuntu0.24.04.3`). It deduplicates by content
+chunk and encrypts every repository, so the SSD is safe to carry off the box.
+Its repository is plain files, so one format serves `/data` and the SSD.
+
 ## Operating it
 
 Run from a checkout on the cell (`~/aspirant-deploy` post-merge):
@@ -277,6 +387,7 @@ scripts/lake-skeleton.sh status   # containers, published ports, disk use
 scripts/lake-skeleton.sh down     # stop, keep data
 scripts/lake-skeleton.sh destroy  # stop and delete every byte it owns; refuses real data (see Teardown)
 scripts/lake-skeleton.sh move     # by hand, in a stop window: move to the split placement (see Where it lives)
+scripts/lake-skeleton.sh backup   # one restic snapshot of the lake in every target (see Backup)
 ```
 
 `up` is idempotent: it generates `garage.toml` and the credentials env-file only
@@ -1163,9 +1274,9 @@ and a fake `sudo` that cannot delete outside its own temp directory.
 
 ## What this is not
 
-- **Not the real lake.** No connector points at it, no real source writes to it,
-  and nothing it holds is backed up — by design (§6 backups protect data that
-  exists; fixtures are regenerable).
+- **No longer disposable.** Since 2026-10-30 it holds the operator's real
+  records (system_3 #11565). It is backed up every night (see Backup), and
+  `destroy` refuses a skeleton that may hold real data (see Teardown).
 - **Not a persistence guarantee.** Treat every `up` as potentially starting from
   nothing. If a fixture matters enough to preserve, it belongs in the repo as
   seed code, not in the skeleton's storage.
