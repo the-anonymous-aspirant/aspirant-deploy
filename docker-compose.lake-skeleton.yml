@@ -281,8 +281,15 @@ services:
       - ./scripts/lake:/work/lake:ro
       # The duckdb extensions, from the host cache, as for `duckdb` (#5366).
       - ${LAKE_DUCKDB_EXT_DIR:-${HOME}/.duckdb/extensions}:/root/.duckdb/extensions:ro
-    networks:
-      - lake
+    # In garage's network namespace, not a port of its own on the `lake`
+    # bridge (system_3 #14289). Cron starts this service every 5 minutes, and
+    # each container that joined the bridge added and then removed a veth.
+    # Every Chromium on the host takes that as a network change and aborts
+    # its requests in flight (net::ERR_NETWORK_CHANGED), which failed the
+    # fleet's browser tests on each firing. Here the run gets no interface:
+    # it uses garage's, so `garage` and `catalog` resolve and connect as they
+    # did, and nothing is reachable that garage could not already reach.
+    network_mode: service:garage
 
   # The staging lister (system_3 #11615; security c71659 on #11611, c71693 on
   # #11615). Same image as `duckdb`, but its own service so it holds ONLY its
