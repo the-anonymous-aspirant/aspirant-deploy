@@ -12,6 +12,10 @@ node_modules/
 .idea/
 docker-compose.override.yml
 
+# `s3 pr preflight` writes .logs/preflight-<ts>.log into the repo it runs in.
+# The other aspirant repos already ignore it (system_3 #14570).
+.logs/
+
 # Sanctioned maintenance-mode marker honoured by scripts/auto-pull.sh (task
 # #2279). Checkout-root runtime state whose whole purpose is to be host-local —
 # a freeze window opened on the cell must not travel to another box through a
