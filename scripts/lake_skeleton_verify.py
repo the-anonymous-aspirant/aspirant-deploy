@@ -289,7 +289,7 @@ else:
         # sensitivity_source (#4270): structural vocabulary, not prose. Taken
         # from the contract module so adding a source there cannot silently
         # start failing this guardrail.
-        catalog.SOURCE_DECLARED, catalog.SOURCE_DEFAULTED,
+        catalog.SOURCE_DECLARED, catalog.SOURCE_DEFAULTED, catalog.SOURCE_INHERITED,
     }
     report(skeleton_content.self_labelling(con, FIXTURE_ID, EXPECTED, MARKERS, ALLOWED_ENUMS))
 
