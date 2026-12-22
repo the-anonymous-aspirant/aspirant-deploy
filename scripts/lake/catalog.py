@@ -107,6 +107,38 @@ def resolve_sensitivity(declared):
     return SENSITIVITY_HIGH, f"{SOURCE_UNRECOGNISED}:{normalised}"
 
 
+# A derived blob raised to its parent's sensitivity (see below).
+SOURCE_INHERITED = "inherited"
+
+
+def resolve_derived_sensitivity(declared, parent_sensitivity):
+    """Resolve a DERIVED blob's sensitivity: never lower than its parent's.
+
+    A derived blob (a thumbnail, today) is cut from its parent's bytes, so it
+    carries the parent's content however it was declared. It is the higher of:
+
+        its own declaration, through resolve_sensitivity (so it fails closed
+        the same way), and
+        the parent's resolved sensitivity.
+
+    When the parent raises it, the source is 'inherited', so an audit can tell
+    a derived row that was raised from one that was declared high:
+
+        resolve_derived_sensitivity("normal", "high")   -> ("high",   "inherited")
+        resolve_derived_sensitivity("high",   "normal") -> ("high",   "declared")
+        resolve_derived_sensitivity("normal", "normal") -> ("normal", "declared")
+
+    `parent_sensitivity` is the parent's *resolved* value. Anything other than
+    'normal' counts as high, so a parent row this module cannot read never
+    lowers its child.
+    """
+    sensitivity, source = resolve_sensitivity(declared)
+    parent_is_normal = str(parent_sensitivity).strip().lower() == SENSITIVITY_NORMAL
+    if sensitivity == SENSITIVITY_NORMAL and not parent_is_normal:
+        return SENSITIVITY_HIGH, SOURCE_INHERITED
+    return sensitivity, source
+
+
 # --------------------------------------------------------------------------
 # Table DDL — one definition, shared by every writer.
 # --------------------------------------------------------------------------
@@ -351,6 +383,21 @@ def _self_test():
     junk = [None, "", " ", "norml", "HIGH-ish", "0", "false", "public", "n/a", "unknown"]
     check("no unrecognised value resolves to normal",
           all(resolve_sensitivity(v)[0] == SENSITIVITY_HIGH for v in junk))
+
+    # --- a derived blob is never lower than its parent ------------------------
+    check("a normal derived blob of a high parent is high, and says it inherited",
+          resolve_derived_sensitivity("normal", "high") == (SENSITIVITY_HIGH, SOURCE_INHERITED))
+    check("a high derived blob of a normal parent stays high, as declared",
+          resolve_derived_sensitivity("high", "normal") == (SENSITIVITY_HIGH, SOURCE_DECLARED))
+    check("a normal derived blob of a normal parent stays normal",
+          resolve_derived_sensitivity("normal", "normal") == (SENSITIVITY_NORMAL, SOURCE_DECLARED))
+    check("a high derived blob of a high parent keeps its own source",
+          resolve_derived_sensitivity("high", "high") == (SENSITIVITY_HIGH, SOURCE_DECLARED))
+    check("an undeclared derived blob still fails closed on its own",
+          resolve_derived_sensitivity(None, "normal") == (SENSITIVITY_HIGH, SOURCE_DEFAULTED))
+    check("a parent value this module cannot read never lowers its child",
+          all(resolve_derived_sensitivity("normal", p)[0] == SENSITIVITY_HIGH
+              for p in junk + ["defaulted"]))
 
     # --- the DDL and field lists agree ------------------------------------
     def ddl_names(ddl):

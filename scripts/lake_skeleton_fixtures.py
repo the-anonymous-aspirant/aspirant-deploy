@@ -207,7 +207,7 @@ def put_blob(payload, stored_body=None):
 BLOBS = []
 
 
-def blob(kind, source_path, mime, payload, sensitivity=None):
+def blob(kind, source_path, mime, payload, sensitivity=None, parent=None):
     # The declared sensitivity goes through the intake contract rather than
     # straight into the row (#4270): the fixtures are the contract's first
     # caller, so the synthetic seed proves the fail-closed rule on every run
@@ -215,7 +215,16 @@ def blob(kind, source_path, mime, payload, sensitivity=None):
     # now None, not "normal" — under the contract an undeclared blob resolves
     # to high and gets encrypted, so the fixtures below declare "normal"
     # explicitly wherever they mean it.
-    sensitivity, sensitivity_source = catalog.resolve_sensitivity(sensitivity)
+    #
+    # A derived blob names its parent's digest (`parent=`), and the contract
+    # makes it no lower than that parent (system_3 #14438).
+    if parent is None:
+        sensitivity, sensitivity_source = catalog.resolve_sensitivity(sensitivity)
+    else:
+        parent_row = next(b for b in BLOBS if b["sha256"] == parent)
+        sensitivity, sensitivity_source = catalog.resolve_derived_sensitivity(
+            sensitivity, parent_row["sensitivity"]
+        )
 
     # §9 layer 2: a sensitivity=high blob is envelope-encrypted before it reaches
     # Garage; its wrapped DEK rides in the inventory row (base64). Normal blobs
@@ -274,6 +283,7 @@ img_thumb = blob(
     "image/png",
     make_png(16, 12, (0, 128, 128)),
     sensitivity="normal",
+    parent=img_full,
 )
 img2_full = blob(
     "image", "/synthetic/photos/fake-photo-amber.png", "image/png", make_png(64, 48, (200, 140, 0)),
@@ -285,6 +295,7 @@ img2_thumb = blob(
     "image/png",
     make_png(16, 12, (200, 140, 0)),
     sensitivity="normal",
+    parent=img2_full,
 )
 
 # Audio: a valid-enough WAV header plus silence — the explorer needs a row and a
