@@ -36,6 +36,10 @@
 #   lake-skeleton.sh move-layers
 #                              move the lake into one bucket per layer, by
 #                              hand in a stop window (#12991-A2)
+#   lake-skeleton.sh restore-rows DATASET VERSION
+#                              put a dataset's catalog rows and raw files back
+#                              from catalog snapshot VERSION, after move-layers
+#                              (system_3 #12526)
 #   lake-skeleton.sh backup    one restic snapshot of the catalog, Garage's
 #                              metadata and its blocks, in every backup
 #                              target (system_3 #14250; nightly by cron)
@@ -1654,7 +1658,7 @@ old_buckets_revoke() {
       echo "refusing: a key still holds a grant on the old bucket $b:" >&2
       printf '  %s\n' "$left" >&2
       echo "Deny it with 'garage bucket deny --read --write --owner $b --key <key>'," \
-           "then run move-layers again." >&2
+           "then run ${OLD_BUCKETS_RERUN:-move-layers} again." >&2
       return 1
     fi
     echo "old bucket $b: no key holds a grant on it"
@@ -1783,6 +1787,136 @@ move_layers() {
 # `up`, then `verify`, each as its own run of this script, on the moved lake.
 move_layers_start() {
   bash "${BASH_SOURCE[0]}" up && bash "${BASH_SOURCE[0]}" verify
+}
+
+# --- restore-rows (system_3 #12526) ------------------------------------------
+#
+# Puts a dataset's catalog rows back from an older catalog snapshot, with
+# their raw files, after the layer move. Written for DS-2026-0001: a fixture
+# reseed on 2026-11-02 dropped its six rows (#10513), and move-layers then
+# moved only what live rows name, so its six files stayed in the old bucket,
+# which no key may read since old_buckets_revoke. Run by hand:
+#   lake-skeleton.sh restore-rows DS-2026-0001 10
+# In order:
+#   1. refuses unless the arguments have their shapes, the env file names the
+#      layer buckets, and move-layers' record names the old bucket;
+#   2. takes the promotion lock, starts Garage and the catalog, and refuses
+#      while a lake writer runs;
+#   3. grants the lake key READ on the old bucket, and from that moment an
+#      EXIT trap takes it back, so a failure or Ctrl-C does not leave it;
+#   4. runs scripts/lake/restore_rows.py in the client (plan, copy, check,
+#      one catalog transaction; see its docstring), which needs no key;
+#   5. takes the grant back with old_buckets_revoke, which proves no key
+#      holds one, then says to run verify-at-rest.
+# Nothing is deleted. Each step is safe to run again.
+RESTORE_RUN_DIR="restore-rows"
+
+restore_rows_revoke() {
+  [ -n "${restore_granted_bucket:-}" ] || return 0
+  if OLD_BUCKETS_RERUN="restore-rows" old_buckets_revoke "$restore_granted_bucket"; then
+    restore_granted_bucket=""
+    return 0
+  fi
+  echo "WARNING: the lake key may still read the old bucket $restore_granted_bucket;" \
+       "deny it by hand with 'garage bucket deny --read --write --owner" \
+       "$restore_granted_bucket --key $KEY_NAME'" >&2
+  return 1
+}
+
+restore_rows() {
+  local dataset="${1:-}" version="${2:-}" moved="$ROOT/$LAYERS_RUN_DIR/moved-from.env"
+  local old_bucket lock running rc b run_dir
+
+  # 1. Refusals. Nothing is started, granted or written before these pass.
+  if ! [[ "$dataset" =~ ^DS-[0-9]{4}-[0-9]{4}$ ]] || ! [[ "$version" =~ ^[1-9][0-9]*$ ]]; then
+    echo "usage: lake-skeleton.sh restore-rows DATASET VERSION   (e.g. DS-2026-0001 10)" >&2
+    return 1
+  fi
+  if [ ! -f "$ENV_FILE" ]; then
+    echo "refusing: $ENV_FILE does not exist; there is no lake to restore into" >&2
+    return 1
+  fi
+  if [ -z "$(env_file_value "$ENV_FILE" LAKE_S3_RAW_BUCKET)" ]; then
+    echo "refusing: $ENV_FILE names no raw bucket; this verb restores into the layer" \
+         "layout only, after move-layers" >&2
+    return 1
+  fi
+  if [ ! -f "$moved" ]; then
+    echo "refusing: $moved does not exist, so the old bucket is not known;" \
+         "this verb is for a lake that move-layers has moved" >&2
+    return 1
+  fi
+  old_bucket="$(env_file_value "$moved" MOVE_OLD_BUCKET)"
+  if [ -z "$old_bucket" ]; then
+    echo "refusing: $moved names no MOVE_OLD_BUCKET" >&2
+    return 1
+  fi
+  for b in "$LANDING_BUCKET" "${LAYER_BUCKETS[@]}"; do
+    if [ "$b" = "$old_bucket" ]; then
+      echo "refusing: the old bucket '$old_bucket' is also named for a layer" >&2
+      return 1
+    fi
+  done
+
+  # 2. The promotion lock, as `promote` and `move-layers` take it; then the
+  # stack; then no writer may run.
+  lock="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/lake-promote.lock"
+  exec 9>"$lock"
+  if ! flock -w 600 9; then
+    echo "refusing: $lock has been held for 10 minutes; a promotion run is still going" >&2
+    return 1
+  fi
+  if ! { compose up -d garage catalog && wait_healthy catalog && wait_healthy garage &&
+         bootstrap_garage; }; then
+    echo "refusing: the stack did not start, or the buckets and grants could not be made;" \
+         "nothing was granted or copied" >&2
+    return 1
+  fi
+  rc=0
+  running="$(lake_writers_running)" || rc=$?
+  if [ "$rc" != "0" ] || [ -n "$running" ]; then
+    if [ "$rc" != "0" ]; then
+      echo "refusing: cannot list the running containers; nothing was granted or copied" >&2
+    else
+      echo "refusing: these lake writers run: $running. Stop them, then run restore-rows" \
+           "again; nothing was granted or copied" >&2
+    fi
+    return 1
+  fi
+
+  # 3. The grant, for this run only. The trap is set before the grant, so
+  # even a grant that half-applied is taken back.
+  run_dir="$ROOT/$RESTORE_RUN_DIR/$dataset-v$version"
+  mkdir -p -- "$run_dir" || { echo "refusing: cannot make $run_dir" >&2; return 1; }
+  restore_granted_bucket="$old_bucket"
+  trap 'restore_rows_revoke; _cleanup_kek_file' EXIT
+  trap 'restore_rows_revoke; _cleanup_kek_file; exit 130' INT TERM
+  if ! garage_cli bucket allow --read "$old_bucket" --key "$KEY_NAME" >/dev/null; then
+    echo "refusing: cannot grant $KEY_NAME read on $old_bucket; nothing was copied" >&2
+    restore_rows_revoke
+    return 1
+  fi
+  echo "granted: $KEY_NAME may read the old bucket '$old_bucket' until this run ends"
+
+  # 4. The restore. Its output names every step and the row counts.
+  rc=0
+  compose --profile client run --rm \
+    -e RESTORE_OLD_BUCKET="$old_bucket" -v "$run_dir:/restore" \
+    duckdb /work/lake/restore_rows.py run --dataset "$dataset" --version "$version" \
+      --run-dir /restore || rc=$?
+
+  # 5. The grant back, proven gone, whatever the restore did.
+  if ! restore_rows_revoke; then
+    return 1
+  fi
+  trap '_cleanup_kek_file' EXIT
+  trap '_cleanup_kek_file; exit 130' INT TERM
+  if [ "$rc" != "0" ]; then
+    echo "the restore stopped (exit $rc); its output says what is unchanged." \
+         "Run restore-rows again to resume." >&2
+    return 1
+  fi
+  echo "next: 'lake-skeleton.sh verify-at-rest'"
 }
 
 # Test-mode escape hatch: source this file with ASPIRANT_LAKE_SKELETON_LIB=1 to
@@ -2610,6 +2744,10 @@ case "${1:-}" in
     move_layers || exit 1
     ;;
 
+  restore-rows)
+    restore_rows "${@:2}" || exit 1
+    ;;
+
   destroy)
     # The guard runs before anything is stopped: a refusal changes nothing.
     destroy_root="$(destroy_check)" || exit 1
@@ -2622,7 +2760,7 @@ case "${1:-}" in
     ;;
 
   *)
-    sed -n '3,39p' "${BASH_SOURCE[0]}"
+    sed -n '3,45p' "${BASH_SOURCE[0]}"
     exit 1
     ;;
 esac
