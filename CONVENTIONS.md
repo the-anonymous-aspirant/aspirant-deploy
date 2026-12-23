@@ -607,6 +607,18 @@ docker run --rm -v "$PWD:/src:ro" -w /src/server \
 
   If that file is missing, recreate it from these lines. The tag names the Go version; bump both together.
 
+**aspirant-client: the WebKit half is yours to run.** The client's Playwright config has two projects, `chromium` (Desktop Chrome) and `mobile-safari` (iPhone 13, WebKit). A client PR's verify (`s3 pr verify-aspirant`) runs `chromium` only. WebKit is covered on `main` by a nightly run of the whole `mobile-safari` project (system_3 #11329), and a red there shows on system_3's Health page, not on your PR. So a WebKit break in your PR is caught a day late, by whoever merged after you, unless you catch it first (system_3 #11078):
+
+- **Run the specs you touched on `mobile-safari` before you open the PR,** and say so in the PR body's test plan, with the spec files and the result: for example `mobile-safari: tests/e2e/expenses.spec.ts, 14 passed`. "Touched" means every spec file the PR adds or edits, plus every spec that drives a route or component the PR changes. From a client worktree whose `aspirant-design-system` sibling is built:
+
+  ```bash
+  nice -n 10 npx playwright test --project=mobile-safari tests/e2e/<spec>.spec.ts [more specs]
+  ```
+
+- **Add the `verify-webkit` label when the change is layout- or engine-sensitive,** before verify runs. Verify then runs both projects, and the merge needs both green. Add it for any change to layout CSS (flex, grid, `position: sticky` or `fixed`, `overflow`, viewport units, safe-area insets, breakpoints), scrolling, focus and keyboard handling, touch or pointer events, form controls (date and file inputs, `<select>`, `contenteditable`), media and camera, clipboard, `Intl` or date parsing, storage (IndexedDB, `localStorage`), or a dependency or Vite upgrade. These are where WebKit and Chromium differ. If you are unsure, add it: an extra WebKit run costs minutes, and a missed one costs a red `main`.
+
+A PR that has neither the test-plan line nor the label is not ready for review.
+
 ### Test Dependencies
 
 Add test dependencies to `requirements.txt` under a comment block:
