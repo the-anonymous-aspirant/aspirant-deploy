@@ -64,6 +64,15 @@ else
   fail "the key's grant block does not name its residual"
 fi
 
+# The probe object sits outside the upload layout (<source>/<yyyy>/<mm>/<dd>/,
+# and landing's uploads/ prefix), as the Gmail holder's does (c95659).
+probe_key="$(python3 -c "import sys; sys.path.insert(0, 'scripts'); import lake_gmail_ingest_grants as g; print(g.PROMOTER.probe_key)")"
+case "$probe_key" in
+  .*/*|uploads/*|'') fail "the promoter's probe key is inside the layout" "$probe_key" ;;
+  .*) pass "the promoter's probe key ($probe_key) is outside the upload layout" ;;
+  *) fail "the promoter's probe key is not a top-level dot name" "$probe_key" ;;
+esac
+
 rls_fn="$(sed -n '/^append_role_rls_sql() {/,/^}/p' "$SKEL")"
 app_fn="$(sed -n '/^bootstrap_append_role() {/,/^}/p' "$SKEL")"
 gml_fn="$(sed -n '/^gmail_ingest_rls_sql() {/,/^}/p; /^bootstrap_gmail_ingest_role() {/,/^}/p' "$SKEL")"
@@ -481,6 +490,14 @@ restore_rls() { { echo "SET client_min_messages TO warning;"; append_role_rls_sq
 widen "read on raw" "Keyed promoter key CANNOT read raw (get)" \
   'garage_cli bucket allow --read "$RAW_BUCKET" --key "$pr_key" >/dev/null' \
   'garage_cli bucket deny --read "$RAW_BUCKET" --key "$pr_key" >/dev/null'
+# Raw's positive control is an allowed PUT (security c95659): with write on
+# raw taken away, it goes red, and so does the asserted delete of its probe.
+widen "write on raw revoked" "Keyed promoter key can write raw" \
+  'garage_cli bucket deny --write "$RAW_BUCKET" --key "$pr_key" >/dev/null' \
+  'garage_cli bucket allow --write "$RAW_BUCKET" --key "$pr_key" >/dev/null'
+widen "write on raw revoked" "Keyed promoter key deletes its probe from raw" \
+  'garage_cli bucket deny --write "$RAW_BUCKET" --key "$pr_key" >/dev/null' \
+  'garage_cli bucket allow --write "$RAW_BUCKET" --key "$pr_key" >/dev/null'
 widen "write on curated" "Keyed promoter key CANNOT write curated" \
   'garage_cli bucket allow --write "$CURATED_BUCKET" --key "$pr_key" >/dev/null' \
   'garage_cli bucket deny --write "$CURATED_BUCKET" --key "$pr_key" >/dev/null'

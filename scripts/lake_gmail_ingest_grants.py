@@ -176,8 +176,9 @@ def _s3_ok(fn) -> tuple[bool, str]:
 def prove_key_bounds(s3, buckets: dict, spec: AppendRole = GMAIL) -> list[tuple[str, bool, str]]:
     """The key's bounds, as the key itself. `buckets` maps each layer name to
     its bucket (layout.buckets_from_env). Each object it writes is the probe
-    key, deleted at once: write covers delete in Garage, so the probe it wrote
-    is its to remove."""
+    key, outside the upload layout (`<source>/<yyyy>/<mm>/<dd>/`), deleted at
+    once, and the delete is itself a probe: write covers delete in Garage, so
+    the probe it wrote is its to remove."""
     results = []
     who = f"{spec.label} key"
     for layer, mode in spec.key_layers:
@@ -189,13 +190,19 @@ def prove_key_bounds(s3, buckets: dict, spec: AppendRole = GMAIL) -> list[tuple[
             results.append((f"{who} CANNOT read {layer} (get)", ok, detail))
             ok, detail = _s3_refused(lambda: s3.list_objects_v2(Bucket=bucket, MaxKeys=1))
             results.append((f"{who} CANNOT read {layer} (list)", ok, detail))
-            _s3_ok(lambda: s3.delete_object(Bucket=bucket, Key=spec.probe_key))
+            # Asserted, not discarded (security c95659 on #12389): a verify
+            # against the live lake must not leave its probe behind unnoticed.
+            ok, detail = _s3_ok(lambda: s3.delete_object(Bucket=bucket, Key=spec.probe_key))
+            results.append((f"{who} deletes its probe from {layer}", ok, detail))
         elif mode == "rw":
             ok, detail = _s3_ok(lambda: s3.put_object(Bucket=bucket, Key=spec.probe_key, Body=b"x"))
             results.append((f"{who} can write {layer}", ok, detail))
             ok, detail = _s3_ok(lambda: s3.get_object(Bucket=bucket, Key=spec.probe_key)["Body"].read())
             results.append((f"{who} can read {layer}", ok, detail))
-            _s3_ok(lambda: s3.delete_object(Bucket=bucket, Key=spec.probe_key))
+            # Asserted, not discarded (security c95659 on #12389): a verify
+            # against the live lake must not leave its probe behind unnoticed.
+            ok, detail = _s3_ok(lambda: s3.delete_object(Bucket=bucket, Key=spec.probe_key))
+            results.append((f"{who} deletes its probe from {layer}", ok, detail))
         else:
             ok, detail = _s3_refused(lambda: s3.list_objects_v2(Bucket=bucket, MaxKeys=1))
             results.append((f"{who} CANNOT read {layer} (list)", ok, detail))
