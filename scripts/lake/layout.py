@@ -201,14 +201,22 @@ def layer_schema_paths(con, catalog: str = "lake") -> dict[str, tuple[str, bool]
 
 
 def _main(argv=None) -> int:
-    """`layout.py ensure-schemas`: run by `lake-skeleton.sh up` in the duckdb client."""
+    """`layout.py ensure-schemas` / `ensure-tables`: run by `lake-skeleton.sh up`
+    in the duckdb client, as the catalog's owner.
+
+    `ensure-tables` (system_3 #14736) makes the lake's two contract tables,
+    `asset_inventory` and `ingest_runs`, and adds any column a contract has
+    gained at their tail (`DuckDBCatalogStore.ensure_tables`). The append-only
+    roles (the Gmail holder's, the keyed promoter's) cannot create or alter a
+    table, so the owner does it here, before their first run, rather than
+    whichever runner happens to come first."""
     import argparse
     import os
     import sys
 
-    parser = argparse.ArgumentParser(description="Lake layout helpers (system_3 #12991).")
-    parser.add_argument("command", choices=["ensure-schemas"])
-    parser.parse_args(argv)
+    parser = argparse.ArgumentParser(description="Lake layout helpers (system_3 #12991, #14736).")
+    parser.add_argument("command", choices=["ensure-schemas", "ensure-tables"])
+    command = parser.parse_args(argv).command
     try:
         buckets = buckets_from_env(os.environ)
     except LegacyLayoutError as exc:
@@ -234,6 +242,18 @@ def _main(argv=None) -> int:
         f"ATTACH 'ducklake:postgres:{os.environ['LAKE_CATALOG_DSN']}' AS lake "
         f"(DATA_PATH '{data_path(buckets['staging'])}', DATA_INLINING_ROW_LIMIT 0)"
     )
+    if command == "ensure-tables":
+        # lake_ingest.py sits one directory up from this file, on the host
+        # (scripts/) and in the duckdb client (/work) alike.
+        from pathlib import Path
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        import lake_ingest
+
+        con.execute("USE lake")
+        lake_ingest.DuckDBCatalogStore(con).ensure_tables()
+        print("contract tables in place: asset_inventory, ingest_runs")
+        return 0
     try:
         changed = ensure_layer_schemas(con, buckets)
     except SchemaPathError as exc:

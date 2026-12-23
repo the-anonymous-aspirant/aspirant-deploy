@@ -153,6 +153,12 @@ services:
       LAKE_S3_GMAIL_HOLDER_ACCESS_KEY: ${LAKE_S3_GMAIL_HOLDER_ACCESS_KEY:-}
       LAKE_S3_GMAIL_HOLDER_SECRET_KEY: ${LAKE_S3_GMAIL_HOLDER_SECRET_KEY:-}
       LAKE_CATALOG_GMAIL_INGEST_DSN: ${LAKE_CATALOG_GMAIL_INGEST_DSN:-}
+      # The keyed promoter's key and role (system_3 #14736), passed so that
+      # verify can prove their bounds, as above. Its own service (#14738)
+      # takes them; nothing else here uses them.
+      LAKE_S3_PROMOTER_ACCESS_KEY: ${LAKE_S3_PROMOTER_ACCESS_KEY:-}
+      LAKE_S3_PROMOTER_SECRET_KEY: ${LAKE_S3_PROMOTER_SECRET_KEY:-}
+      LAKE_CATALOG_PROMOTER_DSN: ${LAKE_CATALOG_PROMOTER_DSN:-}
       # The explorer drive's role, passed SO THAT verify can prove its bounds
       # by attempt (system_3 #14178; security C1.5). Nothing else here uses it.
       LAKE_CATALOG_DRIVE_DSN: ${LAKE_CATALOG_DRIVE_DSN:-}

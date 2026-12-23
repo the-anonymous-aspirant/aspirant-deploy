@@ -62,8 +62,14 @@ if [ -n "$skel_lake" ] && [ "$skel_lake" = "$py_lake" ]; then pass "the Gmail la
 skel_step="$(sed -n 's/^GMAIL_INGEST_FILE_ID_STEP=\([0-9]*\)$/\1/p' "$SKEL")"
 py_step="$(python3 -c "import sys; sys.path.insert(0, 'scripts'); import lake_gmail_ingest_grants as g; print(g.FILE_ID_STEP)")"
 if [ -n "$skel_step" ] && [ "$skel_step" = "$py_step" ]; then pass "the snapshot file-id bound agrees ($skel_step)"; else fail "the snapshot file-id bound differs" "$skel_step | $py_step"; fi
-rls_fn="$(sed -n '/^gmail_ingest_rls_sql() {/,/^}/p' "$SKEL")"
-if [ -n "$rls_fn" ] && sed -n '/^bootstrap_gmail_ingest_role() {/,/^}/p' "$SKEL" | grep -qx '\$(gmail_ingest_rls_sql)'; then
+# Since #14736 the role's SQL and bootstrap are the shared append-only ones
+# (append_role_rls_sql, bootstrap_append_role), called with the Gmail role and
+# the prefix gmail_ingest; tests/lake_promoter_grants_unit.sh pins that the
+# Gmail render is byte-identical to the one before.
+rls_fn="$(sed -n '/^append_role_rls_sql() {/,/^}/p; /^gmail_ingest_rls_sql() {/,/^}/p' "$SKEL")"
+if [ -n "$rls_fn" ] && sed -n '/^bootstrap_append_role() {/,/^}/p' "$SKEL" | grep -qx '\$(append_role_rls_sql "\$role" "\$prefix")' &&
+   sed -n '/^bootstrap_gmail_ingest_role() {/,/^}/p' "$SKEL" | grep -q 'bootstrap_append_role "\$CATALOG_GMAIL_INGEST_ROLE" gmail_ingest \\$' &&
+   printf '%s\n' "$rls_fn" | grep -q 'append_role_rls_sql "\$CATALOG_GMAIL_INGEST_ROLE" gmail_ingest$'; then
   pass "the role's bootstrap carries the row-level security"
 else
   fail "the role's bootstrap does not carry the row-level security"
@@ -74,32 +80,35 @@ else
   pass "row-level security is not FORCEd: the owner's writes are untouched"
 fi
 if printf '%s\n' "$rls_fn" | grep -q 'SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp$' &&
-   printf '%s\n' "$rls_fn" | grep -q 'REVOKE ALL ON FUNCTION public.gmail_ingest_tables() FROM PUBLIC;'; then
+   printf '%s\n' "$rls_fn" | grep -qF 'REVOKE ALL ON FUNCTION public.${prefix}_tables() FROM PUBLIC;'; then
   pass "the table function pins its search_path and is not executable by PUBLIC"
 else
   fail "the table function's search_path or EXECUTE grant is not as reviewed"
 fi
 
-fn="$(sed -n '/^bootstrap_gmail_ingest_role() {/,/^}/p' "$SKEL")"
+fn="$(sed -n '/^bootstrap_append_role() {/,/^}/p; /^bootstrap_gmail_ingest_role() {/,/^}/p' "$SKEL")"
 grants="$(printf '%s\n' "$fn" | grep -E '^GRANT ' | sort | tr '\n' '|')"
-want='GRANT CONNECT ON DATABASE lake_catalog_skeleton TO $CATALOG_GMAIL_INGEST_ROLE;|GRANT INSERT ON $inserts TO $CATALOG_GMAIL_INGEST_ROLE;|GRANT UPDATE ON $updates TO $CATALOG_GMAIL_INGEST_ROLE;|GRANT USAGE ON SCHEMA public TO $CATALOG_GMAIL_INGEST_ROLE;|'
+want='GRANT CONNECT ON DATABASE lake_catalog_skeleton TO $role;|GRANT INSERT ON $inserts TO $role;|GRANT UPDATE ON $updates TO $role;|GRANT USAGE ON SCHEMA public TO $role;|'
 if [ "$grants" = "$want" ]; then pass "grants: CONNECT, USAGE, INSERT and UPDATE on the named tables"; else fail "unexpected grants" "$grants"; fi
-if printf '%s\n' "$fn" | grep -q "EXECUTE format('GRANT SELECT ON public.%I TO \$CATALOG_GMAIL_INGEST_ROLE', t);" &&
+if printf '%s\n' "$fn" | grep -q "EXECUTE format('GRANT SELECT ON public.%I TO \$role', t);" &&
    printf '%s\n' "$fn" | grep -q "tablename LIKE 'ducklake\\\\_%'"; then
   pass "SELECT is granted on the ducklake_ tables only"
 else
   fail "the SELECT grant is not limited to the ducklake_ tables"
 fi
-if printf '%s\n' "$fn" | grep -q 'REVOKE ALL ON ALL TABLES IN SCHEMA public FROM \$CATALOG_GMAIL_INGEST_ROLE;'; then
+if printf '%s\n' "$fn" | grep -q 'REVOKE ALL ON ALL TABLES IN SCHEMA public FROM \$role;'; then
   pass "every other table privilege is revoked on each run"
 else
   fail "the bootstrap does not revoke the role's other table privileges"
 fi
 up_body="$(sed -n '/^  up)$/,/^    ;;$/p' "$SKEL")"
-if printf '%s\n' "$up_body" | grep -A3 'layout.py ensure-schemas$' | grep -q '^    bootstrap_gmail_ingest_role$'; then
-  pass "'up' runs the role's bootstrap right after ensure-schemas"
+# Since #14736 `up` makes the contract tables as the owner (ensure-tables)
+# right after ensure-schemas, and the role's bootstrap follows that.
+if printf '%s\n' "$up_body" | grep -A3 'layout.py ensure-schemas$' | grep -q 'layout.py ensure-tables$' &&
+   printf '%s\n' "$up_body" | grep -A3 'layout.py ensure-tables$' | grep -q '^    bootstrap_gmail_ingest_role$'; then
+  pass "'up' runs the role's bootstrap right after ensure-schemas and the owner's ensure-tables"
 else
-  fail "'up' does not run the role's bootstrap after ensure-schemas"
+  fail "'up' does not run the role's bootstrap after ensure-schemas and ensure-tables"
 fi
 
 gfn="$(sed -n '/^bootstrap_garage() {/,/^}/p' "$SKEL")"
@@ -200,7 +209,7 @@ chmod 600 "$ENV_FILE"
 LANDING_BUCKET=lake-landing RAW_BUCKET=lake-raw STAGING_LAYER_BUCKET=lake-staging
 INTERMEDIATE_BUCKET=lake-intermediate CURATED_BUCKET=lake-curated
 LAYER_BUCKETS=("$RAW_BUCKET" "$STAGING_LAYER_BUCKET" "$INTERMEDIATE_BUCKET" "$CURATED_BUCKET")
-eval "$(grep -E '^(KEY_NAME|RO_KEY_NAME|STAGING_KEY_NAME|LISTER_KEY_NAME|GMAIL_HOLDER_KEY_NAME|CATALOG_GMAIL_INGEST_ROLE|GMAIL_INGEST_INSERT_TABLES|GMAIL_INGEST_UPDATE_TABLES|GMAIL_INGEST_LAKE_TABLES|GMAIL_INGEST_RLS_TABLES|GMAIL_INGEST_FILE_ID_STEP)=' "$SKEL")"
+eval "$(grep -E '^(KEY_NAME|RO_KEY_NAME|STAGING_KEY_NAME|LISTER_KEY_NAME|GMAIL_HOLDER_KEY_NAME|PROMOTER_KEY_NAME|CATALOG_GMAIL_INGEST_ROLE|GMAIL_INGEST_INSERT_TABLES|GMAIL_INGEST_UPDATE_TABLES|GMAIL_INGEST_LAKE_TABLES|GMAIL_INGEST_RLS_TABLES|GMAIL_INGEST_FILE_ID_STEP)=' "$SKEL")"
 garage_cli() { docker exec -e GARAGE_CONFIG_FILE=/etc/garage/garage.toml "$run-garage" /garage "$@"; }
 catalog_psql() { docker exec -i "$run-pg" psql -v ON_ERROR_STOP=1 -U ducklake -d lake_catalog_skeleton "$@"; }
 env_set() { sed -i "/^$1=/d" "$ENV_FILE"; printf '%s=%s\n' "$1" "$2" >>"$ENV_FILE"; }

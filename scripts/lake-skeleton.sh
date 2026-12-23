@@ -157,6 +157,7 @@ CATALOG_GMAIL_LINKER_ROLE="gmail_linker"
 # alter or drop a lake table, and it owns nothing. The link keeps its own
 # gmail_linker role.
 GMAIL_HOLDER_KEY_NAME="lake-skeleton-gmail-holder"
+PROMOTER_KEY_NAME="lake-skeleton-promoter"
 CATALOG_GMAIL_INGEST_ROLE="gmail_ingest"
 
 # The explorer drive's catalog role (system_3 #14178, D1 of #14089; security
@@ -515,6 +516,11 @@ LAKE_S3_GMAIL_HOLDER_ACCESS_KEY=pending
 LAKE_S3_GMAIL_HOLDER_SECRET_KEY=pending
 LAKE_CATALOG_GMAIL_INGEST_PASSWORD=pending
 LAKE_CATALOG_GMAIL_INGEST_DSN=pending
+# The keyed promoter's key and catalog role (#14736).
+LAKE_S3_PROMOTER_ACCESS_KEY=pending
+LAKE_S3_PROMOTER_SECRET_KEY=pending
+LAKE_CATALOG_PROMOTER_PASSWORD=pending
+LAKE_CATALOG_PROMOTER_DSN=pending
 # The explorer drive's catalog role (#14178).
 LAKE_CATALOG_DRIVE_PASSWORD=pending
 LAKE_CATALOG_DRIVE_DSN=pending
@@ -624,6 +630,28 @@ bootstrap_garage() {
     garage_cli bucket deny --read --write "$b" --key "$GMAIL_HOLDER_KEY_NAME" >/dev/null 2>&1 || true
   done
 
+  # The keyed promoter (system_3 #14736, #12389-C3-1; c95642 on #12389): READ
+  # and WRITE on landing (it reads each `high` upload and deletes it once
+  # promoted), WRITE on raw and no read (the keyed path only PUTs there;
+  # the read-back is promote_normal's, which it never runs), READ and WRITE on
+  # the staging layer (DuckLake's DATA_PATH, where each catalog row it commits
+  # is also a parquet file), nothing on intermediate or curated.
+  # RESIDUAL, accepted by security in c95641 on #12389: write on the staging
+  # layer is also delete of EVERY `main` table's data files, not only the
+  # promoter's own, because Garage has no prefix ACL. It is still narrower
+  # than the runner's `lake-skeleton-rw`, which holds all five buckets. Write
+  # on landing and raw is delete there too (c76709 on #12234, item 5).
+  if ! garage_cli key info "$PROMOTER_KEY_NAME" >/dev/null 2>&1; then
+    garage_cli key create "$PROMOTER_KEY_NAME" >/dev/null
+  fi
+  garage_cli bucket allow --read --write "$LANDING_BUCKET" --key "$PROMOTER_KEY_NAME" >/dev/null
+  garage_cli bucket allow --write "$RAW_BUCKET" --key "$PROMOTER_KEY_NAME" >/dev/null
+  garage_cli bucket deny --read "$RAW_BUCKET" --key "$PROMOTER_KEY_NAME" >/dev/null 2>&1 || true
+  garage_cli bucket allow --read --write "$STAGING_LAYER_BUCKET" --key "$PROMOTER_KEY_NAME" >/dev/null
+  for b in "$INTERMEDIATE_BUCKET" "$CURATED_BUCKET"; do
+    garage_cli bucket deny --read --write "$b" --key "$PROMOTER_KEY_NAME" >/dev/null 2>&1 || true
+  done
+
   local key_id secret ro_key_id ro_secret
   key_id="$(garage_cli key info "$KEY_NAME" --show-secret | awk '/Key ID:/ {print $3}')"
   secret="$(garage_cli key info "$KEY_NAME" --show-secret | awk '/Secret key:/ {print $3}')"
@@ -656,6 +684,12 @@ bootstrap_garage() {
   gh_secret="$(garage_cli key info "$GMAIL_HOLDER_KEY_NAME" --show-secret | awk '/Secret key:/ {print $3}')"
   env_set LAKE_S3_GMAIL_HOLDER_ACCESS_KEY "$gh_key_id"
   env_set LAKE_S3_GMAIL_HOLDER_SECRET_KEY "$gh_secret"
+
+  local pr_key_id pr_secret
+  pr_key_id="$(garage_cli key info "$PROMOTER_KEY_NAME" --show-secret | awk '/Key ID:/ {print $3}')"
+  pr_secret="$(garage_cli key info "$PROMOTER_KEY_NAME" --show-secret | awk '/Secret key:/ {print $3}')"
+  env_set LAKE_S3_PROMOTER_ACCESS_KEY "$pr_key_id"
+  env_set LAKE_S3_PROMOTER_SECRET_KEY "$pr_secret"
 }
 
 # The five bucket names, apart from bootstrap_garage (system_3 #12991-A2).
@@ -917,37 +951,44 @@ GMAIL_INGEST_LAKE_TABLES="asset_inventory ingest_runs"
 GMAIL_INGEST_FILE_ID_STEP=10000
 GMAIL_INGEST_RLS_TABLES="ducklake_data_file ducklake_file_column_stats ducklake_table_stats ducklake_table_column_stats"
 
-# The SQL, printed for bootstrap_gmail_ingest_role's session. One
-# transaction, so no reader ever sees a table with RLS on and `read_all`
-# not yet re-made.
-gmail_ingest_rls_sql() {
+# An append-only role's row-level security, printed for its bootstrap's
+# session: `append_role_rls_sql <role> <prefix>`. One transaction, so no
+# reader ever sees a table with RLS on and `read_all` not yet re-made. The
+# prefix names the role's function (`<prefix>_tables()`) and its policies
+# (`<prefix>_insert`, `_update`, `_forward`, `_relative`), so two roles keep
+# separate ones: the Gmail holder's (#14169) and the keyed promoter's
+# (#14736). Both append to the same tables, GMAIL_INGEST_LAKE_TABLES, through
+# the same DuckDBCatalogStore, so the lists above are both roles'. Every
+# policy is `TO <role>`; `read_all` and the ENABLE are shared and idempotent.
+append_role_rls_sql() {
+  local role="$1" prefix="$2"
   local names="" t
   for t in $GMAIL_INGEST_LAKE_TABLES; do names="${names:+$names, }''$t''"; done
-  local role="$CATALOG_GMAIL_INGEST_ROLE" in_list="table_id IN (SELECT public.gmail_ingest_tables())"
+  local in_list="table_id IN (SELECT public.${prefix}_tables())"
   cat <<SQL
 BEGIN;
-CREATE OR REPLACE FUNCTION public.gmail_ingest_tables() RETURNS SETOF bigint
+CREATE OR REPLACE FUNCTION public.${prefix}_tables() RETURNS SETOF bigint
   LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp
   AS 'SELECT t.table_id FROM public.ducklake_table t
         JOIN public.ducklake_schema s ON s.schema_id = t.schema_id
        WHERE s.schema_name = ''main'' AND s.end_snapshot IS NULL
          AND t.end_snapshot IS NULL AND t.table_name IN ($names)';
-REVOKE ALL ON FUNCTION public.gmail_ingest_tables() FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.gmail_ingest_tables() TO $role;
+REVOKE ALL ON FUNCTION public.${prefix}_tables() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.${prefix}_tables() TO $role;
 SQL
   for t in $GMAIL_INGEST_RLS_TABLES; do
     cat <<SQL
 ALTER TABLE public.$t ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS read_all ON public.$t;
 CREATE POLICY read_all ON public.$t FOR SELECT USING (true);
-DROP POLICY IF EXISTS gmail_ingest_insert ON public.$t;
-CREATE POLICY gmail_ingest_insert ON public.$t FOR INSERT TO $role WITH CHECK ($in_list);
+DROP POLICY IF EXISTS ${prefix}_insert ON public.$t;
+CREATE POLICY ${prefix}_insert ON public.$t FOR INSERT TO $role WITH CHECK ($in_list);
 SQL
   done
   for t in $GMAIL_INGEST_UPDATE_TABLES; do
     cat <<SQL
-DROP POLICY IF EXISTS gmail_ingest_update ON public.$t;
-CREATE POLICY gmail_ingest_update ON public.$t FOR UPDATE TO $role USING ($in_list) WITH CHECK ($in_list);
+DROP POLICY IF EXISTS ${prefix}_update ON public.$t;
+CREATE POLICY ${prefix}_update ON public.$t FOR UPDATE TO $role USING ($in_list) WITH CHECK ($in_list);
 SQL
   done
   local latest="FROM public.ducklake_snapshot ORDER BY snapshot_id DESC LIMIT 1"
@@ -960,27 +1001,37 @@ SQL
 ALTER TABLE public.ducklake_snapshot ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS read_all ON public.ducklake_snapshot;
 CREATE POLICY read_all ON public.ducklake_snapshot FOR SELECT USING (true);
-DROP POLICY IF EXISTS gmail_ingest_insert ON public.ducklake_snapshot;
-CREATE POLICY gmail_ingest_insert ON public.ducklake_snapshot FOR INSERT TO $role WITH CHECK (true);
-DROP POLICY IF EXISTS gmail_ingest_forward ON public.ducklake_snapshot;
-CREATE POLICY gmail_ingest_forward ON public.ducklake_snapshot AS RESTRICTIVE FOR INSERT TO $role
+DROP POLICY IF EXISTS ${prefix}_insert ON public.ducklake_snapshot;
+CREATE POLICY ${prefix}_insert ON public.ducklake_snapshot FOR INSERT TO $role WITH CHECK (true);
+DROP POLICY IF EXISTS ${prefix}_forward ON public.ducklake_snapshot;
+CREATE POLICY ${prefix}_forward ON public.ducklake_snapshot AS RESTRICTIVE FOR INSERT TO $role
   WITH CHECK ($next);
-DROP POLICY IF EXISTS gmail_ingest_relative ON public.ducklake_data_file;
-CREATE POLICY gmail_ingest_relative ON public.ducklake_data_file AS RESTRICTIVE
+DROP POLICY IF EXISTS ${prefix}_relative ON public.ducklake_data_file;
+CREATE POLICY ${prefix}_relative ON public.ducklake_data_file AS RESTRICTIVE
   FOR INSERT TO $role WITH CHECK (path_is_relative);
 COMMIT;
 SQL
 }
 
-bootstrap_gmail_ingest_role() {
+gmail_ingest_rls_sql() {
+  append_role_rls_sql "$CATALOG_GMAIL_INGEST_ROLE" gmail_ingest
+}
+
+# An append-only catalog role: `bootstrap_append_role <role> <prefix>
+# <password var> <dsn var> <label> [extra SQL]`. The grants and the RLS above,
+# then any extra SQL (run after the REVOKE ALL, so its grants stand). The
+# password reaches psql on stdin, with the same no-log settings and redaction
+# as the blocks above.
+bootstrap_append_role() {
+  local role="$1" prefix="$2" pw_var="$3" dsn_var="$4" label="$5" extra="${6:-}"
   local pw
   # `|| true`, as in bootstrap_catalog_role: the cell's env file has no line
   # for this role before its first `up`, and without the guard `set -e` ends
   # `up` here with no message (system_3 #14194, as #12113 was).
-  pw="$({ grep '^LAKE_CATALOG_GMAIL_INGEST_PASSWORD=' "$ENV_FILE" 2>/dev/null || true; } | cut -d= -f2-)"
+  pw="$({ grep "^$pw_var=" "$ENV_FILE" 2>/dev/null || true; } | cut -d= -f2-)"
   if [ -z "$pw" ] || [ "$pw" = "pending" ]; then
     pw="$(openssl rand -hex 24)"
-    env_set LAKE_CATALOG_GMAIL_INGEST_PASSWORD "$pw"
+    env_set "$pw_var" "$pw"
   fi
   local inserts updates t
   inserts="" updates=""
@@ -994,38 +1045,77 @@ SET log_statement TO 'none';
 SET pg_stat_statements.track_utility TO off;
 DO \$\$
 BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '$CATALOG_GMAIL_INGEST_ROLE') THEN
-    CREATE ROLE $CATALOG_GMAIL_INGEST_ROLE LOGIN;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '$role') THEN
+    CREATE ROLE $role LOGIN;
   END IF;
 END
 \$\$;
-ALTER ROLE $CATALOG_GMAIL_INGEST_ROLE WITH PASSWORD '$pw';
-REVOKE ALL ON SCHEMA public FROM $CATALOG_GMAIL_INGEST_ROLE;
-REVOKE ALL ON ALL TABLES IN SCHEMA public FROM $CATALOG_GMAIL_INGEST_ROLE;
-GRANT CONNECT ON DATABASE lake_catalog_skeleton TO $CATALOG_GMAIL_INGEST_ROLE;
-GRANT USAGE ON SCHEMA public TO $CATALOG_GMAIL_INGEST_ROLE;
+ALTER ROLE $role WITH PASSWORD '$pw';
+REVOKE ALL ON SCHEMA public FROM $role;
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM $role;
+GRANT CONNECT ON DATABASE lake_catalog_skeleton TO $role;
+GRANT USAGE ON SCHEMA public TO $role;
 DO \$\$
 DECLARE t text;
 BEGIN
   FOR t IN SELECT tablename FROM pg_catalog.pg_tables
            WHERE schemaname = 'public' AND tablename LIKE 'ducklake\_%' LOOP
-    EXECUTE format('GRANT SELECT ON public.%I TO $CATALOG_GMAIL_INGEST_ROLE', t);
+    EXECUTE format('GRANT SELECT ON public.%I TO $role', t);
   END LOOP;
 END
 \$\$;
-GRANT INSERT ON $inserts TO $CATALOG_GMAIL_INGEST_ROLE;
-GRANT UPDATE ON $updates TO $CATALOG_GMAIL_INGEST_ROLE;
-$(gmail_ingest_rls_sql)
+GRANT INSERT ON $inserts TO $role;
+GRANT UPDATE ON $updates TO $role;
+$extra
+$(append_role_rls_sql "$role" "$prefix")
 SQL
 )" || rc=$?
   if [ "$rc" -ne 0 ]; then
-    echo "refusing: the gmail holder's catalog SQL failed (psql exit $rc); its error, password redacted:" >&2
+    echo "refusing: the $label's catalog SQL failed (psql exit $rc); its error, password redacted:" >&2
     printf '%s\n' "${err//"$pw"/<redacted>}" >&2
     return 1
   fi
 
-  env_set LAKE_CATALOG_GMAIL_INGEST_DSN \
-    "postgresql://$CATALOG_GMAIL_INGEST_ROLE:$pw@lake-skeleton-catalog:5432/lake_catalog_skeleton"
+  env_set "$dsn_var" \
+    "postgresql://$role:$pw@lake-skeleton-catalog:5432/lake_catalog_skeleton"
+}
+
+bootstrap_gmail_ingest_role() {
+  bootstrap_append_role "$CATALOG_GMAIL_INGEST_ROLE" gmail_ingest \
+    LAKE_CATALOG_GMAIL_INGEST_PASSWORD LAKE_CATALOG_GMAIL_INGEST_DSN "gmail holder"
+}
+
+# The keyed promoter's catalog role (system_3 #14736, #12389-C3-1; c95642 on
+# #12389). Its catalog writes are a DuckLake append to asset_inventory and
+# ingest_runs (`add_run`, `add_asset`), the Gmail holder's own, so it is the
+# same append-only role with its own policies. That removes the residual
+# security accepted in c76709 on #12234 ("can rewrite any DuckLake table's
+# metadata"). Outside DuckLake it has lake_promoter_state alone, which the
+# owner makes here: one row, the promoter's own account of itself for the
+# Upload page (#14739, through explorer_ro) and the /health row (#14740).
+# The waiting count is the promoter's own resolution of each upload's
+# sensitivity, never staged_uploads.sensitivity, which is the manifest's
+# declared value only.
+CATALOG_PROMOTER_ROLE="lake_promoter"
+promoter_state_sql() {
+  cat <<SQL
+CREATE TABLE IF NOT EXISTS public.lake_promoter_state (
+  id boolean PRIMARY KEY DEFAULT true CHECK (id),
+  key_loaded boolean NOT NULL,
+  fingerprint_prefix text CHECK (fingerprint_prefix ~ '^[0-9a-f]{4}\$'),
+  last_run_at timestamptz,
+  last_outcome text,
+  high_waiting integer CHECK (high_waiting >= 0),
+  updated_at timestamptz NOT NULL
+);
+GRANT SELECT, INSERT, UPDATE ON public.lake_promoter_state TO $CATALOG_PROMOTER_ROLE;
+GRANT SELECT ON public.lake_promoter_state TO $CATALOG_RO_ROLE;
+SQL
+}
+
+bootstrap_promoter_role() {
+  bootstrap_append_role "$CATALOG_PROMOTER_ROLE" lake_promoter \
+    LAKE_CATALOG_PROMOTER_PASSWORD LAKE_CATALOG_PROMOTER_DSN "keyed promoter" "$(promoter_state_sql)"
 }
 
 # The explorer drive's records and its role (system_3 #14178; security c89672
@@ -2223,9 +2313,15 @@ case "${1:-}" in
     # data path (scripts/lake/layout.py). Refuses, and so stops `up`, if one
     # already holds tables under another path.
     compose --profile client run --rm duckdb /work/lake/layout.py ensure-schemas
+    # The contract tables, as the owner (#14736): the append-only roles below
+    # cannot create or alter a table, so they must exist before either runs.
+    compose --profile client run --rm duckdb /work/lake/layout.py ensure-tables
     # After ensure-schemas: its ATTACH as the owner is what creates the
     # DuckLake tables this role is granted on.
     bootstrap_gmail_ingest_role
+    # The same, for the keyed promoter's role, which also makes its state
+    # table (#14736). Nothing runs as it until its service exists (#14738).
+    bootstrap_promoter_role
     echo "lake skeleton up on $ROOT, blocks in $DATA_DIR (credentials in $ENV_FILE)"
     echo "buckets: landing '$LANDING_BUCKET', raw '$RAW_BUCKET', staging '$STAGING_LAYER_BUCKET'," \
          "intermediate '$INTERMEDIATE_BUCKET', curated '$CURATED_BUCKET'"
@@ -2234,6 +2330,7 @@ case "${1:-}" in
     echo "landing lister issued: '$LISTER_KEY_NAME' (read on landing) + catalog role '$CATALOG_LISTER_ROLE'"
     echo "gmail linker issued: catalog role '$CATALOG_GMAIL_LINKER_ROLE' (INSERT on gmail_attachment_links only)"
     echo "gmail key holder issued: '$GMAIL_HOLDER_KEY_NAME' (write on raw, read-write on staging) + catalog role '$CATALOG_GMAIL_INGEST_ROLE' (append only)"
+    echo "keyed promoter issued: '$PROMOTER_KEY_NAME' (read-write on landing, write on raw, read-write on staging) + catalog role '$CATALOG_PROMOTER_ROLE' (append only, and its state row)"
     echo "explorer drive issued: schema 'drive' + catalog role '$CATALOG_DRIVE_ROLE' (its records only, no DELETE)"
     echo "their read-only-ness is PROVEN by 'verify', not asserted here — run it next"
     echo "explorer credentials in $DEPLOY_ENV_FILE:"

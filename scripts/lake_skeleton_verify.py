@@ -736,6 +736,52 @@ else:
         for label, ok, detail in lake_gmail_ingest_grants.prove_catalog_bounds(ghc, "gh_cat"):
             check(label, ok, detail)
 
+# --- 10b. the keyed promoter's key and role are bounded (system_3 #14736) ----
+#
+# #12389-C3-1 (R2 c95635, the narrowed shape in c95642 on #12389). The key
+# reads and writes landing (it reads each `high` upload and deletes it once
+# promoted), writes raw and cannot read it, reads and writes the staging
+# layer, and is refused everything on intermediate and curated. The role is
+# the Gmail holder's append-only shape, under its own row-level security, so
+# its rows go only to the promoter tables; it can read, insert and update its
+# own state row and never delete it, and reads no table that is not DuckLake's
+# or its own. Same probes, lake_gmail_ingest_grants.PROMOTER.
+PROMOTER_KEY = os.environ.get("LAKE_S3_PROMOTER_ACCESS_KEY", "")
+PROMOTER_SECRET = os.environ.get("LAKE_S3_PROMOTER_SECRET_KEY", "")
+PROMOTER_DSN = os.environ.get("LAKE_CATALOG_PROMOTER_DSN", "")
+if "pending" in (PROMOTER_KEY, PROMOTER_SECRET, PROMOTER_DSN) or not (PROMOTER_KEY and PROMOTER_SECRET and PROMOTER_DSN):
+    check(
+        "Keyed promoter is provisioned",
+        False,
+        "LAKE_S3_PROMOTER_* / LAKE_CATALOG_PROMOTER_DSN absent — run 'lake-skeleton.sh up'",
+    )
+else:
+    import lake_gmail_ingest_grants
+
+    pr = boto3.client(
+        "s3",
+        endpoint_url=f"http://{ENDPOINT}",
+        aws_access_key_id=PROMOTER_KEY,
+        aws_secret_access_key=PROMOTER_SECRET,
+        region_name=REGION,
+    )
+    for label, ok, detail in lake_gmail_ingest_grants.prove_key_bounds(pr, BUCKETS, lake_gmail_ingest_grants.PROMOTER):
+        check(label, ok, detail)
+
+    prc = duckdb.connect()
+    prc.execute("LOAD postgres")
+    try:
+        prc.execute(f"ATTACH '{PROMOTER_DSN}' AS pr_cat (TYPE postgres)")
+        attached, att_detail = True, "attached"
+    except Exception as exc:  # noqa: BLE001 - the DSN is never printed
+        attached, att_detail = False, type(exc).__name__
+    check("Keyed promoter role can connect", attached, att_detail)
+    if attached:
+        for label, ok, detail in lake_gmail_ingest_grants.prove_catalog_bounds(
+            prc, "pr_cat", spec=lake_gmail_ingest_grants.PROMOTER
+        ):
+            check(label, ok, detail)
+
 # --- 11. the explorer drive's role is bounded (system_3 #14178) ---------------
 #
 # Security's C1.2 and C1.5 (c89672 on #14088, report 1380), as each role
