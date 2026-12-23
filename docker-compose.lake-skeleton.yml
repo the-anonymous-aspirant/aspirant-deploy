@@ -320,8 +320,13 @@ services:
       - ./scripts/lake_list_staged.py:/work/list_staged.py:ro
       # The postgres extension, from the host cache, as for `duckdb` (#5366).
       - ${LAKE_DUCKDB_EXT_DIR:-${HOME}/.duckdb/extensions}:/root/.duckdb/extensions:ro
-    networks:
-      - lake
+    # In garage's network namespace, as promoter-normal is (system_3 #14289,
+    # #12936). Cron starts this service every 5 minutes, and a container that
+    # joined the `lake` bridge would add and then remove a veth on each run,
+    # which every Chromium on the host takes as a network change. Here the run
+    # gets no interface of its own: `garage` and `catalog` resolve and connect
+    # as before, and nothing is reachable that garage could not already reach.
+    network_mode: service:garage
 
   # The Gmail attachment linker (system_3 #11557; security c75385 A6 as amended
   # in c75393). Same image as `duckdb`, its own service so it holds ONLY the
