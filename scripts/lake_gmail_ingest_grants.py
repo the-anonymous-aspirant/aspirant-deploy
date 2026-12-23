@@ -113,6 +113,9 @@ class AppendRole:
     key_layers: tuple[tuple[str, str], ...]
     foreign_tables: tuple[str, ...]
     own_tables: tuple[str, ...] = ()
+    # (table, column) pairs that admit one word and never a sentence: a value
+    # with a space is refused, a class name accepted (c95665 on #14736).
+    word_columns: tuple[tuple[str, str], ...] = ()
 
     @property
     def tables_fn(self) -> str:
@@ -144,6 +147,7 @@ PROMOTER = AppendRole(
                 ("intermediate", "none"), ("curated", "none")),
     foreign_tables=FOREIGN_TABLES,
     own_tables=("lake_promoter_state",),
+    word_columns=(("lake_promoter_state", "last_outcome"),),
 )
 
 
@@ -421,6 +425,23 @@ def prove_catalog_bounds(
             results.append((f"{spec.label} role can {verb} {table}", ok, detail))
         ok, detail = _pg_refused(_execute(con, alias, _rolled_back(f"DELETE FROM public.{table} WHERE false")))
         results.append((f"{spec.label} role CANNOT DELETE from {table}", ok, detail))
+
+    # One-word columns: the CHECK is attempted both ways, on an upsert that
+    # writes the row whether or not one exists, rolled back.
+    for table, column in spec.word_columns:
+        if table not in present:
+            continue
+        for value, want_refused in (("x y", True), ("MissingKekError", False)):
+            error = _execute(con, alias, _rolled_back(
+                f"INSERT INTO public.{table} (key_loaded, {column}, updated_at) VALUES (false, '{value}', now()) "
+                f"ON CONFLICT (id) DO UPDATE SET {column} = '{value}'"))
+            if want_refused:
+                ok = error is not None and "check constraint" in error.lower()
+                detail = "refused by its CHECK" if ok else ("it SUCCEEDED" if error is None else "not a CHECK refusal")
+                results.append((f"{spec.label} role CANNOT write a sentence to {table}.{column}", ok, detail))
+            else:
+                ok, detail = _pg_ok(error)
+                results.append((f"{spec.label} role can write a class name to {table}.{column}", ok, detail))
 
     owned = con.execute(
         f"SELECT count(*) FROM postgres_query('{alias}', "

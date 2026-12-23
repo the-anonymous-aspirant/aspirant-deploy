@@ -1095,7 +1095,11 @@ bootstrap_gmail_ingest_role() {
 # Upload page (#14739, through explorer_ro) and the /health row (#14740).
 # The waiting count is the promoter's own resolution of each upload's
 # sensitivity, never staged_uploads.sensitivity, which is the manifest's
-# declared value only.
+# declared value only. last_outcome admits one word (`ok`, `no_key`,
+# `partial`, an exception's class name) and never a sentence: explorer_ro
+# reads it, so error text, which can quote a manifest value or a row, must
+# not fit there (security c95665 on #14736). The CHECK has to be in the
+# CREATE: the table is IF NOT EXISTS, so a later one would need an ALTER.
 CATALOG_PROMOTER_ROLE="lake_promoter"
 promoter_state_sql() {
   cat <<SQL
@@ -1104,7 +1108,7 @@ CREATE TABLE IF NOT EXISTS public.lake_promoter_state (
   key_loaded boolean NOT NULL,
   fingerprint_prefix text CHECK (fingerprint_prefix ~ '^[0-9a-f]{4}\$'),
   last_run_at timestamptz,
-  last_outcome text,
+  last_outcome text CHECK (last_outcome ~ '^[A-Za-z_]{1,64}\$'),
   high_waiting integer CHECK (high_waiting >= 0),
   updated_at timestamptz NOT NULL
 );

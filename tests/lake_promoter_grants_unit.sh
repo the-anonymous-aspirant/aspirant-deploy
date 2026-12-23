@@ -92,9 +92,16 @@ if printf '%s\n' "$rls_fn" | grep -q 'FORCE ROW LEVEL'; then
 else
   pass "row-level security is not FORCEd: the owner's writes are untouched"
 fi
-state="$(printf '%s\n' "$pro_fn" | grep -E '^GRANT ' | sort | tr '\n' '|')"
-want='GRANT SELECT, INSERT, UPDATE ON public.lake_promoter_state TO $CATALOG_PROMOTER_ROLE;|GRANT SELECT ON public.lake_promoter_state TO $CATALOG_RO_ROLE;|'
+# LC_ALL=C: `sort` follows the locale, and CI's orders ' ' and ',' unlike a
+# desktop locale's (c95668 on #14736). In C order ' ' sorts before ','.
+state="$(printf '%s\n' "$pro_fn" | grep -E '^GRANT ' | LC_ALL=C sort | tr '\n' '|')"
+want='GRANT SELECT ON public.lake_promoter_state TO $CATALOG_RO_ROLE;|GRANT SELECT, INSERT, UPDATE ON public.lake_promoter_state TO $CATALOG_PROMOTER_ROLE;|'
 if [ "$state" = "$want" ]; then pass "the state table: SELECT, INSERT and UPDATE for the role, SELECT for explorer_ro, no DELETE"; else fail "unexpected state-table grants" "$state"; fi
+if printf '%s\n' "$pro_fn" | grep -qF "last_outcome text CHECK (last_outcome ~ '^[A-Za-z_]{1,64}\\\$'),"; then
+  pass "last_outcome admits one word, in the CREATE itself (c95665)"
+else
+  fail "last_outcome is not bounded to one word in the CREATE"
+fi
 if printf '%s\n' "$pro_fn" | grep -q 'id boolean PRIMARY KEY DEFAULT true CHECK (id),'; then
   pass "the state table holds one row"
 else
@@ -516,6 +523,10 @@ widen "DELETE on the state table" "Keyed promoter role CANNOT DELETE from lake_p
 widen "UPDATE on the state table revoked" "Keyed promoter role can UPDATE lake_promoter_state" \
   'catalog_psql -q -c "REVOKE UPDATE ON public.lake_promoter_state FROM $role" >/dev/null' \
   'catalog_psql -q -c "GRANT UPDATE ON public.lake_promoter_state TO $role" >/dev/null'
+# The one-word bound (c95665): with the CHECK dropped, a sentence fits.
+widen "the last_outcome CHECK dropped" "Keyed promoter role CANNOT write a sentence to lake_promoter_state.last_outcome" \
+  'catalog_psql -q -c "ALTER TABLE public.lake_promoter_state DROP CONSTRAINT lake_promoter_state_last_outcome_check" >/dev/null' \
+  'catalog_psql -q -c "ALTER TABLE public.lake_promoter_state ADD CONSTRAINT lake_promoter_state_last_outcome_check CHECK (last_outcome ~ '"'"'^[A-Za-z_]{1,64}\$'"'"')" >/dev/null'
 widen "SELECT on staged_uploads" "Keyed promoter role CANNOT read staged_uploads" \
   'catalog_psql -q -c "CREATE TABLE IF NOT EXISTS public.staged_uploads (upload_id text); GRANT SELECT ON public.staged_uploads TO $role" >/dev/null' \
   'catalog_psql -q -c "DROP TABLE public.staged_uploads" >/dev/null'

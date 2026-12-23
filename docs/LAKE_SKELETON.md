@@ -792,6 +792,11 @@ both, only when missing, and re-asserts every grant on each run:
   the promoter's own resolution of each upload's sensitivity, the stricter of
   the manifest and the bucket map. It is not a count of
   `staged_uploads.sensitivity`, which is the manifest's declared value only.
+  `last_outcome` admits one word (`ok`, `no_key`, `partial`, an exception's
+  class name) and never a sentence: `explorer_ro` reads it, so error text,
+  which can quote a manifest value or a row, must not fit there (security
+  c95665 on #14736). The bound is in the `CREATE` itself, and `verify` tries
+  both a sentence (refused) and a class name (accepted).
   The role reads no other table outside DuckLake: not `staged_uploads`,
   `staged_uploads_read` or `gmail_attachment_links`.
 
