@@ -1064,7 +1064,7 @@ def test_main_refuses_the_single_bucket_layout():
 
 
 def test_keyed_run_checks_and_never_creates_the_tables(kek):
-    """#14737 (security c95660): promote_keyed reads the catalog's tables and
+    """#14737 (the binding condition in c95660 on #14737): promote_keyed reads the catalog's tables and
     creates none. On a real DuckDB with no tables it raises CatalogSchemaError
     before any S3 call; on one whose table lacks a contract column, likewise;
     once the owner has made them, it promotes the high upload and leaves the

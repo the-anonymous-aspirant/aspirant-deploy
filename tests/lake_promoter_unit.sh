@@ -71,7 +71,7 @@ if [ -n "$leaks" ]; then
 else
   pass "lake_promoter.py logs exception classes only"
 fi
-# promote_keyed never creates the tables (security c95660).
+# promote_keyed never creates the tables (the binding condition in c95660 on #14737).
 keyed_body="$(awk '/^def promote_keyed\(/{on=1} on && /^def [a-z_]+\(/ && !/^def promote_keyed\(/{exit} on' scripts/lake_promote_staging.py)"
 if printf '%s\n' "$keyed_body" | grep -q 'check_tables()' && printf '%s\n' "$keyed_body" | grep -q 'ensure_tables=False' \
    && ! printf '%s\n' "$keyed_body" | grep -q 'ensure_tables()'; then
