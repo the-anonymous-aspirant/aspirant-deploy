@@ -526,7 +526,19 @@ two credentials. It is meant to run every 5 minutes (`INTERVAL_SECONDS = 300`
 in `scripts/lake_list_staged.py`), but as of 2026-11-30 that line is in
 neither system_3's `cron/crontab.manifest` nor the cell's crontab, so
 `read_at` is only as new as the last `list-staged` run by hand. Installing it
-is system_3 #12936. `verify` proves the bounds by attempt:
+is system_3 #12936.
+
+The service has no network of its own (system_3 #12936, as #14289 did for
+`promoter-normal`). It runs in garage's network namespace
+(`network_mode: service:garage`), so it reaches `garage` and `catalog` by
+name but adds no interface to the `lake` bridge. On the bridge, each
+5-minute run would add and then remove a veth, and every Chromium on the host
+takes that as a network change and aborts its requests in flight
+(`net::ERR_NETWORK_CHANGED`). To check it, watch
+`docker events --filter type=network` across a run: it shows no `connect` or
+`disconnect` on `aspirant-lake-skeleton_lake`.
+
+`verify` proves the bounds by attempt:
 
 - the key can list landing, and is refused a write there and any read of a
   layer bucket;

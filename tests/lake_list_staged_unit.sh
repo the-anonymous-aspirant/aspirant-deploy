@@ -55,6 +55,36 @@ else
   else
     fail "the service mounts the job read-only at /work/list_staged.py"
   fi
+  # system_3 #12936 (as #14289 for promoter-normal): cron runs it every 5
+  # minutes, so it joins garage's network namespace and adds no veth to the
+  # lake bridge, which every Chromium on the host takes as a network change.
+  if printf '%s\n' "$svc" | grep -qE '^    network_mode: service:garage$' \
+     && ! printf '%s\n' "$svc" | grep -qE '^    networks:'; then
+    pass "the service runs in garage's network namespace, with no network of its own"
+  else
+    fail "the staging-lister service joins a network of its own" \
+         "each 5-minute run would add and remove a veth on the lake bridge (system_3 #12936)"
+  fi
+fi
+# The rendered service, not just its text. No interpolation: it needs no env
+# file and renders no value.
+if command -v docker >/dev/null 2>&1; then
+  rendered="$(docker compose -f "$COMPOSE" config --no-interpolate --format json 2>/dev/null || true)"
+  verdict="$(printf '%s' "$rendered" | python3 -c '
+import json, sys
+svc = json.load(sys.stdin)["services"]["staging-lister"]
+if svc.get("network_mode") == "service:garage" and not svc.get("networks"):
+    print("ok")
+else:
+    print("bad: network_mode %r, networks %r" % (svc.get("network_mode"), svc.get("networks")))
+' 2>&1 || true)"
+  if [ "$verdict" = "ok" ]; then
+    pass "compose config: staging-lister has garage's network and none of its own"
+  else
+    fail "compose config: staging-lister has a network of its own" "$verdict"
+  fi
+else
+  echo "[SKIP] docker not available; cannot render staging-lister with compose config" >&2
 fi
 
 echo "static: the job reads listings and manifests only:"
