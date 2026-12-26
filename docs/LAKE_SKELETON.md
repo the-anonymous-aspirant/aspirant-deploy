@@ -262,6 +262,60 @@ scripts/lake-skeleton.sh move-layers                  # prints each step and the
 docker compose --profile explorer up -d explorer-api  # or explorer-decrypt-up if it decrypts
 ```
 
+### Putting a dataset's rows back after the move: `restore-rows` (system_3 #12526)
+
+`restore-rows DATASET VERSION` puts a dataset's catalog rows back as they were
+at catalog snapshot `VERSION`, with their raw files. It was written for
+DS-2026-0001. A fixture reseed on 2026-11-02 dropped its six
+`asset_inventory` rows (system_3 #10513). Its six raw files were not deleted,
+and the rows can still be read at snapshot 10. `move-layers` moved only the
+files that live rows name, so the six files stayed in the old bucket, where
+no key may read them. `scripts/lake/restore_rows.py` does the work in the
+duckdb client, and the verb fences it.
+
+**In order:**
+1. It refuses unless the arguments have their shapes (`DS-YYYY-NNNN`, a
+   snapshot id above 0), the env file names the layer buckets, and
+   `$ROOT/move-layers/moved-from.env` names the old bucket.
+2. It takes the promotion lock, starts garage and the catalog, and refuses
+   while a lake writer runs. These are the same writers `move-layers` checks
+   for, `explorer-api` included.
+3. It grants the lake key read on the old bucket. From then on an EXIT trap
+   takes the grant back, so a failure or a Ctrl-C does not leave it in place.
+4. `restore_rows.py`:
+   - It reads the dataset's rows at `VERSION` whose sha256 is not live now.
+     It refuses if there are none, or if any row's key is not the old
+     `bronze/blobs/sha256/` shape.
+   - It works out each row's raw key, the same rewrite `move-layers` gave
+     every live row.
+   - It hashes each file's stored bytes in the old bucket and writes
+     `$ROOT/restore-rows/<dataset>-v<version>/restore.tsv`.
+   - It refuses if a raw key already holds other bytes, unless an earlier run
+     of this restore listed that key.
+   - It copies the files server side and re-reads every copy against its
+     hash. One mismatch stops the run before the catalog is touched.
+   - Then ONE DuckLake transaction inserts the rows, field for field as they
+     were with only `object_key` rewritten, and the `ingest_runs` rows at
+     `VERSION` that those rows name and that are not live now. It counts
+     every lake table before and after, and rolls back unless the only change
+     is those two tables growing by what was planned. It prints the counts.
+   - No key is loaded: the files are copied as ciphertext.
+5. `old_buckets_revoke` takes the grant back and proves, with
+   `garage bucket info`, that no key holds one. Last, it says to run
+   `verify-at-rest`.
+
+Nothing is deleted, in either bucket. A second run finds the rows live and
+does nothing.
+
+**The operator's commands**, from the aspirant-deploy checkout:
+
+```bash
+docker compose --profile explorer stop explorer-api   # a lake writer
+scripts/lake-skeleton.sh restore-rows DS-2026-0001 10 # prints each step and the row counts
+scripts/lake-skeleton.sh verify-at-rest
+docker compose --profile explorer up -d explorer-api  # or explorer-decrypt-up if it decrypts
+```
+
 ## Backup (system_3 #14250)
 
 `scripts/lake-skeleton.sh backup` takes one restic snapshot of the whole lake.
