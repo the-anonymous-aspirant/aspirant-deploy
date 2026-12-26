@@ -150,6 +150,9 @@ ENV_FILE="$work/lake.env"
 chmod 600 "$ENV_FILE"
 CATALOG_RO_ROLE=explorer_ro
 CATALOG_GMAIL_LINKER_ROLE=gmail_linker
+# The script names the catalog container from LAKE_SKELETON_NAME (#14078); its
+# lifted functions read CATALOG_CONTAINER, the live default here.
+CATALOG_CONTAINER=lake-skeleton-catalog
 catalog_psql() { docker exec -i "$run-pg" psql -v ON_ERROR_STOP=1 -U ducklake -d lake_catalog_skeleton "$@"; }
 env_set() { sed -i "/^$1=/d" "$ENV_FILE"; printf '%s=%s\n' "$1" "$2" >>"$ENV_FILE"; }
 eval "$fn"
@@ -159,7 +162,7 @@ eval "$fn"
 # line yet, as on the cell.
 {
   echo 'set -euo pipefail'
-  declare -p ENV_FILE CATALOG_RO_ROLE CATALOG_GMAIL_LINKER_ROLE run
+  declare -p ENV_FILE CATALOG_RO_ROLE CATALOG_GMAIL_LINKER_ROLE CATALOG_CONTAINER run
   declare -f catalog_psql env_set bootstrap_gmail_linker_role
   echo 'bootstrap_gmail_linker_role'
   echo 'bootstrap_gmail_linker_role'

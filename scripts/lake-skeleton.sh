@@ -74,7 +74,27 @@ else
   ROOT_IS_DEFAULT=1
   DATA_DIR="${LAKE_SKELETON_DATA_DIR:-/data/lake-skeleton/garage-data}"
 fi
-PROJECT="aspirant-lake-skeleton"
+# The skeleton's name (system_3 #14078, design c89572 on #13793). One variable,
+# LAKE_SKELETON_NAME, names a second copy so a verify can run one beside the
+# live lake on one Docker daemon: the compose project, every container, the
+# catalog DSN hosts and the promotion lock all follow it. Unset or empty, every
+# name is the live one, as before. A copy is checked by name_check, at the top
+# of the dispatch, before the lock and the KEK.
+SKELETON_NAME_DEFAULT="lake-skeleton"
+SKELETON_NAME="${LAKE_SKELETON_NAME:-$SKELETON_NAME_DEFAULT}"
+if [ "$SKELETON_NAME" = "$SKELETON_NAME_DEFAULT" ]; then
+  NAME_IS_DEFAULT=1
+  PROMOTE_LOCK_NAME="lake-promote.lock"
+else
+  NAME_IS_DEFAULT=0
+  PROMOTE_LOCK_NAME="lake-promote-$SKELETON_NAME.lock"
+fi
+PROJECT="aspirant-$SKELETON_NAME"
+GARAGE_CONTAINER="$SKELETON_NAME-garage"
+CATALOG_CONTAINER="$SKELETON_NAME-catalog"
+# The live deploy's paths, which a copy may neither use nor contain.
+LIVE_ROOT="/lake/lake-skeleton"
+LIVE_DATA_DIR="/data/lake-skeleton/garage-data"
 # One bucket per layer (system_3 #12991; scripts/lake/layout.py says why).
 # Garage grants per key per bucket with no prefix ACL, so a bucket is the only
 # fence a key respects: the explorer's write key reaches landing and nothing
@@ -193,8 +213,17 @@ esac
 # Both paths go to compose from here, ahead of the env file: a shell variable
 # wins over --env-file in compose's interpolation. So the mounts are always
 # the ones this script checked, whatever an older env file says.
+# The name always goes to compose from the shell: a copy's name, or for the live
+# skeleton the empty string. A shell value, even an empty one, wins over
+# --env-file, so no env file can rename either skeleton. Unsetting it instead
+# would let a stray LAKE_SKELETON_NAME line in the live env file rename the live
+# services (security c97355 on #14078). Empty resolves every form, the client
+# image's `${LAKE_SKELETON_NAME:+copy-}${LAKE_SKELETON_NAME:-local}` included,
+# to today's name, even if the caller exported LAKE_SKELETON_NAME=lake-skeleton.
 compose() {
-  LAKE_SKELETON_ROOT="$ROOT" LAKE_SKELETON_DATA_DIR="$DATA_DIR" \
+  local compose_name=""
+  [ "$NAME_IS_DEFAULT" = 1 ] || compose_name="$SKELETON_NAME"
+  LAKE_SKELETON_NAME="$compose_name" LAKE_SKELETON_ROOT="$ROOT" LAKE_SKELETON_DATA_DIR="$DATA_DIR" \
     docker compose -p "$PROJECT" -f "$COMPOSE_FILE" --env-file "$ENV_FILE" "$@"
 }
 
@@ -389,11 +418,11 @@ stage_real_kek() {
 }
 
 garage_cli() {
-  docker exec -e GARAGE_CONFIG_FILE=/etc/garage/garage.toml lake-skeleton-garage /garage "$@"
+  docker exec -e GARAGE_CONFIG_FILE=/etc/garage/garage.toml "$GARAGE_CONTAINER" /garage "$@"
 }
 
 catalog_psql() {
-  docker exec -i lake-skeleton-catalog \
+  docker exec -i "$CATALOG_CONTAINER" \
     psql -v ON_ERROR_STOP=1 -U ducklake -d lake_catalog_skeleton "$@"
 }
 
@@ -537,7 +566,7 @@ EOF
 
 wait_healthy() {
   local svc="$1" tries=0
-  until [ "$(docker inspect -f '{{.State.Health.Status}}' "lake-skeleton-$svc" 2>/dev/null)" = "healthy" ]; do
+  until [ "$(docker inspect -f '{{.State.Health.Status}}' "$SKELETON_NAME-$svc" 2>/dev/null)" = "healthy" ]; do
     tries=$((tries + 1))
     [ "$tries" -gt 60 ] && { echo "timed out waiting for $svc" >&2; return 1; }
     sleep 2
@@ -766,7 +795,7 @@ SQL
   fi
 
   env_set LAKE_CATALOG_RO_DSN \
-    "postgresql://$CATALOG_RO_ROLE:$pw@lake-skeleton-catalog:5432/lake_catalog_skeleton"
+    "postgresql://$CATALOG_RO_ROLE:$pw@$CATALOG_CONTAINER:5432/lake_catalog_skeleton"
 }
 
 # The staging lister's two tables and its catalog role (system_3 #11615;
@@ -843,7 +872,7 @@ SQL
   fi
 
   env_set LAKE_CATALOG_STAGING_LISTER_DSN \
-    "postgresql://$CATALOG_LISTER_ROLE:$pw@lake-skeleton-catalog:5432/lake_catalog_skeleton"
+    "postgresql://$CATALOG_LISTER_ROLE:$pw@$CATALOG_CONTAINER:5432/lake_catalog_skeleton"
 }
 
 # The Gmail attachment links table and the linker's catalog role (system_3
@@ -901,7 +930,7 @@ SQL
   fi
 
   env_set LAKE_CATALOG_GMAIL_LINKER_DSN \
-    "postgresql://$CATALOG_GMAIL_LINKER_ROLE:$pw@lake-skeleton-catalog:5432/lake_catalog_skeleton"
+    "postgresql://$CATALOG_GMAIL_LINKER_ROLE:$pw@$CATALOG_CONTAINER:5432/lake_catalog_skeleton"
 }
 
 # The Gmail key holder's catalog role (system_3 #14169; security c83518
@@ -1081,7 +1110,7 @@ SQL
   fi
 
   env_set "$dsn_var" \
-    "postgresql://$role:$pw@lake-skeleton-catalog:5432/lake_catalog_skeleton"
+    "postgresql://$role:$pw@$CATALOG_CONTAINER:5432/lake_catalog_skeleton"
 }
 
 bootstrap_gmail_ingest_role() {
@@ -1178,7 +1207,7 @@ SQL
   fi
 
   env_set LAKE_CATALOG_DRIVE_DSN \
-    "postgresql://$CATALOG_DRIVE_ROLE:$pw@lake-skeleton-catalog:5432/lake_catalog_skeleton"
+    "postgresql://$CATALOG_DRIVE_ROLE:$pw@$CATALOG_CONTAINER:5432/lake_catalog_skeleton"
 }
 
 # The write-denial proof lives in lake_skeleton_verify.py, not here.
@@ -1608,7 +1637,7 @@ move_lake() {
   done
 
   # 2. The promotion lock, as `promote` takes it.
-  lock="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/lake-promote.lock"
+  lock="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/$PROMOTE_LOCK_NAME"
   exec 9>"$lock"
   if ! flock -w 600 9; then
     echo "refusing: $lock has been held for 10 minutes; a promotion run is still going" >&2
@@ -1803,7 +1832,7 @@ move_layers() {
   done
 
   # 2. The promotion lock, as `promote` and `move` take it.
-  lock="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/lake-promote.lock"
+  lock="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/$PROMOTE_LOCK_NAME"
   exec 9>"$lock"
   if ! flock -w 600 9; then
     echo "refusing: $lock has been held for 10 minutes; a promotion run is still going" >&2
@@ -1954,7 +1983,7 @@ restore_rows() {
 
   # 2. The promotion lock, as `promote` and `move-layers` take it; then the
   # stack; then no writer may run.
-  lock="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/lake-promote.lock"
+  lock="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/$PROMOTE_LOCK_NAME"
   exec 9>"$lock"
   if ! flock -w 600 9; then
     echo "refusing: $lock has been held for 10 minutes; a promotion run is still going" >&2
@@ -2013,6 +2042,69 @@ restore_rows() {
   echo "next: 'lake-skeleton.sh verify-at-rest'"
 }
 
+# path_within A B: 0 if A is B or lies under it, after resolving both.
+path_within() {
+  local a b
+  a="$(realpath -m -- "$1")"
+  b="$(realpath -m -- "$2")"
+  [ "$b" = / ] && return 0
+  case "$a/" in "$b"/*) return 0 ;; esac
+  return 1
+}
+
+# name_check VERB [SUBVERB]: what a copy of the skeleton (LAKE_SKELETON_NAME
+# set to anything but the default) may not do (system_3 #14078; security c87876
+# and aspirant_engineer c87881, c89576 on #13793). It runs before every other
+# check, the lock and the KEK, so a refusal has touched nothing.
+#   * The name goes into container names and DSN hosts, so it must be a plain
+#     lowercase name.
+#   * A copy needs its own LAKE_SKELETON_ROOT. The default root is the live
+#     lake's, and so is the default data dir: a copy's Postgres and Garage
+#     would open the live data. A root or data dir that is the live one, lies
+#     inside it, or contains it is refused (`destroy` deletes ROOT).
+#   * Verbs that act on the live deploy, not on $PROJECT, are refused:
+#       explorer-env sync    writes DEPLOY_ENV_FILE, by default the deploy's .env
+#       explorer-decrypt-up  runs `docker compose --profile explorer` in the deploy
+#       lake-key-load        hands the key to the deploy's explorer-api
+#       move-layers          calls explorer_env_sync
+#       backup               the live backup password, repositories and lock
+#       move                 its default source is the live lake's old root
+#     The rotations act through the catalog container and $ENV_FILE, so they
+#     follow the name. restore-rows refuses by itself under a copy, because
+#     lake_writers_running sees the deploy's explorer-api.
+name_check() {
+  local verb="${1:-}" sub="${2:-}"
+  if ! [[ "$SKELETON_NAME" =~ ^[a-z][a-z0-9-]{0,30}$ ]]; then
+    echo "refusing: LAKE_SKELETON_NAME=$SKELETON_NAME is not a name; use" \
+         "lowercase letters, digits and '-', starting with a letter, at most 31" >&2
+    return 1
+  fi
+  [ "$NAME_IS_DEFAULT" = 1 ] && return 0
+  if [ "$ROOT_IS_DEFAULT" = 1 ]; then
+    echo "refusing: LAKE_SKELETON_NAME=$SKELETON_NAME names a copy, but" \
+         "LAKE_SKELETON_ROOT is unset, so the root would be the live lake's ($LIVE_ROOT)" >&2
+    return 1
+  fi
+  if path_within "$ROOT" "$LIVE_ROOT" || path_within "$LIVE_ROOT" "$ROOT"; then
+    echo "refusing: a copy's LAKE_SKELETON_ROOT=$ROOT is, holds or lies in the" \
+         "live lake's root ($LIVE_ROOT)" >&2
+    return 1
+  fi
+  if path_within "$DATA_DIR" "$LIVE_DATA_DIR" || path_within "$LIVE_DATA_DIR" "$DATA_DIR"; then
+    echo "refusing: a copy's data dir $DATA_DIR is, holds or lies in the live" \
+         "lake's Garage data ($LIVE_DATA_DIR)" >&2
+    return 1
+  fi
+  case "$verb $sub" in
+    "explorer-env sync"|"explorer-decrypt-up "*|"lake-key-load "*|"move-layers "*|"backup "*|"move "*)
+      echo "refusing: '$verb${sub:+ $sub}' acts on the live deploy, not on" \
+           "$PROJECT; a copy (LAKE_SKELETON_NAME=$SKELETON_NAME) may not run it" >&2
+      return 1
+      ;;
+  esac
+  return 0
+}
+
 # Test-mode escape hatch: source this file with ASPIRANT_LAKE_SKELETON_LIB=1 to
 # get the pure helpers without dispatching a verb. Mirrors the same hatch in
 # auto-pull.sh so the two test suites read alike.
@@ -2020,7 +2112,9 @@ if [ "${ASPIRANT_LAKE_SKELETON_LIB:-0}" = "1" ]; then
   return 0 2>/dev/null || true
 fi
 
-# Before the lock and the KEK: a misplaced run stops before it takes either.
+# A copy's limits first (name_check above), then placement: a misplaced run
+# stops before it takes the lock or the KEK.
+name_check "${1:-}" "${2:-}" || exit 1
 case "${1:-}" in
   ""|move) ;;
   *) placement_check || exit 1 ;;
@@ -2051,7 +2145,7 @@ if [ "${1:-}" = "promote" ]; then
   if [ "$promote_normal_only" = "1" ]; then
     unset LAKE_KEK_HEX LAKE_KEK_FILE LAKE_KEK_FILE_HOST
   fi
-  promote_lock="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/lake-promote.lock"
+  promote_lock="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/$PROMOTE_LOCK_NAME"
   exec 9>"$promote_lock"
   if [ "$promote_normal_only" = "1" ]; then
     if ! flock -n 9; then
@@ -2340,9 +2434,9 @@ backup_to_target() {
 # Steps 1 and 2 into $1, the empty staging directory.
 backup_stage() {
   local stage="$1" snaps newest
-  if ! docker exec lake-skeleton-catalog \
+  if ! docker exec "$CATALOG_CONTAINER" \
        pg_dump -Fc -U ducklake -d lake_catalog_skeleton > "$stage/catalog.dump"; then
-    echo "backup failed at: catalog dump (pg_dump in lake-skeleton-catalog)" >&2
+    echo "backup failed at: catalog dump (pg_dump in $CATALOG_CONTAINER)" >&2
     return 1
   fi
   if [ ! -s "$stage/catalog.dump" ]; then
@@ -2471,9 +2565,14 @@ case "${1:-}" in
     echo "keyed promoter issued: '$PROMOTER_KEY_NAME' (read-write on landing, write on raw, read-write on staging) + catalog role '$CATALOG_PROMOTER_ROLE' (append only, and its state row)"
     echo "explorer drive issued: schema 'drive' + catalog role '$CATALOG_DRIVE_ROLE' (its records only, no DELETE)"
     echo "their read-only-ness is PROVEN by 'verify', not asserted here — run it next"
-    echo "explorer credentials in $DEPLOY_ENV_FILE:"
-    explorer_env_check ||
-      echo "  stale: run 'lake-skeleton.sh explorer-env sync', then recreate explorer-api"
+    if [ "$NAME_IS_DEFAULT" = 1 ]; then
+      echo "explorer credentials in $DEPLOY_ENV_FILE:"
+      explorer_env_check ||
+        echo "  stale: run 'lake-skeleton.sh explorer-env sync', then recreate explorer-api"
+    else
+      # A copy has no explorer, and DEPLOY_ENV_FILE may be the live deploy's.
+      echo "explorer credentials: not checked; a copy ($SKELETON_NAME) has no explorer"
+    fi
     echo "next: 'lake-skeleton.sh seed' to generate fixtures, then 'verify'"
     ;;
 

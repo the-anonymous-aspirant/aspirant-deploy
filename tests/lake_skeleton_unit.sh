@@ -616,6 +616,234 @@ else
   FAIL=$((FAIL + 1)); echo "[FAIL] the refusal writes no file to the non-tmpfs dir"
 fi
 
+# --- LAKE_SKELETON_NAME: one name for a copy of the skeleton (system_3 #14078) --
+# A verify runs its own copy beside the live lake on one Docker daemon
+# (#13793, design c89572). Security c87876 and aspirant_engineer c87881/c89576
+# set the conditions checked here: unset, every name is the live one, byte for
+# byte; set, no docker exec or DSN names a live container; and the verbs that
+# act on the live deploy refuse and touch nothing. Each check has a negative
+# control that shows it can fail.
+CF=docker-compose.lake-skeleton.yml
+NAME_FORMS="\${LAKE_SKELETON_NAME:+copy-} \${LAKE_SKELETON_NAME:-lake-skeleton} \${LAKE_SKELETON_NAME:-local}"
+CLIENT_IMAGE_FORM='aspirant-lake-duckdb:${LAKE_SKELETON_NAME:+copy-}${LAKE_SKELETON_NAME:-local}'
+LIVE_CONTAINERS="lake-skeleton-catalog lake-skeleton-duckdb lake-skeleton-garage lake-skeleton-gmail-linker lake-skeleton-promoter-normal lake-skeleton-staging-lister"
+# unset_render FILE: the file as compose reads it with LAKE_SKELETON_NAME unset.
+unset_render() {
+  sed -e 's/\${LAKE_SKELETON_NAME:-lake-skeleton}/lake-skeleton/g' \
+      -e 's/\${LAKE_SKELETON_NAME:+copy-}//g' \
+      -e 's/\${LAKE_SKELETON_NAME:-local}/local/g' "$1"
+}
+
+# compose_name_problems FILE: prints what is wrong with FILE's use of the name.
+compose_name_problems() {
+  local f="$1" subst uses other literal
+  uses="$(grep -o '\${LAKE_SKELETON_NAME[^}]*}' "$f" | sort -u | xargs)"
+  [ "$uses" = "$NAME_FORMS" ] || echo "uses other than the three forms: $uses"
+  other="$(grep -n 'LAKE_SKELETON_NAME' "$f" | grep -vE '^[0-9]+:[[:space:]]*#' |
+    grep -vE '^[0-9]+:(name: aspirant-\$\{LAKE_SKELETON_NAME:-lake-skeleton\}$|    container_name: \$\{LAKE_SKELETON_NAME:-lake-skeleton\}-[a-z-]+$)' |
+    grep -vF "    image: $CLIENT_IMAGE_FORM" || true)"
+  [ -z "$other" ] || echo "the name is used outside name:/container_name:/the client image: $other"
+  literal="$(grep -nE '^[[:space:]]+(container_name: lake-skeleton|image: aspirant-lake-duckdb:local)' "$f" || true)"
+  [ -z "$literal" ] || echo "a literal live name: $literal"
+  subst="$(unset_render "$f")"
+  [ "$(grep '^name:' <<<"$subst")" = "name: aspirant-lake-skeleton" ] ||
+    echo "unset, the project is not aspirant-lake-skeleton"
+  [ "$(grep -E '^[[:space:]]+container_name:' <<<"$subst" | awk '{print $2}' | sort | xargs)" = "$LIVE_CONTAINERS" ] ||
+    echo "unset, the container names are not today's six"
+  [ "$(grep -E '^[[:space:]]+image: aspirant-lake-duckdb' <<<"$subst" | awk '{print $2}' | sort -u | xargs)" = "aspirant-lake-duckdb:local" ] ||
+    echo "unset, the client image is not aspirant-lake-duckdb:local"
+  [ "$(grep -cF "    image: $CLIENT_IMAGE_FORM" "$f")" = 4 ] ||
+    echo "the client image form is not on all four client services"
+}
+assert_eq "compose: the name reaches the project, six containers and the client image tag; unset, today's names" \
+  "" "$(compose_name_problems "$CF")"
+sed '0,/container_name: \${LAKE_SKELETON_NAME:-lake-skeleton}-catalog/s//container_name: lake-skeleton-catalog/' \
+  "$CF" > "$TMPDIR_TEST/nc_literal.yml"
+sed 's/\${LAKE_SKELETON_NAME:-lake-skeleton}-garage/${LAKE_SKELETON_NAME:-lake}-garage/' \
+  "$CF" > "$TMPDIR_TEST/nc_default.yml"
+sed '0,/image: aspirant-lake-duckdb:\${LAKE_SKELETON_NAME:+copy-}\${LAKE_SKELETON_NAME:-local}/s//image: aspirant-lake-duckdb:local/' \
+  "$CF" > "$TMPDIR_TEST/nc_image.yml"
+for nc in nc_literal nc_default nc_image; do
+  if [ -n "$(compose_name_problems "$TMPDIR_TEST/$nc.yml")" ]; then
+    PASS=$((PASS + 1)); echo "[PASS] negative control: the compose check catches $nc"
+  else
+    FAIL=$((FAIL + 1)); echo "[FAIL] negative control: the compose check misses $nc"
+  fi
+done
+
+# Unset, compose renders the file exactly as origin/main did. The render is
+# `config --no-interpolate` (security §6.6: an interpolated render prints the
+# env's values). That is enough: interpolation is a function of the text and
+# the env, the only textual changes are the three forms where `lake-skeleton`
+# and `local` stood, and each, with the variable unset, is what stood there. Runs while
+# origin/main predates the override; after the merge the checks above stand.
+if ! command -v docker >/dev/null 2>&1 || ! docker compose version >/dev/null 2>&1; then
+  echo "[SKIP] docker compose not available: the render against origin/main was not compared"
+elif ! git show "origin/main:$CF" > "$TMPDIR_TEST/base.yml" 2>/dev/null ||
+     grep -q LAKE_SKELETON_NAME "$TMPDIR_TEST/base.yml"; then
+  echo "[SKIP] origin/main's $CF already carries LAKE_SKELETON_NAME (or there is no origin/main)"
+else
+  unset_render "$CF" > "$TMPDIR_TEST/subst.yml"
+  render() { docker compose --project-directory "$PWD" -f "$1" config --no-interpolate 2>/dev/null; }
+  if render "$TMPDIR_TEST/base.yml" > "$TMPDIR_TEST/base.out" &&
+     render "$TMPDIR_TEST/subst.yml" > "$TMPDIR_TEST/subst.out" &&
+     [ -s "$TMPDIR_TEST/base.out" ] && cmp -s "$TMPDIR_TEST/base.out" "$TMPDIR_TEST/subst.out"; then
+    PASS=$((PASS + 1)); echo "[PASS] compose, name unset: renders byte-identical to origin/main"
+  else
+    FAIL=$((FAIL + 1)); echo "[FAIL] compose, name unset: renders byte-identical to origin/main"
+  fi
+  sed 's/lake-skeleton-duckdb/lake-skeleton-duckdbx/' "$TMPDIR_TEST/subst.yml" > "$TMPDIR_TEST/nc_render.yml"
+  render "$TMPDIR_TEST/nc_render.yml" > "$TMPDIR_TEST/nc_render.out" || true
+  if ! cmp -s "$TMPDIR_TEST/base.out" "$TMPDIR_TEST/nc_render.out"; then
+    PASS=$((PASS + 1)); echo "[PASS] negative control: a one-name change renders differently"
+  else
+    FAIL=$((FAIL + 1)); echo "[FAIL] negative control: a one-name change renders the same"
+  fi
+fi
+
+# script_literal_names FILE: docker and DSN lines that name a live container.
+script_literal_names() {
+  grep -vE '^[[:space:]]*#' "$1" | grep -E 'docker|postgresql://' |
+    grep -E 'lake-skeleton-(garage|catalog|duckdb|promoter-normal|staging-lister|gmail-linker|\$)' || true
+}
+assert_eq "script: no docker or DSN line names a lake-skeleton-* container" \
+  "" "$(script_literal_names scripts/lake-skeleton.sh)"
+assert_eq "script: every catalog DSN host is \$CATALOG_CONTAINER" "0" \
+  "$(grep -vE '^[[:space:]]*#' scripts/lake-skeleton.sh | grep 'postgresql://' | grep -vc '@\$CATALOG_CONTAINER:5432/' || true)"
+sed '0,/docker exec -i "\$CATALOG_CONTAINER"/s//docker exec -i lake-skeleton-catalog/' \
+  scripts/lake-skeleton.sh > "$TMPDIR_TEST/nc_script.sh"
+sed '0,/"\$SKELETON_NAME-\$svc"/s//"lake-skeleton-$svc"/' \
+  scripts/lake-skeleton.sh > "$TMPDIR_TEST/nc_script2.sh"
+for nc in nc_script nc_script2; do
+  if [ -n "$(script_literal_names "$TMPDIR_TEST/$nc.sh")" ]; then
+    PASS=$((PASS + 1)); echo "[PASS] negative control: the script scan catches $nc"
+  else
+    FAIL=$((FAIL + 1)); echo "[FAIL] negative control: the script scan misses $nc"
+  fi
+done
+
+# The names the script resolves, and the containers its docker calls address,
+# read through a fake docker that only records its arguments.
+FAKEBIN="$TMPDIR_TEST/fakebin"
+mkdir -p "$FAKEBIN"
+cat > "$FAKEBIN/docker" <<'FAKE'
+#!/usr/bin/env bash
+if [ "${1:-}" = "compose" ]; then
+  printf 'compose name=%s set=%s\n' "${LAKE_SKELETON_NAME-<unset>}" "${LAKE_SKELETON_NAME+yes}" >> "$DOCKER_LOG"
+else
+  printf '%s\n' "$*" >> "$DOCKER_LOG"
+fi
+[ "${1:-}" = "inspect" ] && echo healthy
+exit 0
+FAKE
+chmod +x "$FAKEBIN/docker"
+resolved_names() {  # NAME (empty = unset) [SCRIPT]: prints project, lock, and docker calls
+  local log="$TMPDIR_TEST/docker.$RANDOM.log" script="${2:-./scripts/lake-skeleton.sh}"
+  (
+    unset LAKE_SKELETON_NAME
+    [ -n "$1" ] && export LAKE_SKELETON_NAME="$1"
+    export LAKE_SKELETON_ROOT="$TMPDIR_TEST/copyroot" DOCKER_LOG="$log" PATH="$FAKEBIN:$PATH"
+    # shellcheck disable=SC1090
+    source "$script"
+    echo "project=$PROJECT lock=$PROMOTE_LOCK_NAME"
+    garage_cli status
+    catalog_psql -c 'select 1' </dev/null
+    wait_healthy catalog
+    LAKE_SKELETON_NAME=lake-skeleton compose version
+    cat "$log"
+  )
+}
+copy_out="$(resolved_names lscopy-t)"
+assert_eq "copy: project and lock follow the name" "project=aspirant-lscopy-t lock=lake-promote-lscopy-t.lock" \
+  "$(head -1 <<<"$copy_out")"
+assert_eq "copy: garage, catalog and health calls address the copy's containers" \
+  "exec -e GARAGE_CONFIG_FILE=/etc/garage/garage.toml lscopy-t-garage /garage status|exec -i lscopy-t-catalog psql -v ON_ERROR_STOP=1 -U ducklake -d lake_catalog_skeleton -c select 1|inspect -f {{.State.Health.Status}} lscopy-t-catalog|compose name=lscopy-t set=yes" \
+  "$(tail -n +2 <<<"$copy_out" | paste -sd'|')"
+live_out="$(resolved_names "")"
+assert_eq "unset: project and lock are the live ones" "project=aspirant-lake-skeleton lock=lake-promote.lock" \
+  "$(head -1 <<<"$live_out")"
+assert_eq "unset: the docker calls address today's containers" \
+  "exec -e GARAGE_CONFIG_FILE=/etc/garage/garage.toml lake-skeleton-garage /garage status|exec -i lake-skeleton-catalog psql -v ON_ERROR_STOP=1 -U ducklake -d lake_catalog_skeleton -c select 1|inspect -f {{.State.Health.Status}} lake-skeleton-catalog|compose name= set=yes" \
+  "$(tail -n +2 <<<"$live_out" | paste -sd'|')"
+# Set and empty, not unset: compose reads an unset variable from --env-file, so
+# a stray LAKE_SKELETON_NAME line in the live env file would rename the live
+# services (security c97355). Control: the earlier `env -u` form shows unset.
+sed 's|^  LAKE_SKELETON_NAME="\$compose_name" |  env -u LAKE_SKELETON_NAME |' \
+  scripts/lake-skeleton.sh > "$TMPDIR_TEST/nc_envu.sh"
+if [ "$(resolved_names "" "$TMPDIR_TEST/nc_envu.sh" | tail -1)" = "compose name=<unset> set=" ]; then
+  PASS=$((PASS + 1)); echo "[PASS] negative control: an unset name to compose is seen as unset"
+else
+  FAIL=$((FAIL + 1)); echo "[FAIL] negative control: an unset name to compose is seen as unset"
+fi
+
+# name_check: a copy's limits.
+name_check_rc() {  # NAME ROOT DATA_DIR VERB [SUBVERB]; empty = unset
+  (
+    unset LAKE_SKELETON_NAME LAKE_SKELETON_ROOT LAKE_SKELETON_DATA_DIR
+    [ -n "$1" ] && export LAKE_SKELETON_NAME="$1"
+    [ -n "$2" ] && export LAKE_SKELETON_ROOT="$2"
+    [ -n "$3" ] && export LAKE_SKELETON_DATA_DIR="$3"
+    # shellcheck disable=SC1091
+    source ./scripts/lake-skeleton.sh
+    name_check "$4" "${5:-}"
+  ) >/dev/null 2>"$TMPDIR_TEST/nc.err"
+  echo $?
+}
+CR="$TMPDIR_TEST/copyroot"
+assert_eq "name_check: unset name, explorer-env sync allowed (live deploy as today)" 0 "$(name_check_rc "" "" "" explorer-env sync)"
+assert_eq "name_check: explicit default name allowed with no root" 0 "$(name_check_rc lake-skeleton "" "" up)"
+for v in up seed status destroy verify "explorer-env check" rotate-explorer-ro rotate-explorer-drive restore-rows promote; do
+  # shellcheck disable=SC2086
+  assert_eq "name_check: a copy may run '$v'" 0 "$(name_check_rc lscopy-t "$CR" "" $v)"
+done
+for v in "explorer-env sync" explorer-decrypt-up lake-key-load move-layers backup move; do
+  # shellcheck disable=SC2086
+  rc="$(name_check_rc lscopy-t "$CR" "" $v)"
+  assert_eq "name_check: a copy may not run '$v'" "1:yes" \
+    "$rc:$(grep -q 'acts on the live deploy' "$TMPDIR_TEST/nc.err" && echo yes || echo no)"
+done
+rc="$(name_check_rc lscopy-t "" "" up)"
+assert_eq "name_check: a copy with no LAKE_SKELETON_ROOT is refused, for that reason" "1:yes" \
+  "$rc:$(grep -q 'LAKE_SKELETON_ROOT is unset' "$TMPDIR_TEST/nc.err" && echo yes || echo no)"
+for r in /lake/lake-skeleton /lake/lake-skeleton/ /lake/lake-skeleton/sub /lake /lake/x/../lake-skeleton /; do
+  assert_eq "name_check: a copy's root $r is refused" "1" "$(name_check_rc lscopy-t "$r" "$CR/data" up)"
+done
+for d in /data/lake-skeleton/garage-data /data/lake-skeleton/garage-data/x /data /data/lake-skeleton; do
+  assert_eq "name_check: a copy's data dir $d is refused" "1" "$(name_check_rc lscopy-t "$CR" "$d" up)"
+done
+for n in Lake -x "a b" 'x;y' "1abc" "abcdefghijklmnopqrstuvwxyz012345" "x_y"; do
+  assert_eq "name_check: the name '$n' is refused" "1" "$(name_check_rc "$n" "$CR" "" up)"
+done
+assert_eq "name_check: a 31-character name is allowed" 0 "$(name_check_rc "abcdefghijklmnopqrstuvwxyz01234" "$CR" "" up)"
+
+# The real script, run as a copy, refuses each live-deploy verb before doing
+# anything: non-zero exit, no docker call, no file changed in a sandbox that
+# stands in for the deploy's .env, the deploy dir and the runtime dir.
+SB="$TMPDIR_TEST/sandbox"
+mkdir -p "$SB/root" "$SB/deploy" "$SB/run"
+printf 'SOME_KEY=unchanged\n' > "$SB/deploy.env"
+printf 'x\n' > "$SB/root/lake-skeleton.env"
+sandbox_sum() { (cd "$SB" && find . -print0 | sort -z | xargs -0 ls -ld --time-style=+%s.%N 2>/dev/null; find . -type f -print0 | sort -z | xargs -0 sha256sum); }
+before="$(sandbox_sum)"
+for v in "explorer-env sync" explorer-decrypt-up lake-key-load move-layers backup move; do
+  log="$TMPDIR_TEST/run.$RANDOM.log"; : > "$log"
+  rc=0
+  # shellcheck disable=SC2086
+  env -u ASPIRANT_LAKE_SKELETON_LIB LAKE_SKELETON_NAME=lscopy-t LAKE_SKELETON_ROOT="$SB/root" \
+    ASPIRANT_DEPLOY_ENV_FILE="$SB/deploy.env" ASPIRANT_DEPLOY_DIR="$SB/deploy" \
+    XDG_RUNTIME_DIR="$SB/run" DOCKER_LOG="$log" PATH="$FAKEBIN:$PATH" \
+    bash scripts/lake-skeleton.sh $v > /dev/null 2> "$TMPDIR_TEST/run.err" || rc=$?
+  assert_eq "copy, '$v': exits non-zero, no docker call, names the reason" "nonzero:0:yes" \
+    "$([ "$rc" -ne 0 ] && echo nonzero || echo zero):$(wc -l < "$log" | tr -d ' '):$(grep -q 'acts on the live deploy' "$TMPDIR_TEST/run.err" && echo yes || echo no)"
+done
+assert_eq "copy: the refused verbs changed no file in the sandbox" "$before" "$(sandbox_sum)"
+touch "$SB/deploy.env"
+if [ "$before" != "$(sandbox_sum)" ]; then
+  PASS=$((PASS + 1)); echo "[PASS] negative control: the sandbox comparison sees a touched file"
+else
+  FAIL=$((FAIL + 1)); echo "[FAIL] negative control: the sandbox comparison misses a touched file"
+fi
+
 echo
 if [ "$FAIL" -gt 0 ]; then
   echo "FAILED: $FAIL failed, $PASS passed"
