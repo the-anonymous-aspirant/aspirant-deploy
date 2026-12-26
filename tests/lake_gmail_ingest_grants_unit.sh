@@ -210,6 +210,9 @@ LANDING_BUCKET=lake-landing RAW_BUCKET=lake-raw STAGING_LAYER_BUCKET=lake-stagin
 INTERMEDIATE_BUCKET=lake-intermediate CURATED_BUCKET=lake-curated
 LAYER_BUCKETS=("$RAW_BUCKET" "$STAGING_LAYER_BUCKET" "$INTERMEDIATE_BUCKET" "$CURATED_BUCKET")
 eval "$(grep -E '^(KEY_NAME|RO_KEY_NAME|STAGING_KEY_NAME|LISTER_KEY_NAME|GMAIL_HOLDER_KEY_NAME|PROMOTER_KEY_NAME|CATALOG_GMAIL_INGEST_ROLE|GMAIL_INGEST_INSERT_TABLES|GMAIL_INGEST_UPDATE_TABLES|GMAIL_INGEST_LAKE_TABLES|GMAIL_INGEST_RLS_TABLES|GMAIL_INGEST_FILE_ID_STEP)=' "$SKEL")"
+# The script names the catalog container from LAKE_SKELETON_NAME (#14078); its
+# lifted functions read CATALOG_CONTAINER, the live default here.
+CATALOG_CONTAINER=lake-skeleton-catalog
 garage_cli() { docker exec -e GARAGE_CONFIG_FILE=/etc/garage/garage.toml "$run-garage" /garage "$@"; }
 catalog_psql() { docker exec -i "$run-pg" psql -v ON_ERROR_STOP=1 -U ducklake -d lake_catalog_skeleton "$@"; }
 env_set() { sed -i "/^$1=/d" "$ENV_FILE"; printf '%s=%s\n' "$1" "$2" >>"$ENV_FILE"; }
