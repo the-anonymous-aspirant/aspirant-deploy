@@ -213,18 +213,18 @@ esac
 # Both paths go to compose from here, ahead of the env file: a shell variable
 # wins over --env-file in compose's interpolation. So the mounts are always
 # the ones this script checked, whatever an older env file says.
-# The name goes to compose only for a copy. For the live skeleton it is removed
-# from compose's environment, so every name, and the client image's tag
-# (`${LAKE_SKELETON_NAME:+copy-}${LAKE_SKELETON_NAME:-local}`), is today's even
-# if the caller exported LAKE_SKELETON_NAME=lake-skeleton.
+# The name always goes to compose from the shell: a copy's name, or for the live
+# skeleton the empty string. A shell value, even an empty one, wins over
+# --env-file, so no env file can rename either skeleton. Unsetting it instead
+# would let a stray LAKE_SKELETON_NAME line in the live env file rename the live
+# services (security c97355 on #14078). Empty resolves every form, the client
+# image's `${LAKE_SKELETON_NAME:+copy-}${LAKE_SKELETON_NAME:-local}` included,
+# to today's name, even if the caller exported LAKE_SKELETON_NAME=lake-skeleton.
 compose() {
-  if [ "$NAME_IS_DEFAULT" = 1 ]; then
-    env -u LAKE_SKELETON_NAME LAKE_SKELETON_ROOT="$ROOT" LAKE_SKELETON_DATA_DIR="$DATA_DIR" \
-      docker compose -p "$PROJECT" -f "$COMPOSE_FILE" --env-file "$ENV_FILE" "$@"
-  else
-    LAKE_SKELETON_NAME="$SKELETON_NAME" LAKE_SKELETON_ROOT="$ROOT" LAKE_SKELETON_DATA_DIR="$DATA_DIR" \
-      docker compose -p "$PROJECT" -f "$COMPOSE_FILE" --env-file "$ENV_FILE" "$@"
-  fi
+  local compose_name=""
+  [ "$NAME_IS_DEFAULT" = 1 ] || compose_name="$SKELETON_NAME"
+  LAKE_SKELETON_NAME="$compose_name" LAKE_SKELETON_ROOT="$ROOT" LAKE_SKELETON_DATA_DIR="$DATA_DIR" \
+    docker compose -p "$PROJECT" -f "$COMPOSE_FILE" --env-file "$ENV_FILE" "$@"
 }
 
 # --- The lake's placement (system_3 #12472, step 1 of #11565) ---------------
@@ -2565,9 +2565,14 @@ case "${1:-}" in
     echo "keyed promoter issued: '$PROMOTER_KEY_NAME' (read-write on landing, write on raw, read-write on staging) + catalog role '$CATALOG_PROMOTER_ROLE' (append only, and its state row)"
     echo "explorer drive issued: schema 'drive' + catalog role '$CATALOG_DRIVE_ROLE' (its records only, no DELETE)"
     echo "their read-only-ness is PROVEN by 'verify', not asserted here — run it next"
-    echo "explorer credentials in $DEPLOY_ENV_FILE:"
-    explorer_env_check ||
-      echo "  stale: run 'lake-skeleton.sh explorer-env sync', then recreate explorer-api"
+    if [ "$NAME_IS_DEFAULT" = 1 ]; then
+      echo "explorer credentials in $DEPLOY_ENV_FILE:"
+      explorer_env_check ||
+        echo "  stale: run 'lake-skeleton.sh explorer-env sync', then recreate explorer-api"
+    else
+      # A copy has no explorer, and DEPLOY_ENV_FILE may be the live deploy's.
+      echo "explorer credentials: not checked; a copy ($SKELETON_NAME) has no explorer"
+    fi
     echo "next: 'lake-skeleton.sh seed' to generate fixtures, then 'verify'"
     ;;
 

@@ -729,7 +729,7 @@ mkdir -p "$FAKEBIN"
 cat > "$FAKEBIN/docker" <<'FAKE'
 #!/usr/bin/env bash
 if [ "${1:-}" = "compose" ]; then
-  printf 'compose name=%s\n' "${LAKE_SKELETON_NAME-<unset>}" >> "$DOCKER_LOG"
+  printf 'compose name=%s set=%s\n' "${LAKE_SKELETON_NAME-<unset>}" "${LAKE_SKELETON_NAME+yes}" >> "$DOCKER_LOG"
 else
   printf '%s\n' "$*" >> "$DOCKER_LOG"
 fi
@@ -737,14 +737,14 @@ fi
 exit 0
 FAKE
 chmod +x "$FAKEBIN/docker"
-resolved_names() {  # NAME (empty = unset): prints project, lock, and docker calls
-  local log="$TMPDIR_TEST/docker.$RANDOM.log"
+resolved_names() {  # NAME (empty = unset) [SCRIPT]: prints project, lock, and docker calls
+  local log="$TMPDIR_TEST/docker.$RANDOM.log" script="${2:-./scripts/lake-skeleton.sh}"
   (
     unset LAKE_SKELETON_NAME
     [ -n "$1" ] && export LAKE_SKELETON_NAME="$1"
     export LAKE_SKELETON_ROOT="$TMPDIR_TEST/copyroot" DOCKER_LOG="$log" PATH="$FAKEBIN:$PATH"
-    # shellcheck disable=SC1091
-    source ./scripts/lake-skeleton.sh
+    # shellcheck disable=SC1090
+    source "$script"
     echo "project=$PROJECT lock=$PROMOTE_LOCK_NAME"
     garage_cli status
     catalog_psql -c 'select 1' </dev/null
@@ -757,14 +757,24 @@ copy_out="$(resolved_names lscopy-t)"
 assert_eq "copy: project and lock follow the name" "project=aspirant-lscopy-t lock=lake-promote-lscopy-t.lock" \
   "$(head -1 <<<"$copy_out")"
 assert_eq "copy: garage, catalog and health calls address the copy's containers" \
-  "exec -e GARAGE_CONFIG_FILE=/etc/garage/garage.toml lscopy-t-garage /garage status|exec -i lscopy-t-catalog psql -v ON_ERROR_STOP=1 -U ducklake -d lake_catalog_skeleton -c select 1|inspect -f {{.State.Health.Status}} lscopy-t-catalog|compose name=lscopy-t" \
+  "exec -e GARAGE_CONFIG_FILE=/etc/garage/garage.toml lscopy-t-garage /garage status|exec -i lscopy-t-catalog psql -v ON_ERROR_STOP=1 -U ducklake -d lake_catalog_skeleton -c select 1|inspect -f {{.State.Health.Status}} lscopy-t-catalog|compose name=lscopy-t set=yes" \
   "$(tail -n +2 <<<"$copy_out" | paste -sd'|')"
 live_out="$(resolved_names "")"
 assert_eq "unset: project and lock are the live ones" "project=aspirant-lake-skeleton lock=lake-promote.lock" \
   "$(head -1 <<<"$live_out")"
 assert_eq "unset: the docker calls address today's containers" \
-  "exec -e GARAGE_CONFIG_FILE=/etc/garage/garage.toml lake-skeleton-garage /garage status|exec -i lake-skeleton-catalog psql -v ON_ERROR_STOP=1 -U ducklake -d lake_catalog_skeleton -c select 1|inspect -f {{.State.Health.Status}} lake-skeleton-catalog|compose name=<unset>" \
+  "exec -e GARAGE_CONFIG_FILE=/etc/garage/garage.toml lake-skeleton-garage /garage status|exec -i lake-skeleton-catalog psql -v ON_ERROR_STOP=1 -U ducklake -d lake_catalog_skeleton -c select 1|inspect -f {{.State.Health.Status}} lake-skeleton-catalog|compose name= set=yes" \
   "$(tail -n +2 <<<"$live_out" | paste -sd'|')"
+# Set and empty, not unset: compose reads an unset variable from --env-file, so
+# a stray LAKE_SKELETON_NAME line in the live env file would rename the live
+# services (security c97355). Control: the earlier `env -u` form shows unset.
+sed 's|^  LAKE_SKELETON_NAME="\$compose_name" |  env -u LAKE_SKELETON_NAME |' \
+  scripts/lake-skeleton.sh > "$TMPDIR_TEST/nc_envu.sh"
+if [ "$(resolved_names "" "$TMPDIR_TEST/nc_envu.sh" | tail -1)" = "compose name=<unset> set=" ]; then
+  PASS=$((PASS + 1)); echo "[PASS] negative control: an unset name to compose is seen as unset"
+else
+  FAIL=$((FAIL + 1)); echo "[FAIL] negative control: an unset name to compose is seen as unset"
+fi
 
 # name_check: a copy's limits.
 name_check_rc() {  # NAME ROOT DATA_DIR VERB [SUBVERB]; empty = unset
@@ -792,7 +802,9 @@ for v in "explorer-env sync" explorer-decrypt-up lake-key-load move-layers backu
   assert_eq "name_check: a copy may not run '$v'" "1:yes" \
     "$rc:$(grep -q 'acts on the live deploy' "$TMPDIR_TEST/nc.err" && echo yes || echo no)"
 done
-assert_eq "name_check: a copy with no LAKE_SKELETON_ROOT is refused" "1" "$(name_check_rc lscopy-t "" "" up)"
+rc="$(name_check_rc lscopy-t "" "" up)"
+assert_eq "name_check: a copy with no LAKE_SKELETON_ROOT is refused, for that reason" "1:yes" \
+  "$rc:$(grep -q 'LAKE_SKELETON_ROOT is unset' "$TMPDIR_TEST/nc.err" && echo yes || echo no)"
 for r in /lake/lake-skeleton /lake/lake-skeleton/ /lake/lake-skeleton/sub /lake /lake/x/../lake-skeleton /; do
   assert_eq "name_check: a copy's root $r is refused" "1" "$(name_check_rc lscopy-t "$r" "$CR/data" up)"
 done
