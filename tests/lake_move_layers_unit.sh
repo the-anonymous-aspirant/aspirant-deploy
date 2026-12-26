@@ -96,6 +96,9 @@ garage_cli() {
 }
 explorer_env_sync() { echo "explorer-sync" >> "$CALLS"; }
 move_layers_start() { echo "start" >> "$CALLS"; }
+# The catalog lock (#14737): recorded, and refused when FAKE_LOCK_RC is set.
+# The real psql coprocess is covered by tests/lake_skeleton_move_unit.sh.
+catalog_lock_take() { echo "catalog-lock" >> "$CALLS"; return "${FAKE_LOCK_RC:-0}"; }
 
 OLD_ENV="LAKE_S3_BUCKET=lake-skeleton-bronze
 LAKE_S3_STAGING_BUCKET=lake-skeleton-staging
@@ -187,6 +190,38 @@ if [ -n "$lock_at" ] && [ -n "$marker_at" ] && [ -n "$writers_at" ] && [ -n "$ru
 else
   fail "order: lock $lock_at, marker $marker_at, writers $writers_at, move $run_at"
 fi
+
+# --- the catalog lock (system_3 #14737) ---------------------------------------------
+# Taken after the stack starts (the lock lives in the catalog) and before the
+# writers check, as the verb runs, not only as its text reads.
+reset "$OLD_ENV"
+run_move
+up_at="$(grep -n -m1 '^compose up -d garage catalog' "$CALLS" | cut -d: -f1)"
+clock_at="$(grep -n -m1 '^catalog-lock$' "$CALLS" | cut -d: -f1)"
+ps_at="$(grep -n -m1 '^docker ps' "$CALLS" | cut -d: -f1)"
+if [ -n "$up_at" ] && [ -n "$clock_at" ] && [ -n "$ps_at" ] &&
+   [ "$up_at" -lt "$clock_at" ] && [ "$clock_at" -lt "$ps_at" ]; then
+  pass "catalog lock: taken after the catalog starts and before the writers check"
+else
+  fail "catalog lock order: up $up_at, lock $clock_at, writers $ps_at"
+fi
+reset "$OLD_ENV"
+export FAKE_LOCK_RC=1
+run_move
+check "catalog lock refused: refuses" "1" "$MOVE_RC"
+check "catalog lock refused: move_layers.py is not run" "0" "$(calls ' run ')"
+check "catalog lock refused: the marker this run wrote is taken back" "1" "$([ -e "$MARKER" ] || echo 1)"
+check "catalog lock refused: the env file is unchanged" "$OLD_ENV" "$(cat "$ENV_FILE")"
+unset FAKE_LOCK_RC
+# Negative control: a move_layers with the take cut out runs to the move with no lock.
+eval "$(declare -f move_layers | sed 's/^\( *\)if ! catalog_lock_take; then$/\1if false; then/' |
+        sed '1s/^move_layers /move_layers_neg /')"
+reset "$OLD_ENV"
+# In a subshell, as run_move: the verb's flock on fd 9 must end with it.
+MOVE_RC=0; ( move_layers_neg ) >/dev/null 2>&1 || MOVE_RC=$?
+check "negative control: with the take removed, no lock is recorded, so the order check can go red" \
+  "0" "$(calls '^catalog-lock$')"
+unset -f move_layers_neg
 
 # --- the move fails part way ------------------------------------------------------
 
