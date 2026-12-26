@@ -12,7 +12,8 @@
 #   lake-skeleton.sh list-staged
 #                              mirror what waits in landing into the catalog
 #                              (system_3 #11615; run every 5 minutes by cron)
-#   lake-skeleton.sh verify    run the acceptance checks (bucket + catalog)
+#   lake-skeleton.sh verify    run the acceptance checks (bucket + catalog), then
+#                              the Gmail key holder's network check (#14171)
 #   lake-skeleton.sh verify-at-rest
 #                              prove data on disk is envelope-encrypted (#4273)
 #   lake-skeleton.sh explorer-env [check|sync]
@@ -27,6 +28,9 @@
 #                              type its key at the terminal (#10777, #12965)
 #   lake-key-load              after a restart, type the KEK once and hand it
 #                              to every holder awaiting it (#14103)
+#   lake-skeleton.sh gmail-holder-up
+#                              build and start the Gmail key holder, which then
+#                              awaits the key (system_3 #14171)
 #   lake-skeleton.sh status    show containers, published ports, and disk use
 #   lake-skeleton.sh down      stop the stack, keep the scratch data
 #   lake-skeleton.sh destroy   stop the stack and delete every byte it owns,
@@ -2151,7 +2155,7 @@ key_read_checked() {
 #                          code is the holder's
 # A holder that is added (the Gmail pull's, #14104; the promoter, #12389)
 # adds its name here and its two functions below.
-KEY_HOLDERS=(explorer-api)
+KEY_HOLDERS=(explorer-api gmail-holder)
 
 # explorer_api_lock: takes explorer-api's writer lock on fd 8 and sets
 # lock_file, or returns 1 while the host-side unit that brings an exited
@@ -2177,6 +2181,136 @@ holder_explorer_api_deliver() {
     (cd "$deploy_dir" && docker compose --profile explorer exec -T explorer-api accept_key) ||
     accept_rc=$?
   return "$accept_rc"
+}
+
+# The Gmail key holder (system_3 #14171). Both ends exec its own program as the
+# container's user, so the socket's SO_PEERCRED check sees the holder's uid.
+# `state` prints "awaiting_key" or "loaded <4 hex>", and nothing when the
+# holder is not running, which lake-key-load names and skips. `accept` reads
+# the key on stdin, at most 65 bytes, and exits 0 only on `loaded`. It is in
+# the lake project, so it goes through this script's own `compose`.
+GMAIL_HOLDER_PROGRAM=/work/scripts/gmail/gmail_key_holder.py
+
+holder_gmail_holder_state() {
+  compose --profile gmail-holder exec -T gmail-holder python "$GMAIL_HOLDER_PROGRAM" state \
+    2>/dev/null || true
+}
+
+holder_gmail_holder_deliver() {
+  local accept_rc=0
+  printf '%s' "$_decrypt_hex" |
+    compose --profile gmail-holder exec -T gmail-holder python "$GMAIL_HOLDER_PROGRAM" accept ||
+    accept_rc=$?
+  return "$accept_rc"
+}
+
+# --- the Gmail key holder's network (system_3 #14171) -------------------------
+#
+# c83518 condition 4 on #12990: no route from the holder to explorer-api.
+# explorer-api is on `lake` and `explorer_api` and has no auth of its own, so
+# the holder is on its own bridge, `gmail_holder`, with garage and catalog.
+# This check proves it by attempt (security c97148 on #14171):
+#   1. static: the rendered gmail-holder service is on gmail_holder only, with
+#      no network_mode and no published port;
+#   2. explorer-api is found, by its compose service label (or by name, from
+#      LAKE_VERIFY_EXPLORER_CONTAINER), with at least one IP and no published
+#      port. Found nowhere, or with no IP, is a FAIL, never a pass;
+#   3. a throwaway probe, the holder's image on gmail_holder, must reach
+#      garage:3900 and catalog:5432 (the positive control), and then must
+#      fail to reach :8000 on every one of explorer-api's IPs.
+# The probe is a new container, never an exec into the holder, which may hold
+# the key. It runs no key and mounts nothing. Returns 1 on any failure.
+holder_network_check() {
+  local rc=0 rendered verdict explorers explorer ips ports net
+  echo "=== the Gmail key holder's network (system_3 #14171) ==="
+  rendered="$(compose --profile gmail-holder config --no-interpolate --format json 2>/dev/null || true)"
+  verdict="$(printf '%s' "$rendered" | python3 -c '
+import json, sys
+try:
+    svc = json.load(sys.stdin)["services"]["gmail-holder"]
+except (ValueError, KeyError):
+    print("bad: the compose file has no gmail-holder service")
+    sys.exit()
+nets = sorted((svc.get("networks") or {}).keys())
+if svc.get("network_mode") or nets != ["gmail_holder"] or svc.get("ports"):
+    print("bad: network_mode %r, networks %r, ports %r" % (svc.get("network_mode"), nets, svc.get("ports")))
+else:
+    print("ok")
+')"
+  if [ "$verdict" = "ok" ]; then
+    echo "  [PASS] gmail-holder is on gmail_holder only, with no published port"
+  else
+    echo "  [FAIL] gmail-holder's networks: $verdict"
+    rc=1
+  fi
+
+  # explorer-api is in the deploy's own compose project, whatever it is named,
+  # so every running explorer-api container is probed, on every IP it has.
+  explorers="${LAKE_VERIFY_EXPLORER_CONTAINER:-}"
+  if [ -z "$explorers" ]; then
+    explorers="$(docker ps -q --filter label=com.docker.compose.service=explorer-api || true)"
+  fi
+  ips=""
+  ports=""
+  for explorer in $explorers; do
+    ips="$ips $(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$explorer" 2>/dev/null || true)"
+    ports="$ports $(docker inspect -f '{{range $p, $b := .NetworkSettings.Ports}}{{if $b}}{{$p}} {{end}}{{end}}' "$explorer" 2>/dev/null || true)"
+  done
+  ips="$(printf '%s' "$ips" | tr -s ' ' | sed 's/^ //; s/ $//')"
+  ports="$(printf '%s' "$ports" | tr -s ' ' | sed 's/^ //; s/ $//')"
+  if [ -z "$ips" ]; then
+    echo "  [FAIL] explorer-api: no running container with an IP was found, so the" \
+         "holder's lack of a route to it cannot be shown (a check with nothing to try is not a pass)"
+    return 1
+  fi
+  if [ -n "$ports" ]; then
+    echo "  [FAIL] explorer-api publishes a host port ($ports): the bridge gateway would be a route to it"
+    rc=1
+  else
+    echo "  [PASS] explorer-api publishes no host port"
+  fi
+
+  net="${PROJECT}_gmail_holder"
+  if ! docker network inspect "$net" >/dev/null 2>&1; then
+    echo "  [FAIL] the network $net does not exist; run '$0 up' first"
+    return 1
+  fi
+  if ! compose --progress quiet --profile gmail-holder build -q gmail-holder >/dev/null; then
+    echo "  [FAIL] the holder image could not be built, so the probe did not run"
+    return 1
+  fi
+  # shellcheck disable=SC2086  # one argument per IP
+  if docker run --rm --pull never --network "$net" --cap-drop ALL --read-only \
+      --security-opt no-new-privileges:true --entrypoint python \
+      aspirant-gmail-holder:local -c '
+import socket, sys
+def reach(host, port):
+    try:
+        with socket.create_connection((host, port), timeout=3):
+            return True
+    except OSError:
+        return False
+ok = True
+for host, port in (("garage", 3900), ("catalog", 5432)):
+    if reach(host, port):
+        print("  [PASS] the probe reaches %s:%d (positive control)" % (host, port))
+    else:
+        print("  [FAIL] the probe cannot reach %s:%d, so a refusal below would prove nothing" % (host, port))
+        ok = False
+if ok:
+    for ip in sys.argv[1:]:
+        if reach(ip, 8000):
+            print("  [FAIL] the probe reaches explorer-api at %s:8000" % ip)
+            ok = False
+        else:
+            print("  [PASS] no route to explorer-api at %s:8000" % ip)
+sys.exit(0 if ok else 1)
+' $ips; then
+    :
+  else
+    rc=1
+  fi
+  return "$rc"
 }
 
 # --- backup (system_3 #14250, B1 of #12473) ---------------------------------
@@ -2577,7 +2711,56 @@ case "${1:-}" in
     ;;
 
   verify)
-    compose --profile client run --rm duckdb /work/verify.py
+    verify_rc=0
+    compose --profile client run --rm duckdb /work/verify.py || verify_rc=$?
+    echo
+    holder_network_check || verify_rc=1
+    exit "$verify_rc"
+    ;;
+
+  gmail-holder-up)
+    # Build and start the Gmail key holder (system_3 #14171). It then awaits
+    # the key: run lake-key-load. Refuses first, changing nothing, when what
+    # the holder mounts or needs is missing: a missing bind source would be
+    # created by dockerd as an empty root-owned directory.
+    secrets="${GMAIL_SECRETS_DIR:-$HOME/secrets}"
+    staging="${GMAIL_STAGING_DIR:-/data/gmail}"
+    for path in "$secrets/gmail" "$staging"; do
+      if [ ! -d "$path" ]; then
+        echo "refusing: $path does not exist; the holder mounts it. Nothing was started." >&2
+        exit 1
+      fi
+    done
+    if [ ! -f "$secrets/gmail-oauth-client.json" ]; then
+      echo "refusing: $secrets/gmail-oauth-client.json does not exist; the holder mounts it." \
+           "Nothing was started." >&2
+      exit 1
+    fi
+    for var in LAKE_S3_GMAIL_HOLDER_ACCESS_KEY LAKE_S3_GMAIL_HOLDER_SECRET_KEY \
+               LAKE_CATALOG_GMAIL_INGEST_DSN LAKE_CATALOG_GMAIL_LINKER_DSN LAKE_KEK_FINGERPRINT; do
+      value="$(env_get "$ENV_FILE" "$var")"
+      if [ -z "$value" ] || [ "$value" = "pending" ]; then
+        echo "refusing: $var is not set in $ENV_FILE (run '$0 up' first). Nothing was started." >&2
+        exit 1
+      fi
+    done
+    compose --profile gmail-holder build -q gmail-holder
+    # garage and catalog join gmail_holder: if they were started before that
+    # network existed in this file, this recreates them (a short lake restart).
+    GMAIL_HOLDER_UID="$(id -u)" GMAIL_HOLDER_GID="$(id -g)" \
+      compose --profile gmail-holder up -d gmail-holder
+    tries=0
+    state=""
+    until state="$(holder_gmail_holder_state)"; [ "${state%% *}" = "awaiting_key" ] || [ "${state%% *}" = "loaded" ]; do
+      tries=$((tries + 1))
+      if [ "$tries" -gt 30 ]; then
+        echo "the holder did not report a state within 60 s; its log (ids and counts only):" >&2
+        compose --profile gmail-holder logs --tail 20 gmail-holder >&2 || true
+        exit 1
+      fi
+      sleep 2
+    done
+    echo "gmail-holder: ${state}. Load the key with: $0 lake-key-load"
     ;;
 
   verify-at-rest)
@@ -2861,7 +3044,7 @@ case "${1:-}" in
     ;;
 
   *)
-    sed -n '3,45p' "${BASH_SOURCE[0]}"
+    sed -n '3,49p' "${BASH_SOURCE[0]}"
     exit 1
     ;;
 esac

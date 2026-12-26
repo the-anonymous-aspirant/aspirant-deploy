@@ -63,6 +63,9 @@ services:
       GARAGE_CONFIG_FILE: /etc/garage/garage.toml
     networks:
       - lake
+      # The Gmail key holder's bridge (system_3 #14171): the holder reaches
+      # garage by name there, and shares no network with explorer-api.
+      - gmail_holder
     healthcheck:
       # /health is Garage's admin-API liveness endpoint; it answers without a
       # token and turns green only once a cluster layout has been applied.
@@ -92,6 +95,8 @@ services:
       - ${LAKE_SKELETON_ROOT:-/lake/lake-skeleton}/catalog:/var/lib/postgresql/data
     networks:
       - lake
+      # As garage: the Gmail key holder's way to the catalog (system_3 #14171).
+      - gmail_holder
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "ducklake", "-d", "lake_catalog_skeleton"]
       interval: 10s
@@ -360,6 +365,91 @@ services:
     networks:
       - lake
 
+  # The Gmail key holder (system_3 #14171, #14104-B3; security c83518 on
+  # #12990, conditions 3 to 6). A long-running service that holds the lake KEK
+  # in memory between restarts and runs the daily pull, ingest and link as
+  # plain processes (scripts/gmail/gmail_key_holder.py). After a restart it
+  # starts awaiting the key; `lake-skeleton.sh lake-key-load` hands it over
+  # (it is in KEY_HOLDERS). Started by `lake-skeleton.sh gmail-holder-up`,
+  # never by a plain `up`: its profile keeps it out until the operator's
+  # install (docs/LAKE_SKELETON.md, "The Gmail key holder").
+  #
+  # Condition 4's hardening, item for item: no core files, every capability
+  # dropped but IPC_LOCK (for the key buffer's mlock), no new privileges, a
+  # read-only root, a memory limit, and the invoking user, not root. No
+  # docker socket, no port, no secret file: the key reaches it only on the
+  # socket in its own tmpfs, from `accept`.
+  #
+  # Its network is `gmail_holder` only, never `lake` and never garage's
+  # namespace: explorer-api is on `lake` and `explorer_api`, has no auth of
+  # its own, and with decrypt on serves decrypted objects. `verify` proves
+  # the holder has no route to it.
+  #
+  # Credentials: its own Garage key (write on raw, read-write on the staging
+  # layer) and the append-only `gmail_ingest` role (system_3 #14169, #14215),
+  # passed under the names lake_ingest.py reads; and the linker's own role for
+  # the link step. Never the runner's key or the owner's DSN.
+  gmail-holder:
+    logging: *default-logging
+    build:
+      context: .
+      dockerfile: Dockerfile-GmailHolder
+    image: aspirant-gmail-holder:local
+    container_name: lake-skeleton-gmail-holder
+    profiles: ["gmail-holder"]
+    restart: unless-stopped
+    depends_on:
+      garage:
+        condition: service_healthy
+      catalog:
+        condition: service_healthy
+    command: ["/work/scripts/gmail/gmail_key_holder.py", "serve"]
+    user: "${GMAIL_HOLDER_UID:-1000}:${GMAIL_HOLDER_GID:-1000}"
+    working_dir: /tmp
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [IPC_LOCK]
+    security_opt:
+      - no-new-privileges:true
+    ulimits:
+      core: 0
+    mem_limit: 2g
+    environment:
+      HOME: /holder-home
+      LAKE_CATALOG_DSN: ${LAKE_CATALOG_GMAIL_INGEST_DSN:-}
+      LAKE_CATALOG_GMAIL_LINKER_DSN: ${LAKE_CATALOG_GMAIL_LINKER_DSN:-}
+      <<: *lake-buckets
+      LAKE_S3_ENDPOINT: garage:3900
+      LAKE_S3_REGION: garage
+      AWS_ACCESS_KEY_ID: ${LAKE_S3_GMAIL_HOLDER_ACCESS_KEY:-}
+      AWS_SECRET_ACCESS_KEY: ${LAKE_S3_GMAIL_HOLDER_SECRET_KEY:-}
+      GMAIL_SECRETS_DIR: /secrets/gmail
+      GMAIL_CLIENT_JSON: /secrets/gmail-oauth-client.json
+      # A one-way hash, not secret: both halves check the key against it. No
+      # other LAKE_KEK* may be set here; the holder refuses to start if one is.
+      LAKE_KEK_FINGERPRINT: ${LAKE_KEK_FINGERPRINT:-}
+      LAKE_KEK_VERSION: ${LAKE_KEK_VERSION:-1}
+    tmpfs:
+      # The key socket's directory: a tmpfs of its own, which the holder
+      # requires (is_own_tmpfs), owned by the holder's user, 0700.
+      - /run/gmail-holder:mode=0700,uid=${GMAIL_HOLDER_UID:-1000},gid=${GMAIL_HOLDER_GID:-1000},size=65536,noexec,nosuid,nodev
+      - /tmp:mode=0700,uid=${GMAIL_HOLDER_UID:-1000},gid=${GMAIL_HOLDER_GID:-1000},size=268435456,nosuid,nodev
+    volumes:
+      # Code only, read-only: the holder, its children and the kek and lake
+      # modules they import, at the paths gmail_key_holder.py computes.
+      - ./scripts:/work/scripts:ro
+      # The envelope-encrypted OAuth token, read-write as for gmail.sh (the
+      # pull refreshes it), and the operator's Desktop client, read-only.
+      - ${GMAIL_SECRETS_DIR:-${HOME}/secrets}/gmail:/secrets/gmail
+      - ${GMAIL_SECRETS_DIR:-${HOME}/secrets}/gmail-oauth-client.json:/secrets/gmail-oauth-client.json:ro
+      # The export staging directory on the LUKS volume, as for gmail.sh pull.
+      - ${GMAIL_STAGING_DIR:-/data/gmail}:/staging
+      # The duckdb extensions, from the host cache, read-only (#5366), under
+      # this service's HOME, since it does not run as root.
+      - ${LAKE_DUCKDB_EXT_DIR:-${HOME}/.duckdb/extensions}:/holder-home/.duckdb/extensions:ro
+    networks:
+      - gmail_holder
+
 networks:
   lake:
     # Project-local bridge. Not attached to aspirant-online_default: the
@@ -396,4 +486,13 @@ networks:
     # or the operator's "for now" is revisited. Recorded here rather than in a
     # task thread because a permission whose expiry nobody wrote down is a
     # permanent one.
+    driver: bridge
+  # The Gmail key holder's bridge (system_3 #14171; security c83518 condition
+  # 4 on #12990). Its members are the holder, garage and catalog, and nothing
+  # else: explorer-api is on `lake` and on its own `explorer_api`, so the
+  # holder shares no network with it. Not internal: the holder's pull needs
+  # egress to Google. garage and catalog already have egress through `lake`,
+  # so joining this gives them nothing new. Re-derive before any other
+  # service joins it.
+  gmail_holder:
     driver: bridge
