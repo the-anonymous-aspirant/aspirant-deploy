@@ -179,14 +179,18 @@ class Promoter:
 
         with self.key.lock:
             kek = self.key.key_bytes()
-        con = None
+        con = drive = None
         try:
             con = self.deps.lake_connection()
+            # The drive's records (system_3 #14179): this role files its own
+            # upload through drive.take_upload and drive.file_upload, and
+            # touches no drive table (security c97265).
+            drive = self.deps.drive_records()
             try:
                 summary = self.deps.promote_keyed(
                     s3=s3, store=self.deps.store(con), kek=kek,
                     expected_fingerprint=key_holder.expected_fingerprint(self.env),
-                    catalog_lock=self.deps.catalog_lock(), now=now,
+                    catalog_lock=self.deps.catalog_lock(), now=now, drive=drive,
                 )
             except catalog_lock.LockBusy:
                 log("the catalog lock is held by another promotion or a move verb;"
@@ -194,6 +198,8 @@ class Promoter:
                 return "lock_busy"
         finally:
             kek[:] = b"\x00" * len(kek)
+            if drive is not None:
+                drive.close()
             if con is not None:
                 try:
                     con.close()
@@ -214,9 +220,10 @@ def report(summary: dict) -> None:
     run = f"run {summary['run_id']}" if summary.get("ledger_row") else "no ledger row"
     log(f"{summary['status']}; {summary['uploads_seen']} staged, {summary['written_high']} promoted,"
         f" {summary['skipped']} duplicates cleaned, {summary['left_for_normal_run']} left for the"
-        f" normal run, {len(summary['failed'])} failed; {run}")
+        f" normal run, {summary.get('in_trash', 0)} in Trash, {len(summary['failed'])} failed; {run}")
     for failure in summary["failed"]:
-        log(f"  failed {failure['upload_id']}: {failure['error_class']}")
+        reason = f" {failure['reason']}" if failure.get("reason") else ""
+        log(f"  failed {failure['upload_id']}: {failure['error_class']}{reason}")
 
 
 class RealDeps:
@@ -252,6 +259,11 @@ class RealDeps:
         from lake_ingest import DuckDBCatalogStore
 
         return DuckDBCatalogStore(con)
+
+    def drive_records(self):
+        from drive_records import DriveRecords
+
+        return DriveRecords.connect(self.env["LAKE_CATALOG_DSN"])
 
     def catalog_lock(self):
         import catalog_lock
