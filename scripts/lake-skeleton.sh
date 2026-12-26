@@ -397,6 +397,53 @@ catalog_psql() {
     psql -v ON_ERROR_STOP=1 -U ducklake -d lake_catalog_skeleton "$@"
 }
 
+# --- The one catalog lock (system_3 #14737) -----------------------------------
+#
+# Every promotion takes a Postgres session advisory lock on this key
+# (scripts/lake/catalog_lock.py, LOCK_KEY; the bytes spell "lakeprom"). The
+# keyed promoter runs in a container and cannot see the host flock, so the
+# three stop-window verbs (move, move-layers, restore-rows) take this lock too,
+# besides the flock: no promotion commits while they run (R2 c95635 finding 3).
+#
+# The lock lives in a psql session in the catalog container, run as a
+# coprocess of this shell. Nothing releases it by hand: when this shell
+# exits, by any path, the coprocess's stdin closes, psql ends, and Postgres
+# frees the session's lock. A killed verb therefore cannot leave it held.
+CATALOG_LOCK_KEY=7809641312259567469
+CATALOG_LOCK_WAIT_S="${CATALOG_LOCK_WAIT_S:-600}"
+
+# catalog_lock_take: hold the lock for the rest of this shell, waiting up to
+# CATALOG_LOCK_WAIT_S. Returns 1, naming why, if it cannot.
+catalog_lock_take() {
+  local answer waited=0
+  coproc CATALOG_LOCK {
+    docker exec -i -e PGAPPNAME=lake-promote-lock lake-skeleton-catalog \
+      psql -X -q -A -t -v ON_ERROR_STOP=1 -U ducklake -d lake_catalog_skeleton 2>/dev/null
+  }
+  while :; do
+    answer=""
+    printf 'SELECT pg_try_advisory_lock(%s);\n' "$CATALOG_LOCK_KEY" >&"${CATALOG_LOCK[1]}" 2>/dev/null &&
+      IFS= read -r -t 30 -u "${CATALOG_LOCK[0]}" answer 2>/dev/null || answer=""
+    case "$answer" in
+      t) echo "holding the catalog lock (promotions wait until this verb ends)"; return 0 ;;
+      f) ;;
+      *) echo "refusing: cannot take the catalog lock; the catalog did not answer" >&2
+         return 1 ;;
+    esac
+    if [ "$waited" -ge "$CATALOG_LOCK_WAIT_S" ]; then
+      echo "refusing: the catalog lock has been held for ${CATALOG_LOCK_WAIT_S}s;" \
+           "a promotion run is still going" >&2
+      return 1
+    fi
+    sleep 2
+    waited=$((waited + 2))
+  done
+}
+
+catalog_running() {
+  [ -n "$(docker ps -q --filter name=^lake-skeleton-catalog$)" ]
+}
+
 # Upsert a key into $ENV_FILE.
 #
 # NOT a bare `sed -i "s|^KEY=.*|KEY=$v|"`. That is what the file used before,
@@ -1615,6 +1662,16 @@ move_lake() {
     return 1
   fi
 
+  # 2b. The catalog lock (#14737), so a keyed run in flight ends before the
+  # stop. `down` below stops the catalog, which ends the lock's session. With
+  # the catalog not running, no promotion can commit, so there is no lock to
+  # take: the one case this verb goes on without it.
+  if catalog_running; then
+    catalog_lock_take || return 1
+  else
+    echo "the catalog is not running, so no promotion can commit; no catalog lock to take"
+  fi
+
   # 3. Stop the stack as it runs now, from the old tree's env file.
   echo "stopping the stack ($PROJECT)"
   LAKE_SKELETON_ROOT="$from" LAKE_SKELETON_DATA_DIR="$from/garage/data" \
@@ -1826,6 +1883,14 @@ move_layers() {
     return 1
   fi
 
+  # 4b. The catalog lock (#14737), held to the end of this verb: the keyed
+  # promoter cannot see the flock above, and must not commit mid-copy. A
+  # refusal here is before any copy, so the marker this run wrote goes too.
+  if ! catalog_lock_take; then
+    [ "$created" = "1" ] && rm -f -- "$marker"
+    return 1
+  fi
+
   # 5. No writer may run while the lake is copied.
   rc=0
   running="$(lake_writers_running)" || rc=$?
@@ -1966,6 +2031,9 @@ restore_rows() {
          "nothing was granted or copied" >&2
     return 1
   fi
+  # The catalog lock (#14737), held to the end of this verb: the keyed
+  # promoter cannot see the flock above, and must not commit mid-restore.
+  catalog_lock_take || return 1
   rc=0
   running="$(lake_writers_running)" || rc=$?
   if [ "$rc" != "0" ] || [ -n "$running" ]; then
@@ -2542,6 +2610,18 @@ case "${1:-}" in
     # The promotion lock is already held here: it is taken above
     # `stage_real_kek`, see there.
     shift
+    # The image and the code change together (security c97160 condition 2 on
+    # system_3 #14737): auto-pull moves scripts/ within 5 minutes of a merge,
+    # but `compose run` builds only when the image is absent, so a runner that
+    # imports a new dependency would fail every 5 minutes on the old image.
+    # The build is cached and quick when nothing changed. `promoter-normal`
+    # and `duckdb` share the image, so one build serves both modes. A build
+    # that fails stops here: nothing runs on the image from before.
+    if ! compose --progress quiet --profile client build -q promoter-normal >/dev/null; then
+      echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) promote: refused; the lake client image did not" \
+           "build, so nothing ran on the image from before" >&2
+      exit 1
+    fi
     if [ "$promote_normal_only" = "1" ]; then
       # `--progress quiet`: the cron log keeps the runner's one line per run,
       # not compose's container-state lines every 5 minutes.

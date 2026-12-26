@@ -85,6 +85,10 @@ garage_cli() {
   return 0
 }
 
+# The catalog lock (#14737): recorded, and refused when FAKE_LOCK_RC is set.
+# The real psql coprocess is covered by tests/lake_skeleton_move_unit.sh.
+catalog_lock_take() { echo "catalog-lock" >> "$CALLS"; return "${FAKE_LOCK_RC:-0}"; }
+
 LAYER_ENV="LAKE_S3_RAW_BUCKET=lake-raw
 LAKE_S3_ACCESS_KEY=GKstub"
 
@@ -94,7 +98,7 @@ reset() {
   printf '%s\n' "$LAYER_ENV" > "$ENV_FILE"
   printf 'MOVE_OLD_BUCKET=%s\nMOVE_OLD_LANDING_BUCKET=lake-skeleton-staging\n' "$OLD" > "$MOVED"
   : > "$CALLS"
-  unset FAKE_RUN_RC FAKE_RUN_DIES FAKE_RUNNING FAKE_DOCKER_RC FAKE_KEYS_LEFT FAKE_ALLOW_RC
+  unset FAKE_RUN_RC FAKE_RUN_DIES FAKE_RUNNING FAKE_DOCKER_RC FAKE_KEYS_LEFT FAKE_ALLOW_RC FAKE_LOCK_RC
 }
 calls() { grep -c -- "$1" "$CALLS"; }
 line_of() { grep -n -m1 -- "$1" "$CALLS" | cut -d: -f1; }
@@ -185,6 +189,31 @@ check "a grant that cannot be shown gone: returns 1" "1" "$RC"
 check "and warns that the lake key may still read the old bucket" "1" "$(grep -c '^WARNING: the lake key may still read' <<<"$OUT")"
 check "and the hint names restore-rows, not move-layers" "1" "$(grep -c 'then run restore-rows again' <<<"$OUT")"
 check "and does not call it done" "0" "$(grep -c 'next:' <<<"$OUT")"
+
+# --- the catalog lock (system_3 #14737) -------------------------------------------
+# Taken after the stack starts (the lock lives in the catalog) and before the
+# writers check, so no keyed promotion commits while the rows are restored.
+reset; run_restore DS-2026-0001 10
+up_at="$(line_of '^compose up -d garage catalog')"
+clock_at="$(line_of '^catalog-lock$')"
+ps_at="$(line_of '^docker ps')"
+if [ -n "$up_at" ] && [ -n "$clock_at" ] && [ -n "$ps_at" ] &&
+   [ "$up_at" -lt "$clock_at" ] && [ "$clock_at" -lt "$ps_at" ]; then
+  pass "catalog lock: taken after the catalog starts and before the writers check"
+else
+  fail "catalog lock order: up $up_at, lock $clock_at, writers $ps_at"
+fi
+reset; FAKE_LOCK_RC=1 run_restore DS-2026-0001 10
+check "catalog lock refused: refuses" "1" "$RC"
+check "and grants nothing" "0" "$(calls 'garage bucket allow')"
+check "and runs no restore" "0" "$(calls ' run ')"
+# Negative control: a restore_rows with the take cut out restores with no lock.
+eval "$(declare -f restore_rows | sed 's/^\( *\)catalog_lock_take || return 1;*$/\1:/' |
+        sed '1s/^restore_rows /restore_rows_neg /')"
+reset; ( restore_rows_neg DS-2026-0001 10 ) >/dev/null 2>&1
+check "negative control: with the take removed, no lock is recorded, so the order check can go red" \
+  "0" "$(calls '^catalog-lock$')"
+unset -f restore_rows_neg
 
 # --- the usage text -------------------------------------------------------------
 

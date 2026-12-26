@@ -38,6 +38,16 @@ cat > "$FAKE_BIN/docker" <<'EOF'
 echo "docker $* [ROOT=${LAKE_SKELETON_ROOT:-} DATA=${LAKE_SKELETON_DATA_DIR:-}]" >> "$FAKE_CALLS"
 case "${1:-}" in
   inspect) echo healthy ;;
+  # The catalog lock (#14737): `ps` names the catalog only when the test says
+  # it runs; the lock's psql answers each try with FAKE_LOCK_ANSWER (t or f).
+  ps) case "$*" in *name=^lake-skeleton-catalog\$*) [ -n "${FAKE_CATALOG_UP:-}" ] && echo c4741 ;; esac ;;
+  exec) case "$*" in *PGAPPNAME=lake-promote-lock*psql*)
+          while IFS= read -r line; do
+            case "$line" in *pg_try_advisory_lock*)
+              echo "lock-try" >> "$FAKE_CALLS"; echo "${FAKE_LOCK_ANSWER:-t}" ;; esac
+          done
+          echo "lock-session-ended" >> "$FAKE_CALLS" ;;
+        esac ;;
 esac
 exit 0
 EOF
@@ -382,6 +392,72 @@ else
 fi
 check "compose names no /scratch/lake-skeleton path any more" "0" \
   "$(grep -c '/scratch/lake-skeleton}' docker-compose.lake-skeleton.yml || true)"
+
+# --- 9. The catalog lock (system_3 #14737) ------------------------------------------
+# The keyed promoter cannot see the host flock, so the move also takes the
+# catalog's advisory lock before it stops the stack, when the catalog runs.
+line_of() { grep -n -m1 -- "$1" "$CALLS" | cut -d: -f1; }
+rm -rf "$TMPDIR_TEST/lake" "$TMPDIR_TEST/data"
+make_old "$OLD"
+run move LAKE_SKELETON_MOVE_FROM="$OLD" LAKE_SKELETON_ROOT="$NEW" LAKE_SKELETON_DATA_DIR="$DATA" \
+  FAKE_CATALOG_UP=1
+lock_at="$(line_of 'PGAPPNAME=lake-promote-lock')"
+down_at="$(line_of ' down')"
+if [ "$RC" -eq 0 ] && [ -n "$lock_at" ] && [ -n "$down_at" ] && [ "$lock_at" -lt "$down_at" ] &&
+   grep -q '^lock-try$' "$CALLS"; then
+  ok "catalog up: the move takes the catalog lock before it stops the stack"
+else
+  bad "catalog up: rc=$RC lock_at=$lock_at down_at=$down_at $(tail -n 3 "$TMPDIR_TEST/out.log")"
+fi
+check "the lock uses the promoter's key literal" "1" \
+  "$(grep -c '^CATALOG_LOCK_KEY=7809641312259567469$' scripts/lake-skeleton.sh)"
+# Released on exit: the lock's session ends when the verb's shell does.
+sleep 0.5
+if grep -q '^lock-session-ended$' "$CALLS"; then
+  ok "the lock's session ends with the verb, so the lock is freed"
+else
+  bad "the lock's session did not end with the verb"
+fi
+# Held elsewhere past the wait: refused before anything is stopped.
+rm -rf "$TMPDIR_TEST/lake" "$TMPDIR_TEST/data"
+make_old "$OLD"
+run move LAKE_SKELETON_MOVE_FROM="$OLD" LAKE_SKELETON_ROOT="$NEW" LAKE_SKELETON_DATA_DIR="$DATA" \
+  FAKE_CATALOG_UP=1 FAKE_LOCK_ANSWER=f CATALOG_LOCK_WAIT_S=0
+if [ "$RC" -ne 0 ] && ! grep -q ' down' "$CALLS" && grep -q 'catalog lock has been held' "$TMPDIR_TEST/out.log"; then
+  ok "lock held elsewhere: the move refuses and stops nothing"
+else
+  bad "lock held elsewhere: rc=$RC $(tail -n 3 "$TMPDIR_TEST/out.log")"
+fi
+# Catalog down: no promotion can commit, so the move goes on without the lock.
+rm -rf "$TMPDIR_TEST/lake" "$TMPDIR_TEST/data"
+make_old "$OLD"
+run move LAKE_SKELETON_MOVE_FROM="$OLD" LAKE_SKELETON_ROOT="$NEW" LAKE_SKELETON_DATA_DIR="$DATA"
+if [ "$RC" -eq 0 ] && ! grep -q 'PGAPPNAME=lake-promote-lock' "$CALLS" &&
+   grep -q 'the catalog is not running' "$TMPDIR_TEST/out.log"; then
+  ok "catalog down: the move says so and goes on with no lock to take"
+else
+  bad "catalog down: rc=$RC $(tail -n 3 "$TMPDIR_TEST/out.log")"
+fi
+# Negative control: with the take cut out of a copy of the script, the
+# catalog-up check above would see no lock before the stop.
+NEG="$TMPDIR_TEST/neg"
+mkdir -p "$NEG/scripts"
+cp -r scripts/. "$NEG/scripts/"
+cp docker-compose.lake-skeleton.yml "$NEG/"
+sed -i 's/^    catalog_lock_take || return 1$/    : # negative control/' "$NEG/scripts/lake-skeleton.sh"
+rm -rf "$TMPDIR_TEST/lake" "$TMPDIR_TEST/data"
+make_old "$OLD"
+: > "$CALLS"
+env -u LAKE_SKELETON_ROOT -u LAKE_SKELETON_DATA_DIR LAKE_SKELETON_MOVE_FROM="$OLD" \
+  LAKE_SKELETON_ROOT="$NEW" LAKE_SKELETON_DATA_DIR="$DATA" FAKE_CATALOG_UP=1 \
+  FAKE_CALLS="$CALLS" FAKE_SAFE_PREFIX="$TMPDIR_TEST" XDG_RUNTIME_DIR="$TMPDIR_TEST/run" \
+  ASPIRANT_DEPLOY_ENV_FILE="$TMPDIR_TEST/deploy.env" PATH="$FAKE_BIN:$PATH" \
+  bash "$NEG/scripts/lake-skeleton.sh" move >"$TMPDIR_TEST/out.log" 2>&1 || true
+if ! grep -q 'PGAPPNAME=lake-promote-lock' "$CALLS"; then
+  ok "negative control: with the take removed, no lock precedes the stop, so the check above can go red"
+else
+  bad "negative control: the lock was still taken with the take removed"
+fi
 
 echo
 echo "lake_skeleton_move_unit: $PASS passed, $FAIL failed"

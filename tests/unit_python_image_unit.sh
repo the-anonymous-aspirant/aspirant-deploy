@@ -97,7 +97,7 @@ for line in os.environ["PINS"].split("\n"):
     have = md.version(name)
     if have != want:
         bad.append(f"{name}: {have} installed, {want} pinned")
-for mod in ("duckdb", "pytz", "boto3", "cryptography", "moto", "moto.server"):
+for mod in ("duckdb", "pytz", "boto3", "cryptography", "moto", "moto.server", "psycopg"):
     try:
         importlib.import_module(mod)
     except Exception as e:  # report every failure, not only the first
