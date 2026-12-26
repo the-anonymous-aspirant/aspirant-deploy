@@ -11,6 +11,6 @@
 # google-auth-oauthlib==1.2.1 google-api-python-client==2.154.0 cryptography==46.0.3).
 FROM python:3.12-slim@sha256:a0f57064cbdcd6285fa45f51237ab0b35ea8ebaed06a1f5973e89e19dfb86704
 COPY requirements/gmail.lock.txt /tmp/gmail.lock.txt
-RUN pip install --no-cache-dir --require-hashes -r /tmp/gmail.lock.txt && rm /tmp/gmail.lock.txt
+RUN pip install --no-cache-dir --require-hashes --no-deps --only-binary :all: -r /tmp/gmail.lock.txt && rm /tmp/gmail.lock.txt
 WORKDIR /work
 ENTRYPOINT ["python"]
