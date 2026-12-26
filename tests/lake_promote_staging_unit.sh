@@ -213,6 +213,12 @@ else
   mkdir -p "$VERB_TMP/bin"
   cat > "$VERB_TMP/bin/docker" <<'SHIM'
 #!/usr/bin/env bash
+# The image build before each run (security c97160 condition 2, #14737);
+# DOCKER_FAKE_BUILD_RC fails it.
+if [[ "$*" == *" build -q promoter-normal"* ]]; then
+  echo "BUILD: $*" >> "$DOCKER_FAKE_LOG"
+  exit "${DOCKER_FAKE_BUILD_RC:-0}"
+fi
 if [[ "$*" == *" run --rm "* ]]; then
   hex="unset"; file="unset"
   [[ -n "${LAKE_KEK_HEX:-}" ]] && hex="SET"
@@ -249,6 +255,50 @@ SHIM
   else
     fail "a keyed promote did not reach duckdb as before" "$(cat "$VERB_TMP/docker.log")"
   fi
+
+  # Security c97160 condition 2 (#14737): each run builds the client image
+  # first, so a merged dependency is in the image before the code uses it.
+  run_verb 60 promote --normal-only
+  build_at="$(grep -n -m1 '^BUILD: ' "$VERB_TMP/docker.log" | cut -d: -f1)"
+  run_at="$(grep -n -m1 'RUN: ' "$VERB_TMP/docker.log" | cut -d: -f1)"
+  if [ "$VERB_RC" = 0 ] && [ -n "$build_at" ] && [ -n "$run_at" ] && [ "$build_at" -lt "$run_at" ]; then
+    pass "promote builds the client image, then runs"
+  else
+    fail "promote does not build before it runs" "rc=$VERB_RC log=$(cat "$VERB_TMP/docker.log")"
+  fi
+  # A build that fails stops the verb: nothing runs on the image from before.
+  for mode in --normal-only --dry-run; do
+    DOCKER_FAKE_BUILD_RC=1 run_verb 60 promote "$mode"
+    if [ "$VERB_RC" != 0 ] && ! grep -q 'RUN: ' "$VERB_TMP/docker.log" \
+       && [ "$(grep -c 'promote: refused; the lake client image did not build' "$VERB_TMP/out.log")" = 1 ]; then
+      pass "promote $mode with a failed build: refuses in one line, runs nothing"
+    else
+      fail "promote $mode with a failed build" "rc=$VERB_RC log=$(cat "$VERB_TMP/docker.log") out=$(cat "$VERB_TMP/out.log")"
+    fi
+  done
+  # Negative control: the same failed build on a copy of the verb without the
+  # build step reaches the run, so the check above can go red.
+  NEG_TMP="$(mktemp -d)"
+  cp -r scripts docker-compose.lake-skeleton.yml "$NEG_TMP/"
+  /usr/bin/env python3 - "$NEG_TMP/scripts/lake-skeleton.sh" <<'PY'
+import re, sys
+p = sys.argv[1]
+s = open(p).read()
+s2, n = re.subn(r"    if ! compose --progress quiet --profile client build -q promoter-normal >/dev/null; then\n.*?\n    fi\n",
+                "", s, count=1, flags=re.S)
+assert n == 1, "the build step was not found"
+open(p, "w").write(s2)
+PY
+  : > "$VERB_TMP/docker.log"
+  DOCKER_FAKE_BUILD_RC=1 LAKE_SKELETON_ROOT="$VERB_TMP/root" XDG_RUNTIME_DIR="$VERB_RUNTIME" \
+    DOCKER_FAKE_LOG="$VERB_TMP/docker.log" PATH="$VERB_TMP/bin:$PATH" \
+    timeout 60 bash "$NEG_TMP/scripts/lake-skeleton.sh" promote --normal-only >/dev/null 2>&1 || true
+  if grep -q 'RUN: ' "$VERB_TMP/docker.log"; then
+    pass "negative control: without the build step, a failed build would not stop the run"
+  else
+    fail "negative control: the copy without the build step did not reach the run"
+  fi
+  rm -rf "$NEG_TMP"
 
   # C4: with the lock held, a keyed run waits with no key staged, and a cron
   # fire skips in one line with no docker call.

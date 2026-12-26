@@ -35,7 +35,7 @@
 # (tests/lake_client_image_probe.py, which no longer finds inline name==version
 # tokens on the `pip install --require-hashes -r ...` RUN line below), on this
 # marker line, same shape as LAKE_EXTENSIONS below:
-# LAKE_REQUIREMENTS: duckdb==1.5.4 pytz==2025.2 boto3==1.40.47 cryptography==46.0.3
+# LAKE_REQUIREMENTS: duckdb==1.5.4 pytz==2025.2 boto3==1.40.47 cryptography==46.0.3 psycopg==3.3.11 psycopg-binary==3.3.11
 FROM python:3.12-slim@sha256:a0f57064cbdcd6285fa45f51237ab0b35ea8ebaed06a1f5973e89e19dfb86704
 
 # duckdb >= 1.5.2 is the floor for DuckLake v1.0 (ducklake.select stable docs).
@@ -48,6 +48,11 @@ FROM python:3.12-slim@sha256:a0f57064cbdcd6285fa45f51237ab0b35ea8ebaed06a1f5973e
 # cryptography: the ingest runner envelope-encrypts sensitivity=high blobs before
 # the Garage PUT (§9 layer 2, task #4134) via scripts/kek/dek_envelope.py, which
 # uses AES-256-GCM from `cryptography`.
+# psycopg (system_3 #14737, security c97160 on #14737): the one catalog lock,
+# a Postgres advisory lock held on a connection of its own. DuckDB's postgres
+# extension shares its connections in-process and was measured to drop the
+# lock, so it cannot hold one. Imported only by scripts/lake/catalog_lock.py,
+# which the promoter's state upsert also uses; a static check pins that.
 COPY requirements/lake-duckdb.lock.txt /tmp/lake-duckdb.lock.txt
 RUN pip install --no-cache-dir --require-hashes -r /tmp/lake-duckdb.lock.txt && rm /tmp/lake-duckdb.lock.txt
 

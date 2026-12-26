@@ -9,3 +9,5 @@ pytz==2025.2
 boto3==1.40.47
 cryptography==46.0.3
 moto[server]==5.2.7
+# psycopg matches requirements/lake-duckdb.in (#14737): the catalog lock's driver.
+psycopg[binary]==3.3.11
