@@ -342,6 +342,32 @@ class DuckDBCatalogStore:
         )
         self._ensure_table("ingest_runs", catalog.INGEST_RUNS_COLUMNS, catalog.INGEST_RUNS_FIELDS)
 
+    def check_tables(self) -> None:
+        """The read half of `ensure_tables`: refuse unless both tables match the contract.
+
+        For a runner whose role may not create or alter (the keyed promoter's
+        `lake_promoter`, system_3 #14737): `lake-skeleton.sh up` makes the
+        tables as the owner (`layout.py ensure-tables`, #14736), so a missing
+        table or a tail the contract grew is the owner's to fix, never this
+        runner's. No `CREATE`, no `ALTER`.
+        """
+        for table, fields in (
+            ("asset_inventory", catalog.ASSET_INVENTORY_FIELDS),
+            ("ingest_runs", catalog.INGEST_RUNS_FIELDS),
+        ):
+            existing = self._existing_columns(table)
+            if existing is None:
+                raise CatalogSchemaError(
+                    f"the catalog has no '{table}'; this runner does not create tables. "
+                    "Run `lake-skeleton.sh up`, which makes them as the owner."
+                )
+            if tuple(existing) != tuple(fields):
+                raise CatalogSchemaError(
+                    f"the catalog's '{table}' has {len(existing)} column(s), the contract in "
+                    f"scripts/lake/catalog.py declares {len(fields)}; this runner does not alter "
+                    "tables. Run `lake-skeleton.sh up`, which migrates them as the owner."
+                )
+
     def known_sha256(self) -> set:
         """Every blob already catalogued — the skip set for a re-run.
 
@@ -674,6 +700,9 @@ class _NullStore:
     """
 
     def ensure_tables(self) -> None:
+        pass
+
+    def check_tables(self) -> None:
         pass
 
     def known_sha256(self) -> set:
