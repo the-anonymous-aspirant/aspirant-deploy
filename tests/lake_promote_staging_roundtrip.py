@@ -1063,6 +1063,59 @@ def test_main_refuses_the_single_bucket_layout():
     check("and the refusal names move-layers", "move-layers" in err.getvalue(), err.getvalue())
 
 
+def test_keyed_run_checks_and_never_creates_the_tables(kek):
+    """#14737 (security c95660): promote_keyed reads the catalog's tables and
+    creates none. On a real DuckDB with no tables it raises CatalogSchemaError
+    before any S3 call; on one whose table lacks a contract column, likewise;
+    once the owner has made them, it promotes the high upload and leaves the
+    normal one staged for the normal run."""
+    import contextlib
+
+    from lake_ingest import CatalogSchemaError
+
+    s3, raw_bucket, landing = fresh_buckets()
+    stage_upload(s3, landing, "upload-high", PHOTO, bucket="photos", sensitivity="high")
+    stage_upload(s3, landing, "upload-normal", INVOICE, bucket="docs", sensitivity="normal")
+    before = sorted(o["Key"] for o in s3.list_objects_v2(Bucket=landing).get("Contents", []))
+
+    def keyed(store):
+        return promote_mod.promote_keyed(
+            s3=s3, landing_bucket=landing, bucket=raw_bucket, store=store, kek=kek,
+            expected_fingerprint=promote_mod.fingerprint(kek),
+            catalog_lock=contextlib.nullcontext(), spool_dir=tempfile.mkdtemp())
+
+    bare = promote_mod.DuckDBCatalogStore(duckdb.connect())
+    try:
+        keyed(bare)
+        check("no tables: the keyed run refuses", False, "it ran")
+    except CatalogSchemaError as exc:
+        check("no tables: the keyed run raises CatalogSchemaError", "does not create" in str(exc), str(exc))
+    tables = {r[0] for r in bare.con.execute("SELECT table_name FROM information_schema.tables").fetchall()}
+    check("no tables: and creates none", not ({"asset_inventory", "ingest_runs"} & tables), str(tables))
+    after = sorted(o["Key"] for o in s3.list_objects_v2(Bucket=landing).get("Contents", []))
+    check("no tables: no staged object moved", after == before, str(after))
+    check("no tables: nothing written to raw",
+          not s3.list_objects_v2(Bucket=raw_bucket).get("Contents"))
+
+    short = fresh_store()
+    short.ensure_tables()
+    short.con.execute(f"ALTER TABLE ingest_runs DROP COLUMN {promote_mod.catalog.INGEST_RUNS_FIELDS[-1]}")
+    try:
+        keyed(short)
+        check("a table short of the contract: the keyed run refuses", False, "it ran")
+    except CatalogSchemaError:
+        check("a table short of the contract: the keyed run raises CatalogSchemaError", True)
+
+    made = fresh_store()
+    made.ensure_tables()
+    summary = keyed(made)
+    check("tables made by the owner: the keyed run promotes the high upload",
+          summary["written_high"] == 1 and summary["left_for_normal_run"] == 1, str(summary))
+    left = sorted(o["Key"] for o in s3.list_objects_v2(Bucket=landing).get("Contents", []))
+    check("and the normal upload is still staged, untouched",
+          any("upload-normal" in k for k in left) and not any("upload-high" in k for k in left), str(left))
+
+
 def layout_names():
     return list(layer_bucket_env(landing="", raw=""))
 
@@ -1107,6 +1160,8 @@ def main():
     test_normal_only_failure_outside_the_loop_is_one_fixed_line()
     print("\n#12991: main refuses a lake still in the single-bucket layout:")
     test_main_refuses_the_single_bucket_layout()
+    print("\n#14737: the keyed run checks the tables and never creates them:")
+    test_keyed_run_checks_and_never_creates_the_tables(kek)
 
     print()
     if FAILED:

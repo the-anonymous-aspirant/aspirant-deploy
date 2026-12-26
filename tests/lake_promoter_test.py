@@ -320,9 +320,19 @@ class EntryPoint(Base):
 
     def test_the_keyed_path_checks_tables_and_never_ensures_them(self):
         s3, store = StubS3(), StubStore()
+        s3.stage("u-high", "medical")
         keyed(s3, store, spool=self.spool)
-        self.assertIn("check_tables", store.calls)
-        self.assertNotIn("ensure_tables", store.calls)
+        self.assertEqual(store.calls.count("check_tables"), 1)
+        self.assertEqual(store.calls.count("ensure_tables"), 0)
+        # Negative control (plan review c97184 finding B): the same staging
+        # through plain promote() does create the tables, so the zero above is
+        # the switch's doing, not the stub's.
+        s3, store = StubS3(), StubStore()
+        s3.stage("u-high", "medical")
+        lps.promote(s3=s3, landing_bucket=LANDING, bucket=RAW, store=store, kek=KEY,
+                    spool_dir=self.spool, now=NOW)
+        self.assertEqual(store.calls.count("ensure_tables"), 1)
+        self.assertEqual(store.calls.count("check_tables"), 0)
 
 
 # --- 4. the no-key loop -----------------------------------------------------------
