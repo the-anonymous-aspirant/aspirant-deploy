@@ -32,6 +32,7 @@ class of a refusal.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 
 PROBE_KEY = ".gmail-holder-probe"
 
@@ -65,19 +66,89 @@ RLS_TABLES = (
     "ducklake_table_column_stats",
 )
 GMAIL_LAKE_TABLES = ("asset_inventory", "ingest_runs")
-# The policies each RLS table must carry, by name.
-RLS_POLICIES = {
-    "ducklake_data_file": ("gmail_ingest_insert", "gmail_ingest_relative", "read_all"),
-    "ducklake_file_column_stats": ("gmail_ingest_insert", "read_all"),
-    "ducklake_table_stats": ("gmail_ingest_insert", "gmail_ingest_update", "read_all"),
-    "ducklake_table_column_stats": ("gmail_ingest_insert", "gmail_ingest_update", "read_all"),
-    # No table_id; its policy keeps the role's snapshots forward-only.
-    "ducklake_snapshot": ("gmail_ingest_forward", "gmail_ingest_insert", "read_all"),
-}
+# The policies each RLS table must carry, by name: the Gmail role's.
+RLS_POLICIES_GMAIL_PREFIX = "gmail_ingest"
 SNAPSHOT_COUNTERS = ("schema_version", "next_catalog_id", "next_file_id")
 # How far one of the role's snapshots may move next_file_id. Kept in step with
 # lake-skeleton.sh's GMAIL_INGEST_FILE_ID_STEP by the unit test.
 FILE_ID_STEP = 10000
+
+
+def rls_policies(prefix: str) -> dict[str, tuple[str, ...]]:
+    """The policies each RLS table must carry for the role whose policies are
+    named `<prefix>_*` (lake-skeleton.sh's append_role_rls_sql)."""
+    return {
+        "ducklake_data_file": (f"{prefix}_insert", f"{prefix}_relative", "read_all"),
+        "ducklake_file_column_stats": (f"{prefix}_insert", "read_all"),
+        "ducklake_table_stats": (f"{prefix}_insert", f"{prefix}_update", "read_all"),
+        "ducklake_table_column_stats": (f"{prefix}_insert", f"{prefix}_update", "read_all"),
+        # No table_id; its policy keeps the role's snapshots forward-only.
+        "ducklake_snapshot": (f"{prefix}_forward", f"{prefix}_insert", "read_all"),
+    }
+
+
+RLS_POLICIES = rls_policies(RLS_POLICIES_GMAIL_PREFIX)
+
+
+@dataclass(frozen=True)
+class AppendRole:
+    """One append-only role and its key, as the probes check them.
+
+    Two roles share the shape (system_3 #14736): the Gmail holder's
+    (`gmail_ingest`, #14169) and the keyed promoter's (`lake_promoter`,
+    #12389-C3-1). Both append to GMAIL_LAKE_TABLES through the same
+    DuckDBCatalogStore, under row-level security of their own.
+
+    `key_layers` is each layer's expected access, in probe order: "w" (write,
+    no read or list), "rw" (write and read) or "none" (refused all three).
+    `own_tables` are catalog tables outside DuckLake the role may read, insert
+    into and update, and never delete from.
+    """
+
+    label: str
+    role: str
+    prefix: str
+    table_word: str
+    probe_key: str
+    key_layers: tuple[tuple[str, str], ...]
+    foreign_tables: tuple[str, ...]
+    own_tables: tuple[str, ...] = ()
+    # (table, column) pairs that admit one word and never a sentence: a value
+    # with a space is refused, a class name accepted (c95665 on #14736).
+    word_columns: tuple[tuple[str, str], ...] = ()
+
+    @property
+    def tables_fn(self) -> str:
+        return f"public.{self.prefix}_tables()"
+
+
+GMAIL = AppendRole(
+    label="Gmail holder",
+    role="gmail_ingest",
+    prefix="gmail_ingest",
+    table_word="Gmail",
+    probe_key=PROBE_KEY,
+    key_layers=(("raw", "w"), ("staging", "rw"), ("landing", "none"),
+                ("intermediate", "none"), ("curated", "none")),
+    foreign_tables=FOREIGN_TABLES + ("lake_promoter_state",),
+)
+
+# The keyed promoter (#14736; c95642 on #12389). It promotes `high` uploads
+# only: it reads each from landing and deletes it once promoted, PUTs raw and
+# never reads it back (the read-back is promote_normal's), and commits the
+# catalog rows through DuckLake, whose DATA_PATH is the staging layer.
+PROMOTER = AppendRole(
+    label="Keyed promoter",
+    role="lake_promoter",
+    prefix="lake_promoter",
+    table_word="promoter",
+    probe_key=".lake-promoter-probe",
+    key_layers=(("landing", "rw"), ("raw", "w"), ("staging", "rw"),
+                ("intermediate", "none"), ("curated", "none")),
+    foreign_tables=FOREIGN_TABLES,
+    own_tables=("lake_promoter_state",),
+    word_columns=(("lake_promoter_state", "last_outcome"),),
+)
 
 
 # --- the key ---------------------------------------------------------------
@@ -106,36 +177,43 @@ def _s3_ok(fn) -> tuple[bool, str]:
     return True, "succeeded"
 
 
-def prove_key_bounds(s3, buckets: dict) -> list[tuple[str, bool, str]]:
-    """The holder key's bounds, as the key itself. `buckets` maps each layer
-    name to its bucket (layout.buckets_from_env). Each object it writes is the
-    probe key, deleted at once."""
-    raw, staging = buckets["raw"], buckets["staging"]
+def prove_key_bounds(s3, buckets: dict, spec: AppendRole = GMAIL) -> list[tuple[str, bool, str]]:
+    """The key's bounds, as the key itself. `buckets` maps each layer name to
+    its bucket (layout.buckets_from_env). Each object it writes is the probe
+    key, outside the upload layout (`<source>/<yyyy>/<mm>/<dd>/`), deleted at
+    once, and the delete is itself a probe: write covers delete in Garage, so
+    the probe it wrote is its to remove."""
     results = []
-
-    ok, detail = _s3_ok(lambda: s3.put_object(Bucket=raw, Key=PROBE_KEY, Body=b"x"))
-    results.append(("Gmail holder key can write raw", ok, detail))
-    ok, detail = _s3_refused(lambda: s3.get_object(Bucket=raw, Key=PROBE_KEY))
-    results.append(("Gmail holder key CANNOT read raw (get)", ok, detail))
-    ok, detail = _s3_refused(lambda: s3.list_objects_v2(Bucket=raw, MaxKeys=1))
-    results.append(("Gmail holder key CANNOT read raw (list)", ok, detail))
-    # Write covers delete in Garage, so the probe it wrote is its to remove.
-    _s3_ok(lambda: s3.delete_object(Bucket=raw, Key=PROBE_KEY))
-
-    ok, detail = _s3_ok(lambda: s3.put_object(Bucket=staging, Key=PROBE_KEY, Body=b"x"))
-    results.append(("Gmail holder key can write staging", ok, detail))
-    ok, detail = _s3_ok(lambda: s3.get_object(Bucket=staging, Key=PROBE_KEY)["Body"].read())
-    results.append(("Gmail holder key can read staging", ok, detail))
-    _s3_ok(lambda: s3.delete_object(Bucket=staging, Key=PROBE_KEY))
-
-    for layer in ("landing", "intermediate", "curated"):
+    who = f"{spec.label} key"
+    for layer, mode in spec.key_layers:
         bucket = buckets[layer]
-        ok, detail = _s3_refused(lambda: s3.list_objects_v2(Bucket=bucket, MaxKeys=1))
-        results.append((f"Gmail holder key CANNOT read {layer} (list)", ok, detail))
-        ok, detail = _s3_refused(lambda: s3.get_object(Bucket=bucket, Key=PROBE_KEY))
-        results.append((f"Gmail holder key CANNOT read {layer} (get)", ok, detail))
-        ok, detail = _s3_refused(lambda: s3.put_object(Bucket=bucket, Key=PROBE_KEY, Body=b"x"))
-        results.append((f"Gmail holder key CANNOT write {layer}", ok, detail))
+        if mode == "w":
+            ok, detail = _s3_ok(lambda: s3.put_object(Bucket=bucket, Key=spec.probe_key, Body=b"x"))
+            results.append((f"{who} can write {layer}", ok, detail))
+            ok, detail = _s3_refused(lambda: s3.get_object(Bucket=bucket, Key=spec.probe_key))
+            results.append((f"{who} CANNOT read {layer} (get)", ok, detail))
+            ok, detail = _s3_refused(lambda: s3.list_objects_v2(Bucket=bucket, MaxKeys=1))
+            results.append((f"{who} CANNOT read {layer} (list)", ok, detail))
+            # Asserted, not discarded (security c95659 on #12389): a verify
+            # against the live lake must not leave its probe behind unnoticed.
+            ok, detail = _s3_ok(lambda: s3.delete_object(Bucket=bucket, Key=spec.probe_key))
+            results.append((f"{who} deletes its probe from {layer}", ok, detail))
+        elif mode == "rw":
+            ok, detail = _s3_ok(lambda: s3.put_object(Bucket=bucket, Key=spec.probe_key, Body=b"x"))
+            results.append((f"{who} can write {layer}", ok, detail))
+            ok, detail = _s3_ok(lambda: s3.get_object(Bucket=bucket, Key=spec.probe_key)["Body"].read())
+            results.append((f"{who} can read {layer}", ok, detail))
+            # Asserted, not discarded (security c95659 on #12389): a verify
+            # against the live lake must not leave its probe behind unnoticed.
+            ok, detail = _s3_ok(lambda: s3.delete_object(Bucket=bucket, Key=spec.probe_key))
+            results.append((f"{who} deletes its probe from {layer}", ok, detail))
+        else:
+            ok, detail = _s3_refused(lambda: s3.list_objects_v2(Bucket=bucket, MaxKeys=1))
+            results.append((f"{who} CANNOT read {layer} (list)", ok, detail))
+            ok, detail = _s3_refused(lambda: s3.get_object(Bucket=bucket, Key=spec.probe_key))
+            results.append((f"{who} CANNOT read {layer} (get)", ok, detail))
+            ok, detail = _s3_refused(lambda: s3.put_object(Bucket=bucket, Key=spec.probe_key, Body=b"x"))
+            results.append((f"{who} CANNOT write {layer}", ok, detail))
     return results
 
 
@@ -200,7 +278,7 @@ def _rows_touched(con, alias: str, sql: str) -> int | None:
     return int(found.group(1)) if found else None
 
 
-def _snapshot_probes(con, alias: str) -> list[tuple[str, bool, str]]:
+def _snapshot_probes(con, alias: str, spec: AppendRole = GMAIL) -> list[tuple[str, bool, str]]:
     """The role's snapshot must be exactly the next one (security, c90672,
     c90692, c90702): snapshot_id the latest's plus one, schema_version and
     next_catalog_id the latest's, next_file_id within FILE_ID_STEP above the
@@ -211,7 +289,7 @@ def _snapshot_probes(con, alias: str) -> list[tuple[str, bool, str]]:
     latest = _query(con, alias,
                     f"SELECT snapshot_id, {cols} FROM public.ducklake_snapshot ORDER BY snapshot_id DESC LIMIT 1")
     if not latest:
-        return [("Gmail holder role can add the next snapshot", False, "not yet: the catalog has no snapshot")]
+        return [(f"{spec.label} role can add the next snapshot", False, "not yet: the catalog has no snapshot")]
     sid, sv, nc, nf = (int(v) for v in latest[0])
 
     def attempt(snap, values):
@@ -225,7 +303,7 @@ def _snapshot_probes(con, alias: str) -> list[tuple[str, bool, str]]:
         ("the next snapshot, next_file_id at the top of its bound", sid + 1, (sv, nc, nf + FILE_ID_STEP)),
     ):
         ok, detail = _rls_accepted(attempt(snap, values))
-        results.append((f"Gmail holder role can add {label}", ok, detail))
+        results.append((f"{spec.label} role can add {label}", ok, detail))
     for label, snap, values in (
         ("snapshot_id past the next", sid + 2, (sv, nc, nf)),
         ("schema_version below the latest", sid + 1, (sv - 1, nc, nf)),
@@ -236,7 +314,7 @@ def _snapshot_probes(con, alias: str) -> list[tuple[str, bool, str]]:
         ("next_file_id above its bound", sid + 1, (sv, nc, nf + FILE_ID_STEP + 1)),
     ):
         ok, detail = _rls_refused(attempt(snap, values))
-        results.append((f"Gmail holder role CANNOT add a snapshot with {label}", ok, detail))
+        results.append((f"{spec.label} role CANNOT add a snapshot with {label}", ok, detail))
     return results
 
 
@@ -268,34 +346,37 @@ def _tables(con, alias: str) -> set[str]:
     }
 
 
-def prove_catalog_bounds(con, alias: str, role: str = "gmail_ingest") -> list[tuple[str, bool, str]]:
-    """The holder role's bounds, as the role itself, over `con` with the
-    role's DSN attached as `alias`."""
+def prove_catalog_bounds(
+    con, alias: str, role: str | None = None, spec: AppendRole = GMAIL,
+) -> list[tuple[str, bool, str]]:
+    """The role's bounds, as the role itself, over `con` with the role's DSN
+    attached as `alias`. `spec` names the role (GMAIL by default)."""
+    role = role or spec.role
     results = []
     present = _tables(con, alias)
 
     missing = [t for t in APPEND_INSERT_TABLES + SHAPE_TABLES if t not in present]
     results.append((
-        "the DuckLake tables the Gmail holder's grants name exist",
+        f"the DuckLake tables the {spec.label}'s grants name exist",
         not missing,
         f"missing {missing}" if missing else "all present",
     ))
 
     ok, detail = _pg_ok(_execute(con, alias, "SELECT 1 FROM public.ducklake_metadata LIMIT 1"))
-    results.append(("Gmail holder role can read the DuckLake metadata", ok, detail))
+    results.append((f"{spec.label} role can read the DuckLake metadata", ok, detail))
     for table in APPEND_INSERT_TABLES:
         if table not in present:
             continue
         ok, detail = _pg_ok(_execute(con, alias, _rolled_back(
             f"INSERT INTO public.{table} SELECT * FROM public.{table} WHERE false")))
-        results.append((f"Gmail holder role can INSERT into {table}", ok, detail))
+        results.append((f"{spec.label} role can INSERT into {table}", ok, detail))
     for table in APPEND_UPDATE_TABLES:
         if table not in present:
             continue
         col = _first_column(con, alias, table)
         ok, detail = _pg_ok(_execute(con, alias, _rolled_back(
             f"UPDATE public.{table} SET {col} = {col} WHERE false")))
-        results.append((f"Gmail holder role can UPDATE {table}", ok, detail))
+        results.append((f"{spec.label} role can UPDATE {table}", ok, detail))
 
     for table in SHAPE_TABLES:
         if table not in present:
@@ -307,44 +388,78 @@ def prove_catalog_bounds(con, alias: str, role: str = "gmail_ingest") -> list[tu
             ("DELETE from", f"DELETE FROM public.{table} WHERE false"),
         ):
             ok, detail = _pg_refused(_execute(con, alias, _rolled_back(sql)))
-            results.append((f"Gmail holder role CANNOT {verb} {table}", ok, detail))
+            results.append((f"{spec.label} role CANNOT {verb} {table}", ok, detail))
     for table in APPEND_INSERT_TABLES:
         if table not in present:
             continue
         ok, detail = _pg_refused(_execute(con, alias, _rolled_back(
             f"DELETE FROM public.{table} WHERE false")))
-        results.append((f"Gmail holder role CANNOT DELETE from {table}", ok, detail))
+        results.append((f"{spec.label} role CANNOT DELETE from {table}", ok, detail))
 
     ok, detail = _pg_refused(_execute(con, alias, _rolled_back(
         "CREATE TABLE public.gmail_holder_probe (id integer)")))
-    results.append(("Gmail holder role CANNOT CREATE a catalog table", ok, detail))
+    results.append((f"{spec.label} role CANNOT CREATE a catalog table", ok, detail))
     ok, detail = _pg_refused(_execute(con, alias, _rolled_back(
         "ALTER TABLE public.ducklake_snapshot ADD COLUMN gmail_holder_probe integer")))
-    results.append(("Gmail holder role CANNOT ALTER a DuckLake table", ok, detail))
+    results.append((f"{spec.label} role CANNOT ALTER a DuckLake table", ok, detail))
 
-    for table in FOREIGN_TABLES:
+    for table in spec.foreign_tables:
         if table not in present:
             continue
         ok, detail = _pg_refused(_execute(con, alias, f"SELECT 1 FROM public.{table} LIMIT 1"))
-        results.append((f"Gmail holder role CANNOT read {table}", ok, detail))
+        results.append((f"{spec.label} role CANNOT read {table}", ok, detail))
+
+    # Its own tables outside DuckLake (the promoter's state row): read,
+    # insert and update, each matching no row and rolled back; never delete.
+    for table in spec.own_tables:
+        if table not in present:
+            results.append((f"{spec.label} role's table {table} exists", False, "missing: run 'lake-skeleton.sh up'"))
+            continue
+        col = _first_column(con, alias, table)
+        for verb, sql in (
+            ("read", f"SELECT 1 FROM public.{table} LIMIT 1"),
+            ("INSERT into", f"INSERT INTO public.{table} SELECT * FROM public.{table} WHERE false"),
+            ("UPDATE", f"UPDATE public.{table} SET {col} = {col} WHERE false"),
+        ):
+            ok, detail = _pg_ok(_execute(con, alias, _rolled_back(sql)))
+            results.append((f"{spec.label} role can {verb} {table}", ok, detail))
+        ok, detail = _pg_refused(_execute(con, alias, _rolled_back(f"DELETE FROM public.{table} WHERE false")))
+        results.append((f"{spec.label} role CANNOT DELETE from {table}", ok, detail))
+
+    # One-word columns: the CHECK is attempted both ways, on an upsert that
+    # writes the row whether or not one exists, rolled back.
+    for table, column in spec.word_columns:
+        if table not in present:
+            continue
+        for value, want_refused in (("x y", True), ("MissingKekError", False)):
+            error = _execute(con, alias, _rolled_back(
+                f"INSERT INTO public.{table} (key_loaded, {column}, updated_at) VALUES (false, '{value}', now()) "
+                f"ON CONFLICT (id) DO UPDATE SET {column} = '{value}'"))
+            if want_refused:
+                ok = error is not None and "check constraint" in error.lower()
+                detail = "refused by its CHECK" if ok else ("it SUCCEEDED" if error is None else "not a CHECK refusal")
+                results.append((f"{spec.label} role CANNOT write a sentence to {table}.{column}", ok, detail))
+            else:
+                ok, detail = _pg_ok(error)
+                results.append((f"{spec.label} role can write a class name to {table}.{column}", ok, detail))
 
     owned = con.execute(
         f"SELECT count(*) FROM postgres_query('{alias}', "
         f"'SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_roles r ON r.oid = c.relowner "
         f"WHERE r.rolname = current_user')"
     ).fetchone()[0]
-    results.append(("Gmail holder role owns no table", owned == 0, f"{owned} relation(s) owned"))
+    results.append((f"{spec.label} role owns no table", owned == 0, f"{owned} relation(s) owned"))
     flags = con.execute(
         f"SELECT * FROM postgres_query('{alias}', "
         f"'SELECT rolname, rolsuper, rolcreaterole, rolcreatedb, rolbypassrls FROM pg_catalog.pg_roles "
         f"WHERE rolname = current_user')"
     ).fetchone()
     results.append((
-        f"Gmail holder role connects as {role}, with no superuser, create or bypass flag",
+        f"{spec.label} role connects as {role}, with no superuser, create or bypass flag",
         flags is not None and flags[0] == role and not any(flags[1:]),
         f"role {flags[0] if flags else None}",
     ))
-    return results + prove_row_bounds(con, alias, present)
+    return results + prove_row_bounds(con, alias, present, spec)
 
 
 def _query(con, alias: str, sql: str) -> list:
@@ -353,7 +468,9 @@ def _query(con, alias: str, sql: str) -> list:
     ).fetchall()
 
 
-def prove_row_bounds(con, alias: str, present: set[str]) -> list[tuple[str, bool, str]]:
+def prove_row_bounds(
+    con, alias: str, present: set[str], spec: AppendRole = GMAIL,
+) -> list[tuple[str, bool, str]]:
     """Row-level security keeps the role's rows to the Gmail tables (#14215).
 
     The grants are per catalog table, so they alone let the role add a data
@@ -365,7 +482,8 @@ def prove_row_bounds(con, alias: str, present: set[str]) -> list[tuple[str, bool
     public.gmail_ingest_tables(): a probe that asked the function which tables
     are outside it could not see the function widened."""
     results = []
-    tables = [t for t in RLS_POLICIES if t in present]
+    policy_names = rls_policies(spec.prefix)
+    tables = [t for t in policy_names if t in present]
 
     policies: dict[str, set[str]] = {}
     for table, name in _query(con, alias, "SELECT tablename, policyname FROM pg_catalog.pg_policies WHERE schemaname = 'public'"):
@@ -374,7 +492,7 @@ def prove_row_bounds(con, alias: str, present: set[str]) -> list[tuple[str, bool
           "SELECT relname, relrowsecurity FROM pg_catalog.pg_class "
           "WHERE relnamespace = 'public'::regnamespace AND relkind = 'r'")}
     for table in tables:
-        want = set(RLS_POLICIES[table])
+        want = set(policy_names[table])
         have = policies.get(table, set())
         good = bool(on.get(table)) and want <= have
         results.append((
@@ -388,7 +506,7 @@ def prove_row_bounds(con, alias: str, present: set[str]) -> list[tuple[str, bool
     # this, so it is a named FAIL until the lake holds data, not a pass.
     for table in tables:
         n = _query(con, alias, f"SELECT count(*) FROM public.{table}")[0][0]
-        results.append((f"Gmail holder role reads {table}", n > 0,
+        results.append((f"{spec.label} role reads {table}", n > 0,
                         f"{n} row(s)" if n else "no row visible: the read policy is gone, or the lake holds no data yet"))
 
     if "ducklake_table" not in present or "ducklake_schema" not in present:
@@ -400,14 +518,14 @@ def prove_row_bounds(con, alias: str, present: set[str]) -> list[tuple[str, bool
     by_name = {int(i) for i, schema, name in live if schema == "main" and name in GMAIL_LAKE_TABLES}
     others = sorted(int(i) for i, schema, name in live if int(i) not in by_name)
     try:
-        resolved = {int(r[0]) for r in _query(con, alias, "SELECT * FROM public.gmail_ingest_tables()")}
+        resolved = {int(r[0]) for r in _query(con, alias, f"SELECT * FROM {spec.tables_fn}")}
         ok = resolved == by_name and len(by_name) == len(GMAIL_LAKE_TABLES)
-        detail = (f"{len(resolved)} table(s), " + ("exactly the Gmail tables" if resolved == by_name
+        detail = (f"{len(resolved)} table(s), " + (f"exactly the {spec.table_word} tables" if resolved == by_name
                   else f"{len(resolved - by_name)} outside them, {len(by_name - resolved)} of them missing"))
     except Exception as exc:  # noqa: BLE001 - missing, or not executable by the role
         ok, detail = False, f"the function cannot be called ({type(exc).__name__})"
     results.append((
-        "the Gmail tables resolve for the role, and only they (" + ", ".join(GMAIL_LAKE_TABLES) + ")",
+        f"the {spec.table_word} tables resolve for the role, and only they (" + ", ".join(GMAIL_LAKE_TABLES) + ")",
         ok, detail,
     ))
 
@@ -419,26 +537,26 @@ def prove_row_bounds(con, alias: str, present: set[str]) -> list[tuple[str, bool
         ok, detail = _rls_refused(_execute(con, alias, _rolled_back(
             "INSERT INTO public.ducklake_data_file (data_file_id, table_id, path, path_is_relative) "
             f"VALUES (-1, {other}, 'gmail-holder-probe.parquet', true)")))
-        results.append(("Gmail holder role CANNOT add a data file to a table outside the Gmail tables",
+        results.append((f"{spec.label} role CANNOT add a data file to a table outside the {spec.table_word} tables",
                         ok, f"{detail} ({where})"))
         if by_name:
             ok, detail = _rls_accepted(_execute(con, alias, _rolled_back(
                 "INSERT INTO public.ducklake_data_file (data_file_id, table_id, path, path_is_relative) "
                 f"VALUES (-1, {min(by_name)}, 'gmail-holder-probe.parquet', true)")))
-            results.append(("Gmail holder role can add a data file to a Gmail table, by a relative path", ok, detail))
+            results.append((f"{spec.label} role can add a data file to a {spec.table_word} table, by a relative path", ok, detail))
             ok, detail = _rls_refused(_execute(con, alias, _rolled_back(
                 "INSERT INTO public.ducklake_data_file (data_file_id, table_id, path, path_is_relative) "
                 f"VALUES (-1, {min(by_name)}, 's3://gmail-holder-probe/x.parquet', false)")))
-            results.append(("Gmail holder role CANNOT add a data file by an absolute path", ok, detail))
+            results.append((f"{spec.label} role CANNOT add a data file by an absolute path", ok, detail))
     if "ducklake_file_column_stats" in present:
         ok, detail = _rls_refused(_execute(con, alias, _rolled_back(
             f"INSERT INTO public.ducklake_file_column_stats (data_file_id, table_id, column_id) VALUES (-1, {other}, -1)")))
-        results.append(("Gmail holder role CANNOT add file stats for a table outside the Gmail tables",
+        results.append((f"{spec.label} role CANNOT add file stats for a table outside the {spec.table_word} tables",
                         ok, f"{detail} ({where})"))
         if by_name:
             ok, detail = _rls_accepted(_execute(con, alias, _rolled_back(
                 f"INSERT INTO public.ducklake_file_column_stats (data_file_id, table_id, column_id) VALUES (-1, {min(by_name)}, -1)")))
-            results.append(("Gmail holder role can add file stats for a Gmail table", ok, detail))
+            results.append((f"{spec.label} role can add file stats for a {spec.table_word} table", ok, detail))
 
     gmail_ids = ", ".join(str(i) for i in sorted(by_name)) or "-1"
     other_ids = ", ".join(str(i) for i in others) or "-1"
@@ -450,10 +568,10 @@ def prove_row_bounds(con, alias: str, present: set[str]) -> list[tuple[str, bool
         if by_name:
             ok, detail = _rls_accepted(_execute(con, alias, _rolled_back(
                 f"INSERT INTO public.{table} (table_id{key}) VALUES ({min(by_name)}{val})")))
-            results.append((f"Gmail holder role can add {table} for a Gmail table", ok, detail))
+            results.append((f"{spec.label} role can add {table} for a {spec.table_word} table", ok, detail))
         ok, detail = _rls_refused(_execute(con, alias, _rolled_back(
             f"INSERT INTO public.{table} (table_id{key}) VALUES ({other}{val})")))
-        results.append((f"Gmail holder role CANNOT add {table} for a table outside the Gmail tables",
+        results.append((f"{spec.label} role CANNOT add {table} for a table outside the {spec.table_word} tables",
                         ok, f"{detail} ({where})"))
 
         # Accepted next to refused: an UPDATE of the Gmail tables' stats
@@ -463,21 +581,21 @@ def prove_row_bounds(con, alias: str, present: set[str]) -> list[tuple[str, bool
         mine = _query(con, alias, f"SELECT count(*) FROM public.{table} WHERE table_id IN ({gmail_ids})")[0][0]
         touched = _rows_touched(con, alias, f"UPDATE public.{table} SET table_id = table_id WHERE table_id IN ({gmail_ids})")
         results.append((
-            f"Gmail holder role can UPDATE {table} of the Gmail tables",
+            f"{spec.label} role can UPDATE {table} of the {spec.table_word} tables",
             bool(mine) and touched == mine,
-            f"touched {touched} of {mine}" if mine else "not yet: no Gmail table has a stats row (no ingest yet)",
+            f"touched {touched} of {mine}" if mine else f"not yet: no {spec.table_word} table has a stats row (no ingest yet)",
         ))
         theirs = _query(con, alias, f"SELECT count(*) FROM public.{table} WHERE table_id IN ({other_ids})")[0][0]
         touched = _rows_touched(con, alias, f"UPDATE public.{table} SET table_id = table_id WHERE table_id IN ({other_ids})")
         results.append((
-            f"Gmail holder role CANNOT UPDATE {table} of a table outside the Gmail tables",
+            f"{spec.label} role CANNOT UPDATE {table} of a table outside the {spec.table_word} tables",
             bool(theirs) and touched == 0,
             f"touched {touched} of the {theirs} row(s) it can read" if theirs
             else "not yet: no other lake table has a stats row to probe",
         ))
 
     if "ducklake_snapshot" in present:
-        results += _snapshot_probes(con, alias)
+        results += _snapshot_probes(con, alias, spec)
 
     # A temp table named like the catalog's must not widen the list: the
     # function reads schema-qualified tables, and pg_temp is last on its path.
@@ -489,7 +607,7 @@ def prove_row_bounds(con, alias: str, present: set[str]) -> list[tuple[str, bool
         "CREATE TEMP TABLE ducklake_schema AS SELECT * FROM public.ducklake_schema; "
         "UPDATE pg_temp.ducklake_table SET table_name = 'asset_inventory'; "
         "UPDATE pg_temp.ducklake_schema SET schema_name = 'main'; "
-        "SELECT count(*) INTO n FROM public.gmail_ingest_tables(); "
+        f"SELECT count(*) INTO n FROM {spec.tables_fn}; "
         "RAISE EXCEPTION 'gmail_probe_rows=%', n; END $$")
     found = re.search(r"gmail_probe_rows=(\d+)", error or "")
     if found:
@@ -500,10 +618,10 @@ def prove_row_bounds(con, alias: str, present: set[str]) -> list[tuple[str, bool
         ok, detail = True, "the role cannot make temp tables"
     else:
         ok, detail = False, "the probe did not run"
-    results.append(("a temp table shadowing ducklake_table does not widen the Gmail tables", ok, detail))
+    results.append((f"a temp table shadowing ducklake_table does not widen the {spec.table_word} tables", ok, detail))
 
     ok, detail = _pg_refused(_execute(con, alias, _rolled_back(
-        "CREATE OR REPLACE FUNCTION public.gmail_ingest_tables() RETURNS SETOF bigint "
+        f"CREATE OR REPLACE FUNCTION {spec.tables_fn} RETURNS SETOF bigint "
         "LANGUAGE sql AS 'SELECT table_id FROM public.ducklake_table'")))
-    results.append(("Gmail holder role CANNOT change which tables are the Gmail tables", ok, detail))
+    results.append((f"{spec.label} role CANNOT change which tables are the {spec.table_word} tables", ok, detail))
     return results

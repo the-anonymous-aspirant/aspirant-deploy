@@ -747,6 +747,75 @@ so they would see the function widened. The unit test also attempts the
 and sees its probe go red. With RLS off, the same graft lands and the owner
 reads the holder's row, which shows the test can see what the policies stop.
 
+
+### The keyed promoter's grants (system_3 #14736)
+
+The keyed promoter (system_3 #12389) is a long-running service, built by
+#14737 and #14738, that holds the lake KEK after the operator types it once
+following a restart (`lake-key-load`). Every 5 minutes it promotes the `high`
+uploads waiting in landing: medical, finance and photos. The no-key run (E1,
+`promote --normal-only`) keeps the `normal` ones. Security agreed its own key
+and catalog role in c76709 on system_3 #12234; the shape below is narrower
+than that, from reading the keyed path itself (c95642 on #12389). `up` makes
+both, only when missing, and re-asserts every grant on each run:
+
+- **The key,** `lake-skeleton-promoter`:
+  - **read and write** on landing: it reads each `high` upload and its
+    manifest, and deletes both once promoted;
+  - **write** on raw, and no read or list there: `promote_high` PUTs the
+    encrypted object and reads none back (the read-back after a copy is
+    `promote_normal`'s, which this service never runs);
+  - **read and write** on the staging layer, DuckLake's `DATA_PATH`: each
+    catalog row it commits is also a parquet file there;
+  - nothing on intermediate or curated.
+
+  Its pair is `LAKE_S3_PROMOTER_ACCESS_KEY` / `_SECRET_KEY`. Write is also
+  delete in Garage, on each of the three buckets; security accepted that
+  residual for promotion (c76709, item 5).
+- **The role,** `lake_promoter`: the Gmail holder's append-only role, above,
+  with its own function and policies. Promotion's catalog writes are
+  `add_run` and `add_asset`, DuckLake appends to `ingest_runs` and
+  `asset_inventory` through the same `DuckDBCatalogStore` as the Gmail
+  ingest. So it has the same grants, and the same row-level security keeps
+  its rows on those two tables (`public.lake_promoter_tables()`, the policies
+  `lake_promoter_insert`, `_update`, `_forward` and `_relative`). That removes
+  the residual c76709 accepted, that the role "can rewrite any DuckLake
+  table's metadata". Every policy is `TO` its own role, so neither role's
+  policies admit the other's rows. Its DSN is `LAKE_CATALOG_PROMOTER_DSN`.
+- **Its state row,** `lake_promoter_state`: one row (`id` is `true`), made
+  by the owner in the role's bootstrap. It holds whether a key is loaded, the
+  key fingerprint's first 4 hex characters, the last run's time and outcome,
+  the number of `high` uploads waiting, and when it was written. The
+  promoter's role may read, insert and update it, never delete it. The
+  explorer's `explorer_ro` reads it for the Upload page (#14739), and the
+  /health row reads the service's healthcheck (#14740). The waiting count is
+  the promoter's own resolution of each upload's sensitivity, the stricter of
+  the manifest and the bucket map. It is not a count of
+  `staged_uploads.sensitivity`, which is the manifest's declared value only.
+  `last_outcome` admits one word (`ok`, `no_key`, `partial`, an exception's
+  class name) and never a sentence: `explorer_ro` reads it, so error text,
+  which can quote a manifest value or a row, must not fit there (security
+  c95665 on #14736). The bound is in the `CREATE` itself, and `verify` tries
+  both a sentence (refused) and a class name (accepted).
+  The role reads no other table outside DuckLake: not `staged_uploads`,
+  `staged_uploads_read` or `gmail_attachment_links`.
+
+The two roles share one bootstrap, `bootstrap_append_role`, and one SQL
+function, `append_role_rls_sql <role> <prefix>`. The Gmail role is called
+with the prefix `gmail_ingest`, and its SQL renders byte for byte as it did
+before the bootstrap was shared: `tests/lake_promoter_grants_unit.sh` pins
+its digest. `up` runs the promoter's bootstrap right after the Gmail role's.
+
+`verify` proves both by attempt, as the key and the role themselves, with the
+Gmail holder's probes under the spec `PROMOTER`
+(`scripts/lake_gmail_ingest_grants.py`). Until `up` has run once, it reports
+"Keyed promoter is provisioned" as failing. `tests/lake_promoter_grants_unit.sh`
+runs the same probes against a throwaway Garage and Postgres, with `up`'s
+own functions. As the key and role only, it runs the real promote runner on
+an invented `medical` upload with a synthetic KEK, and shows the #14186 graft
+refused. It then widens one grant or policy at a time to turn each probe red,
+and finally turns row-level security off to show the graft land.
+
 ### The explorer drive's records (system_3 #14178)
 
 The explorer's Browse becomes a drive over the lake's buckets (§3.199 of
