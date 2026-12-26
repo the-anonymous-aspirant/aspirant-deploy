@@ -10,7 +10,7 @@
 # from the module's --self-test, which doubles as the operator's recovery drill
 # and should stay quick.
 #
-# cryptography is pinned to 46.0.3 in tests/unit-python/requirements.txt, the
+# cryptography is pinned to 51.0.1 in tests/unit-python/requirements.txt, the
 # version Dockerfile-LakeDuckDB and requirements/gmail.in ship, so the test exercises the runtime library.
 #
 # Usage: ./tests/kek_envelope_stream_unit.sh
