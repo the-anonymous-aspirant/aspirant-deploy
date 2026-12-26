@@ -938,11 +938,20 @@ def test_normal_only_main_loads_no_key_and_names_no_file():
     promote_mod.load_kek_from_env = refuse_loader
     promote_mod.promote = run_promote
     promote_mod._connect_lake = lambda *_a: store.con
+    # The catalog lock (#14737): a recording stand-in, no Postgres here.
+    real_lock = promote_mod.catalog_lock.CatalogLock
+
+    def stand_in_lock(dsn, **kwargs):
+        seen["lock_wait_s"] = kwargs.get("wait_s")
+        return contextlib.nullcontext()
+
+    promote_mod.catalog_lock.CatalogLock = stand_in_lock
     out, err = io.StringIO(), io.StringIO()
     try:
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = promote_mod.main(["--normal-only"])
     finally:
+        promote_mod.catalog_lock.CatalogLock = real_lock
         for name, value in real.items():
             setattr(promote_mod, name, value)
         boto3.client = real_client
@@ -952,6 +961,8 @@ def test_normal_only_main_loads_no_key_and_names_no_file():
     check("no key loader ran", "loader_called" not in seen)
     check("the run was handed no key, in the normal-only mode",
           seen.get("kek") is None and seen.get("normal_only") is True, str(seen))
+    check("the normal-only run asks for the catalog lock without waiting (#14737)",
+          seen.get("lock_wait_s") == 0, str(seen.get("lock_wait_s")))
     check("a run with failed uploads exits 1", rc == 1, str(rc))
     lines = out.getvalue().splitlines()
     check("stdout is one line", len(lines) == 1, out.getvalue())
