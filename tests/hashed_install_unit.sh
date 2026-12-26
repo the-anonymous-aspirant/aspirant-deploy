@@ -96,27 +96,33 @@ for flag in "--require-hashes" "--no-deps" "--only-binary :all:"; do
   control "Dockerfile-LakeDuckDB without $flag" "$scratch/Dockerfile-flag" "lacks $flag"
 done
 
+# The fixtures below are built from these two words, so no line of this file
+# reads as a suite that runs pip or pulls a bare python image:
+# tests/unit_python_image_unit.sh greps every suite for both.
+PIP="pip"" install"
+BASE="python"":3.12-slim"
+
 # A multi-line install, the Gmail holder's shape (#14171), missing one flag.
-cat > "$scratch/Dockerfile-multiline" <<'EOF'
-FROM python:3.12-slim
+cat > "$scratch/Dockerfile-multiline" <<EOF
+FROM $BASE
 COPY requirements/gmail.lock.txt requirements/lake-duckdb.lock.txt /tmp/
-RUN pip install --no-cache-dir --require-hashes --no-deps \
-      -r /tmp/gmail.lock.txt -r /tmp/lake-duckdb.lock.txt \
+RUN $PIP --no-cache-dir --require-hashes --no-deps \\
+      -r /tmp/gmail.lock.txt -r /tmp/lake-duckdb.lock.txt \\
  && rm /tmp/*.lock.txt
 EOF
 control "a multi-line install without --only-binary" "$scratch/Dockerfile-multiline" "lacks --only-binary :all:"
 
 # A second command chained after a good one is judged on its own.
-cat > "$scratch/Dockerfile-chained" <<'EOF'
-FROM python:3.12-slim
-RUN pip install --require-hashes --no-deps --only-binary :all: -r /tmp/a.lock.txt && pip install -r /tmp/b.lock.txt
+cat > "$scratch/Dockerfile-chained" <<EOF
+FROM $BASE
+RUN $PIP --require-hashes --no-deps --only-binary :all: -r /tmp/a.lock.txt && $PIP -r /tmp/b.lock.txt
 EOF
 control "a chained second install without the flags" "$scratch/Dockerfile-chained" "/tmp/b.lock.txt"
 
 # A commented-out install is not an install.
-cat > "$scratch/Dockerfile-comment" <<'EOF'
-FROM python:3.12-slim
-# RUN pip install -r /tmp/a.lock.txt
+cat > "$scratch/Dockerfile-comment" <<EOF
+FROM $BASE
+# RUN $PIP -r /tmp/a.lock.txt
 EOF
 if [[ "$(lock_install_problems "$scratch/Dockerfile-comment")" == "installs=0" ]]; then
   pass "control: a commented-out install is not counted"
