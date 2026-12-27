@@ -35,7 +35,7 @@
 # (tests/lake_client_image_probe.py, which no longer finds inline name==version
 # tokens on the `pip install --require-hashes -r ...` RUN line below), on this
 # marker line, same shape as LAKE_EXTENSIONS below:
-# LAKE_REQUIREMENTS: duckdb==1.5.4 pytz==2025.2 boto3==1.40.47 cryptography==46.0.3
+# LAKE_REQUIREMENTS: duckdb==1.5.4 pytz==2025.2 boto3==1.40.47 cryptography==51.0.1
 FROM python:3.12-slim@sha256:a0f57064cbdcd6285fa45f51237ab0b35ea8ebaed06a1f5973e89e19dfb86704
 
 # duckdb >= 1.5.2 is the floor for DuckLake v1.0 (ducklake.select stable docs).
