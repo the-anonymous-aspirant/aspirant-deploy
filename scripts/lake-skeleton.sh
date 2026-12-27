@@ -2747,7 +2747,7 @@ EOF
   pg_pw="$(openssl rand -hex 24)"
   ( umask 077; printf '%s\n' "$pg_pw" >"$restore_scratch/pg.pw" )
   docker run -d --user "$(id -u):$(id -g)" --name "$restore_run-pg" \
-    --network "$restore_run" --network-alias pg \
+    --network "$restore_run" --network-alias "$CATALOG_CONTAINER" \
     -e POSTGRES_USER=ducklake -e POSTGRES_DB=lake_catalog_skeleton \
     -e POSTGRES_PASSWORD_FILE=/run/restore-test/pg.pw \
     -v "$restore_scratch/pg.pw:/run/restore-test/pg.pw:ro" \
@@ -2805,7 +2805,11 @@ EOF
   # pair leaves $ENV_FILE (condition 3). No credential is in an argv.
   ( umask 077
   {
-    printf 'LAKE_CATALOG_DSN=postgresql://ducklake:%s@pg:5432/lake_catalog_skeleton\n' "$pg_pw"
+    # The live catalog's name, as an alias on the internal network: the
+    # `restored` run is on that network alone, so it resolves to the
+    # throwaway, and every DSN host in this script stays $CATALOG_CONTAINER
+    # (tests/lake_skeleton_unit.sh, system_3 #14078).
+    printf 'LAKE_CATALOG_DSN=%s\n' "postgresql://ducklake:$pg_pw@$CATALOG_CONTAINER:5432/lake_catalog_skeleton"
     printf 'LAKE_S3_ENDPOINT=garage:3900\nLAKE_S3_REGION=garage\n'
     printf 'AWS_ACCESS_KEY_ID=%s\nAWS_SECRET_ACCESS_KEY=%s\n' "$key_id" "$key_secret"
     restore_bucket_env
