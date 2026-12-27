@@ -2532,7 +2532,10 @@ backup_lake() {
 # The three comparison runs (scripts/lake_restore_compare.py) never share a
 # network: `restored` runs on this run's internal network, `live` on the live
 # lake's network with the explorer's read-only key and the explorer_ro role,
-# and `compare` with none.
+# and `compare` with none. The throwaway Garage publishes no port, and its
+# config has no [admin] section, so it has no admin API. Its restored
+# metadata holds every live key's secret, so the `restored` run uses only a
+# key made here, with --read (security c98129 on #14251, condition 4).
 LAKE_RESTORE_SCRATCH_NAME="restore-test"
 
 restore_refuse() {
@@ -2583,29 +2586,41 @@ restore_json_paths() {  # $1 the json: one path per line
     sed -e 's/^"paths":\[//' -e 's/\]$//' | tr ',' '\n' | sed -e 's/^"//' -e 's/"$//'
 }
 
-# One lake-client run. $1 the network, $2 the env file, then the script's
-# arguments. Never root: the image runs as this user, with HOME=/tmp so the
-# DuckDB extensions are read from the host cache, offline (as compose does).
+# One lake-client run. $1 the network, $2 the credentials file (or ""), then
+# the script's arguments. The file is mounted read-only and read in-process:
+# no credential is in the container's environment, which `docker inspect`
+# and /proc/<pid>/environ show (security c98129 on #14251, condition 1).
+# Never root: the image runs as this user, with HOME=/tmp so the DuckDB
+# extensions are read from the host cache, offline (as compose does).
 restore_compare_run() {
-  local net="$1" envf="$2"
+  local net="$1" creds="$2"
   shift 2
   docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
-    --network "$net" ${envf:+--env-file "$envf"} \
+    --network "$net" ${creds:+-v "$creds:/secrets/creds:ro"} \
     -e PYTHONPATH=/work:/work/kek:/work/lake \
     -v "$SRC_DIR/scripts:/work:ro" -v "$restore_scratch/out:/out" \
     -v "${LAKE_DUCKDB_EXT_DIR:-$HOME/.duckdb/extensions}:/tmp/.duckdb/extensions:ro" \
-    --entrypoint python "$LAKE_RESTORE_CLIENT_IMAGE" /work/lake_restore_compare.py "$@"
+    --entrypoint python "$restore_image" /work/lake_restore_compare.py "$@"
+}
+
+# The lake client image, built as verify-at-rest builds it (compose, from
+# Dockerfile-LakeDuckDB, offline), under the skeleton's own tag. Prints its
+# name.
+restore_client_image() {
+  local tag="local"
+  [ "$NAME_IS_DEFAULT" = 1 ] || tag="copy-$SKELETON_NAME"
+  compose --profile client build -q duckdb >/dev/null || return 1
+  echo "aspirant-lake-duckdb:$tag"
 }
 
 restore_test() {
   local target="${1:-data}" repo lock need avail snap snap_id snap_time p
   local stage_path="" data_path="" dump lmdb blocks
   local key_out key_id key_secret pg_pw ro_key ro_secret ro_dsn
-  local garage_image catalog_image live_net i ready rc
+  local garage_image catalog_image live_net i ready rc restore_image
   set +x
   umask 077
   LAKE_BACKUP_PASSWORD_FILE="${LAKE_BACKUP_PASSWORD_FILE:-/lake/lake-backup/lake-backup.pass}"
-  LAKE_RESTORE_CLIENT_IMAGE="${LAKE_RESTORE_CLIENT_IMAGE:-aspirant-lake-duckdb:local}"
   restore_run=""
   restore_scratch=""
 
@@ -2728,11 +2743,14 @@ EOF
     -v "$restore_scratch/garage/meta:/var/lib/garage/meta" \
     -v "$blocks:/var/lib/garage/data" \
     "$garage_image" >/dev/null || { restore_fail "starting the throwaway Garage"; return; }
+  # Its password from a file, so it is in no container's environment either.
   pg_pw="$(openssl rand -hex 24)"
-  printf 'POSTGRES_USER=ducklake\nPOSTGRES_DB=lake_catalog_skeleton\nPOSTGRES_PASSWORD=%s\n' \
-    "$pg_pw" >"$restore_scratch/pg.env"
+  ( umask 077; printf '%s\n' "$pg_pw" >"$restore_scratch/pg.pw" )
   docker run -d --user "$(id -u):$(id -g)" --name "$restore_run-pg" \
-    --network "$restore_run" --network-alias pg --env-file "$restore_scratch/pg.env" \
+    --network "$restore_run" --network-alias pg \
+    -e POSTGRES_USER=ducklake -e POSTGRES_DB=lake_catalog_skeleton \
+    -e POSTGRES_PASSWORD_FILE=/run/restore-test/pg.pw \
+    -v "$restore_scratch/pg.pw:/run/restore-test/pg.pw:ro" \
     -v "$restore_scratch/pg:/var/lib/postgresql/data" \
     "$catalog_image" >/dev/null || { restore_fail "starting the throwaway Postgres"; return; }
 
@@ -2749,9 +2767,11 @@ EOF
     { restore_fail "the throwaway Garage's layout"; return; }
   # A key of its own, read-only: the restored metadata holds the live keys
   # too, and none of them is used.
-  key_out="$(restore_garage key create restore-test-read 2>/dev/null)"
-  key_id="$(printf '%s\n' "$key_out" | sed -n 's/^Key ID: *//p')"
-  key_secret="$(printf '%s\n' "$key_out" | sed -n 's/^Secret key: *//p')"
+  # Read back as bootstrap_garage reads its keys; the secret is never printed.
+  restore_garage key create restore-test-read >/dev/null 2>&1
+  key_out="$(restore_garage key info restore-test-read --show-secret 2>/dev/null)"
+  key_id="$(printf '%s\n' "$key_out" | awk '/Key ID:/ {print $3}')"
+  key_secret="$(printf '%s\n' "$key_out" | awk '/Secret key:/ {print $3}')"
   key_out=""
   [ -n "$key_id" ] && [ -n "$key_secret" ] || { restore_fail "a read key on the throwaway Garage"; return; }
   for i in "${LAYER_BUCKETS[@]}"; do
@@ -2779,14 +2799,17 @@ EOF
     return
   fi
 
-  # 5. Compare. Each env file is 0600 in the scratch directory, which the
-  # traps delete; no credential is in an argv.
+  # 5. Compare. Each credentials file is made closed (umask 077 in the
+  # subshell that writes it, condition 2) in the scratch directory, which the
+  # traps delete, and is removed as soon as its run ends. Only the read-only
+  # pair leaves $ENV_FILE (condition 3). No credential is in an argv.
+  ( umask 077
   {
     printf 'LAKE_CATALOG_DSN=postgresql://ducklake:%s@pg:5432/lake_catalog_skeleton\n' "$pg_pw"
     printf 'LAKE_S3_ENDPOINT=garage:3900\nLAKE_S3_REGION=garage\n'
     printf 'AWS_ACCESS_KEY_ID=%s\nAWS_SECRET_ACCESS_KEY=%s\n' "$key_id" "$key_secret"
     restore_bucket_env
-  } >"$restore_scratch/restored.env"
+  } >"$restore_scratch/restored.creds"
   {
     printf 'LAKE_CATALOG_DSN=%s\n' "$ro_dsn"
     # The live services' own endpoint (docker-compose.lake-skeleton.yml): the
@@ -2794,14 +2817,18 @@ EOF
     printf 'LAKE_S3_ENDPOINT=garage:3900\nLAKE_S3_REGION=garage\n'
     printf 'AWS_ACCESS_KEY_ID=%s\nAWS_SECRET_ACCESS_KEY=%s\n' "$ro_key" "$ro_secret"
     restore_bucket_env
-  } >"$restore_scratch/live.env"
-  key_secret="" pg_pw="" ro_secret=""
+  } >"$restore_scratch/live.creds"
+  )
+  key_secret="" pg_pw="" ro_secret="" ro_dsn=""
   live_net="${PROJECT}_lake"
-  restore_compare_run "$restore_run" "$restore_scratch/restored.env" \
+  restore_image="$(restore_client_image)" ||
+    { restore_fail "the lake client image could not be built from Dockerfile-LakeDuckDB"; return; }
+  restore_compare_run "$restore_run" "$restore_scratch/restored.creds" \
     restored --out /out/restored.json || { restore_fail "reading the restored lake"; return; }
-  restore_compare_run "$live_net" "$restore_scratch/live.env" \
+  rm -f -- "$restore_scratch/restored.creds"
+  restore_compare_run "$live_net" "$restore_scratch/live.creds" \
     live --restored /out/restored.json --out /out/live.json || { restore_fail "reading the live lake"; return; }
-  rm -f -- "$restore_scratch/restored.env" "$restore_scratch/live.env"
+  rm -f -- "$restore_scratch/live.creds"
   rc=0
   restore_compare_run none "" compare --restored /out/restored.json --live /out/live.json \
     --label "$snap_id ($snap_time, $target)" || rc=$?

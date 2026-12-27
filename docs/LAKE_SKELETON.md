@@ -396,9 +396,77 @@ restic -r /data/aspirant/backups/lake restore latest --target /scratch/restore-c
 ```
 
 A restore needs two things that are not on the cell's disks: this password,
-to open the snapshot, and the KEK, to read a `high` object in it. The monthly
-restore test (system_3 #14251) restores the newest snapshot into a throwaway
-Garage and Postgres and compares it with the live lake.
+to open the snapshot, and the KEK, to read a `high` object in it.
+
+### The restore test (system_3 #14251)
+
+`scripts/lake-skeleton.sh restore-test [data|ssd]` restores the newest snapshot
+of one target (default `data`) and compares it with the live lake. A monthly
+cron runs it (system_3 #14252), and it can be run by hand. It only reads the
+live lake. It prints one verdict line and exits with its code:
+
+| Exit | Verdict line | Meaning |
+|---|---|---|
+| 0 | `restore-test: PASS - snapshot <id> (<time>, <target>): N object(s) hashed (...)` | every check below held |
+| 1 | `restore-test: FAIL - ...` | a check failed, or a restore step did; the findings above the line name each one |
+| 2 | `restore-test: REFUSED - ...` | a precondition failed and nothing was restored |
+
+It refuses while the backup lock is held, while the password file is missing
+or not 0600, while the target has no repository or no snapshot, while
+`$LAKE_SKELETON_ROOT` is not on dm-crypt, while there is less room there than
+the snapshot's restore size plus 10% and 1 GiB, while the live lake is down,
+and while `lake-skeleton.env` has no read-only credentials.
+
+What it does:
+
+1. `restic restore` of the newest `lake-nightly` snapshot into
+   `$LAKE_SKELETON_ROOT/restore-test` (0700, on dm-crypt). The traps delete
+   that directory, the throwaway containers and their network on every way
+   out, including INT and TERM. A run killed past the traps leaves the
+   directory, and `destroy` refuses the unknown entry rather than delete
+   around it. The next run empties it first.
+2. A throwaway Garage started on the restored `db.lmdb` (as
+   `meta/db.lmdb/data.mdb`), the restored blocks and a fresh config, with no
+   admin API. It gets a new node id, a layout and one new `--read` key. The
+   restored metadata holds every live key's secret, and none of them is used.
+   This answers the question above: a restored `db.lmdb` serves its objects
+   under a new node and layout (shown on a throwaway Garage v2.3.0, c98122 on
+   system_3 #14251).
+3. A throwaway Postgres with every catalog role made NOLOGIN, and the dump
+   loaded by `pg_restore --exit-on-error --single-transaction --no-owner
+   --no-acl`.
+4. Both containers run as this user, on an `--internal` network, and publish
+   no port.
+5. `scripts/lake_restore_compare.py`, in the lake client image, runs three
+   times and never on two networks: `restored` on the throwaway network,
+   `live` on the live lake's network with the explorer's read-only key and
+   `explorer_ro`, and `compare` with no network. Each run's credentials are a
+   0600 file mounted read-only and read by the script, never through the
+   container's environment (security c98129 on system_3 #14251).
+
+The checks, each a named finding:
+
+- **rows**: the restored catalog has at least one `asset_inventory` row.
+- **snapshot**: the live catalog has the restored catalog's newest snapshot
+  version S, with the same time.
+- **catalog**: `asset_inventory` at S is the same set of rows restored and
+  live, and every DuckLake table has the same row count at S. The live catalog
+  is read at S, so writes after the backup do not count. Plain Postgres tables
+  (`staged_uploads` and the like) cannot be read at S and are not counted.
+- **objects**: every catalogued object is read in full from the restored
+  Garage and hashed. A `normal` object must hash to its row's `sha256`. A
+  `high` object is ciphertext and the KEK is not used, so it must hash the
+  same as the live stored bytes. A listing alone proves nothing: a Garage
+  with its metadata and none of its blocks still lists every object.
+- **uncatalogued**: every object in the restored raw bucket has a row.
+
+Two cases are named, not failed. An object restored with no row in the dump is
+named "catalogued after the dump" when the live catalog has its row now. The
+writers put the object before the row, and the backup dumps the catalog
+before it snapshots Garage. A `high` object gone from the live lake is named
+when the live catalog no longer lists it. If the live catalog still lists it,
+the live object is lost and the backup is its only copy, so the run FAILs. A
+run that compared no object at all FAILs.
 
 **What a snapshot does not hold.** From Garage's metadata directory it holds
 only the `garage meta snapshot` copy, one `db.lmdb` file (checked on a
@@ -406,10 +474,9 @@ throwaway Garage v2.3.0 from the pinned image, 2026-12-14). It does not hold
 Garage's `node_key`, `cluster_layout`, `data_layout` or `peer_list`, nor
 `config/garage.toml`, nor `lake-skeleton.env` with the S3 keys and catalog
 passwords. On a rebuilt cell, `up` makes all of these again: new credentials
-(then `explorer-env sync`), a new node key and a new layout. Whether a restored
-`db.lmdb` serves its objects under a new node and layout is for #14251's
-restore test to establish. Until it does, restoring Garage's metadata onto a
-rebuilt cell is unproven.
+(then `explorer-env sync`), a new node key and a new layout. A restored
+`db.lmdb` serves its objects under a new node and layout, and the restore test
+(above) shows it on every run.
 
 **Why restic.** It was compared with two other ways of keeping nightly copies:
 

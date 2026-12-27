@@ -14,14 +14,19 @@ image. No run is on both the throwaway network and the live one:
             the explorer_ro catalog role. Attaches the live catalog AT
             snapshot version S (SNAPSHOT_VERSION), so rows added since the
             backup do not count. Writes live.json: that snapshot's time, every
-            table's row count at S, the asset_inventory rows at S, and the
-            sha256 of the stored bytes of each `high` object only.
+            DuckLake table's row count at S, the asset_inventory rows at S,
+            the sha256 of the stored bytes of each `high` object only, and,
+            from the catalog at head, whether it still lists each key the
+            verdict needs to ask about (below).
 
   compare   with no network. Reads both files and prints the findings and one
             verdict line. Exit 0 on PASS, 1 on FAIL.
 
 The JSON holds counts, object keys (content addresses) and digests: never an
-object's content, a source path or a credential.
+object's content, a source path or a credential. The credentials reach each
+run as one 0600 file mounted read-only at /secrets/creds and read here, never
+through the container's environment, which `docker inspect` and
+/proc/<pid>/environ show (security c98129 on #14251, condition 1).
 
 The checks, each a named finding. PASS needs every one green:
 
@@ -30,7 +35,9 @@ The checks, each a named finding. PASS needs every one green:
   1  the live catalog has snapshot S, with the same time. Otherwise the dump
      is not from this catalog's history and nothing below compares.
   2  asset_inventory at S is the same set of (sha256, object_key, sensitivity)
-     restored and live, and every table has the same row count.
+     restored and live, and every DuckLake table has the same row count at S.
+     The catalog's plain Postgres tables (staged_uploads and the like) cannot
+     be read at S and are not counted: they change after a faithful backup.
   3  every row's object, as restored: a `normal` object's bytes hash to the
      row's sha256 (the plaintext digest; a normal object is stored as-is). A
      `high` object is stored as ciphertext and the KEK is not on the cell, so
@@ -38,11 +45,18 @@ The checks, each a named finding. PASS needs every one green:
      read error is a FAIL: a missing block fails mid-stream, and a listing
      would not show it.
   4  every object in the restored raw bucket has a catalog row (check 7 of
-     lake_verify_at_rest.py).
+     lake_verify_at_rest.py). The writers put the object first and add its
+     row after (lake_ingest.py, lake_promote_staging.py), and the backup
+     dumps the catalog before it snapshots Garage, so an object written in
+     between is restored with no row in the dump. When the live catalog at
+     head has a row for its key, it is named "catalogued after the dump",
+     not failed. With no row at head either, it is a FAIL.
 
-A `high` row whose live object is gone since S (removed by the drive's Delete)
-cannot be compared. It is counted and named by key, and a run in which no
-object at all was compared is a FAIL.
+A `high` row whose live object is gone cannot be compared. When the live
+catalog at head no longer lists its key (removed through the catalog), it is
+counted and named. When head still lists it, the live object is lost and the
+backup is its only copy: a FAIL (security c98129 on #14251, Q2). A run in
+which no object at all was compared is a FAIL.
 
 Without a lake: `python scripts/lake_restore_compare.py --self-test` plants
 each failure in in-memory results and checks that each one turns the verdict.
@@ -128,6 +142,7 @@ def compare(restored: dict, live: dict) -> list[tuple[str, bool, str]]:
         add(CHECK_CATALOG, True, f"{len(r_tables)} table(s) have the same row counts")
 
     live_high = live.get("high_digests") or {}
+    at_head = live.get("listed_at_head") or {}
     normal_ok = high_ok = 0
     gone: list[str] = []
     for r in rows:
@@ -140,8 +155,11 @@ def compare(restored: dict, live: dict) -> list[tuple[str, bool, str]]:
             want = live_high.get(key)
             if want is None:
                 add(CHECK_OBJECTS, False, f"{key}: high, not compared (no live digest)")
-            elif want == "gone":
+            elif want == "gone" and at_head.get(key) is False:
                 gone.append(key)
+            elif want == "gone":
+                add(CHECK_OBJECTS, False, f"{key}: high, gone from the live lake while the live "
+                    "catalog still lists it; the backup holds the only copy")
             elif isinstance(want, str) and want.startswith("error:"):
                 add(CHECK_OBJECTS, False, f"{key}: high, the live object could not be read: "
                     f"{want[6:]}")
@@ -157,19 +175,23 @@ def compare(restored: dict, live: dict) -> list[tuple[str, bool, str]]:
     compared = normal_ok + high_ok
     add(CHECK_OBJECTS, compared > 0,
         f"{normal_ok} normal object(s) match the catalog, {high_ok} high object(s) match the "
-        f"live lake" + (f", {len(gone)} high object(s) gone from the live lake since S, not "
-                        f"compared: {', '.join(gone)}" if gone else ""))
+        f"live lake" + (f", {len(gone)} high object(s) removed from the live lake and its "
+                        f"catalog since S, not compared: {', '.join(gone)}" if gone else ""))
 
     catalogued = {r["object_key"] for r in rows}
     if restored.get("raw_keys") is None:
         add(CHECK_UNCATALOGUED, False, "the restored raw bucket could not be listed")
     else:
         extra = sorted(set(restored["raw_keys"]) - catalogued)
+        late = [k for k in extra if at_head.get(k) is True]
         for k in extra:
-            add(CHECK_UNCATALOGUED, False, f"{k}: in the restored raw bucket with no catalog row")
-        if not extra:
-            add(CHECK_UNCATALOGUED, True, f"{len(restored['raw_keys'])} raw object(s), each "
-                "with a catalog row")
+            if at_head.get(k) is not True:
+                add(CHECK_UNCATALOGUED, False, f"{k}: in the restored raw bucket with no catalog "
+                    "row, here or in the live catalog")
+        if len(late) == len(extra):
+            add(CHECK_UNCATALOGUED, True, f"{len(restored['raw_keys']) - len(late)} raw object(s), "
+                "each with a catalog row" + (f"; {len(late)} catalogued after the dump: "
+                                             f"{', '.join(late)}" if late else ""))
     return findings
 
 
@@ -190,8 +212,23 @@ def summary(restored: dict, live: dict) -> str:
 # Live adapters: the restored lake and the live lake.
 # --------------------------------------------------------------------------
 
-def _connect(snapshot=None):
-    """DuckLake READ_ONLY over $LAKE_CATALOG_DSN and the S3 endpoint in the env.
+CREDS_PATH = "/secrets/creds"
+
+
+def read_creds(path: str = CREDS_PATH) -> dict[str, str]:
+    """KEY=VALUE lines from the mounted 0600 file. Never from os.environ."""
+    out = {}
+    with open(path) as f:
+        for line in f:
+            line = line.rstrip("\n")
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                out[k] = v
+    return out
+
+
+def _connect(conf: dict, snapshot=None):
+    """DuckLake READ_ONLY over conf's catalog DSN and S3 endpoint.
 
     With `snapshot`, attached at that version: the catalog as it was then,
     tables dropped since included.
@@ -199,7 +236,7 @@ def _connect(snapshot=None):
     import duckdb
     import layout
 
-    buckets = layout.buckets_from_env(os.environ)
+    buckets = layout.buckets_from_env(conf)
     con = duckdb.connect()
     for extension in ("httpfs", "postgres", "ducklake"):
         con.execute(f"LOAD {extension}")
@@ -207,27 +244,27 @@ def _connect(snapshot=None):
     # parameters in CREATE SECRET. The values come from this run's env file.
     con.execute(
         f"""CREATE OR REPLACE SECRET garage (
-            TYPE s3, KEY_ID '{os.environ["AWS_ACCESS_KEY_ID"]}',
-            SECRET '{os.environ["AWS_SECRET_ACCESS_KEY"]}',
-            ENDPOINT '{os.environ["LAKE_S3_ENDPOINT"]}',
-            REGION '{os.environ.get("LAKE_S3_REGION", "garage")}',
+            TYPE s3, KEY_ID '{conf["AWS_ACCESS_KEY_ID"]}',
+            SECRET '{conf["AWS_SECRET_ACCESS_KEY"]}',
+            ENDPOINT '{conf["LAKE_S3_ENDPOINT"]}',
+            REGION '{conf.get("LAKE_S3_REGION", "garage")}',
             URL_STYLE 'path', USE_SSL false)"""
     )
     options = f"DATA_PATH '{layout.data_path(buckets['staging'])}', READ_ONLY"
     if snapshot is not None:
         options += f", SNAPSHOT_VERSION {int(snapshot)}"
-    con.execute(f"ATTACH 'ducklake:postgres:{os.environ['LAKE_CATALOG_DSN']}' AS lake ({options})")
+    con.execute(f"ATTACH 'ducklake:postgres:{conf['LAKE_CATALOG_DSN']}' AS lake ({options})")
     return con, buckets
 
 
-def _s3():
+def _s3(conf: dict):
     import boto3
 
     return boto3.client(
-        "s3", endpoint_url=f"http://{os.environ['LAKE_S3_ENDPOINT']}",
-        aws_access_key_id=os.environ["AWS_ACCESS_KEY_ID"],
-        aws_secret_access_key=os.environ["AWS_SECRET_ACCESS_KEY"],
-        region_name=os.environ.get("LAKE_S3_REGION", "garage"))
+        "s3", endpoint_url=f"http://{conf['LAKE_S3_ENDPOINT']}",
+        aws_access_key_id=conf["AWS_ACCESS_KEY_ID"],
+        aws_secret_access_key=conf["AWS_SECRET_ACCESS_KEY"],
+        region_name=conf.get("LAKE_S3_REGION", "garage"))
 
 
 def _digest(s3, bucket, key) -> str:
@@ -254,12 +291,12 @@ def _rows(con) -> list[dict]:
             for a, b, c in con.execute(ASSET_QUERY).fetchall()]
 
 
-def read_restored() -> dict:
-    con, buckets = _connect()
+def read_restored(conf: dict) -> dict:
+    con, buckets = _connect(conf)
     snapshot = con.execute("SELECT max(snapshot_id) FROM ducklake_snapshots('lake')").fetchone()[0]
     out = {"snapshot": snapshot, "snapshot_time": _snapshot_time(con, snapshot),
            "tables": _table_counts(con), "rows": _rows(con)}
-    s3 = _s3()
+    s3 = _s3(conf)
     for r in out["rows"]:
         try:
             r["restored_sha256"] = _digest(s3, buckets["raw"], r["object_key"])
@@ -273,17 +310,27 @@ def read_restored() -> dict:
     return out
 
 
-def read_live(restored: dict) -> dict:
+def read_live(conf: dict, restored: dict) -> dict:
     snapshot = restored.get("snapshot")
     if snapshot is None:
         return {"error": "the restored catalog named no snapshot"}
     try:
-        con, buckets = _connect(snapshot)
+        con, buckets = _connect(conf, snapshot)
+        head, _ = _connect(conf)
     except Exception as exc:
         return {"error": f"{type(exc).__name__}: {str(exc)[:200]}"}
     out = {"snapshot": snapshot, "snapshot_time": _snapshot_time(con, snapshot),
            "tables": _table_counts(con), "rows": _rows(con), "high_digests": {}}
-    s3 = _s3()
+    # The keys the verdict asks head about: every high key (one gone from the
+    # live lake is a removal only if head no longer lists it) and every
+    # restored object with no row in the dump (catalogued after it, or not).
+    rows = restored.get("rows") or []
+    ask = {r["object_key"] for r in rows if r["sensitivity"] == SENSITIVITY_HIGH}
+    ask |= set(restored.get("raw_keys") or []) - {r["object_key"] for r in rows}
+    listed = {k for (k,) in head.execute("SELECT object_key FROM lake.main.asset_inventory")
+              .fetchall()}
+    out["listed_at_head"] = {k: k in listed for k in sorted(ask)}
+    s3 = _s3(conf)
     for r in restored.get("rows") or []:
         if r["sensitivity"] != SENSITIVITY_HIGH:
             continue
@@ -351,16 +398,47 @@ def _self_test() -> bool:
     check("a high object with no live digest is red", red(lambda r, l: l["high_digests"].clear()))
     check("an uncatalogued raw object is red", red(lambda r, l: r["raw_keys"].append("k/stray")))
     check("an unlistable raw bucket is red", red(lambda r, l: r.update(raw_keys=None)))
+    check("a creds file is read, not the environment",
+          _creds_self_test())
     r, live = good()
     live["high_digests"]["k/" + h] = "gone"
-    check("a high object gone from live is named, not red", verdict(compare(r, live))
-          and "gone from the live lake" in " ".join(d for _, _, d in compare(r, live)))
+    live["listed_at_head"] = {"k/" + h: True}
+    check("a high object gone from live while head still lists it is red",
+          not verdict(compare(r, live)))
+    live["listed_at_head"] = {}
+    check("a high object gone from live with no head answer is red", not verdict(compare(r, live)))
+    live["listed_at_head"] = {"k/" + h: False}
+    check("a high object removed from live and its catalog is named by key, not red",
+          verdict(compare(r, live))
+          and f"since S, not compared: k/{h}" in " ".join(d for _, _, d in compare(r, live)))
+    r2, l2 = good()
+    r2["raw_keys"].append("k/late")
+    l2["listed_at_head"] = {"k/late": True}
+    check("an object catalogued after the dump is named, not red", verdict(compare(r2, l2))
+          and "catalogued after the dump: k/late" in " ".join(d for _, _, d in compare(r2, l2)))
+    l2["listed_at_head"] = {"k/late": False}
+    check("an object with no row in the dump or at head is red", not verdict(compare(r2, l2)))
     r["rows"] = [r["rows"][1]]
     r["raw_keys"] = ["k/" + h]
     live["rows"] = [live["rows"][1]]
     live["tables"] = r["tables"] = {"main.asset_inventory": 1}
     check("nothing compared at all is red", not verdict(compare(r, live)))
     return ok_all
+
+
+def _creds_self_test() -> bool:
+    import tempfile
+
+    with tempfile.NamedTemporaryFile("w", delete=False) as f:
+        f.write("# comment\nAWS_SECRET_ACCESS_KEY=s=cret\nLAKE_CATALOG_DSN=postgresql://u:p@h/d\n")
+    try:
+        os.environ.pop("AWS_SECRET_ACCESS_KEY", None)
+        got = read_creds(f.name)
+        return (got == {"AWS_SECRET_ACCESS_KEY": "s=cret",
+                        "LAKE_CATALOG_DSN": "postgresql://u:p@h/d"}
+                and "AWS_SECRET_ACCESS_KEY" not in os.environ)
+    finally:
+        os.unlink(f.name)
 
 
 def main(argv=None) -> int:
@@ -376,13 +454,14 @@ def main(argv=None) -> int:
     c.add_argument("--live", required=True)
     c.add_argument("--label", default="", help="the snapshot, for the verdict line")
     p.add_argument("--self-test", action="store_true")
+    p.add_argument("--creds", default=CREDS_PATH, help="the mounted 0600 credentials file")
     args = p.parse_args(argv)
 
     if args.self_test:
         return 0 if _self_test() else 1
     if args.mode == "restored":
         try:
-            out = read_restored()
+            out = read_restored(read_creds(args.creds))
         except Exception as exc:
             out = {"error": f"{type(exc).__name__}: {str(exc)[:200]}"}
         with open(args.out, "w") as f:
@@ -392,7 +471,7 @@ def main(argv=None) -> int:
         with open(args.restored) as f:
             restored = json.load(f)
         with open(args.out, "w") as f:
-            json.dump(read_live(restored), f)
+            json.dump(read_live(read_creds(args.creds), restored), f)
         return 0
     if args.mode == "compare":
         with open(args.restored) as f:
