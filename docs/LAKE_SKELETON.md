@@ -442,7 +442,10 @@ What it does:
    `live` on the live lake's network with the explorer's read-only key and
    `explorer_ro`, and `compare` with no network. Each run's credentials are a
    0600 file mounted read-only and read by the script, never through the
-   container's environment (security c98129 on system_3 #14251).
+   container's environment (security c98129 on system_3 #14251). An error
+   text, such as a failed attach that quotes its DSN, has every credential
+   replaced with `<redacted>` before it is stored, printed or cut to length,
+   and nothing reaches the output as a raw traceback (security c98200).
 
 The checks, each a named finding:
 

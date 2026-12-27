@@ -68,7 +68,9 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
+from urllib.parse import unquote, urlsplit
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, "lake"))
@@ -213,6 +215,11 @@ def summary(restored: dict, live: dict) -> str:
 # --------------------------------------------------------------------------
 
 CREDS_PATH = "/secrets/creds"
+REDACTED = "<redacted>"
+# The password in a URL's userinfo (scheme://user:PASSWORD@host) and in a
+# libpq key=value string (password=PASSWORD).
+_URL_PASSWORD = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://[^:/@\s\"']*:)[^@\s\"']*@")
+_KV_PASSWORD = re.compile(r"(password\s*=\s*)('[^']*'|[^\s\"']+)", re.IGNORECASE)
 
 
 def read_creds(path: str = CREDS_PATH) -> dict[str, str]:
@@ -225,6 +232,37 @@ def read_creds(path: str = CREDS_PATH) -> dict[str, str]:
                 k, v = line.split("=", 1)
                 out[k] = v
     return out
+
+
+def _redact(text: str, conf: dict | None) -> str:
+    """text with every credential taken out (security c98200 on #14251).
+
+    A failed DuckDB or Postgres attach puts the whole DSN, password included,
+    in its message. So every non-empty value of the creds file goes, longest
+    first, with the password of any DSN in it both as written and
+    percent-decoded, and then any URL or key=value password left over.
+    Redact before truncating: a cut must never leave part of a secret.
+    """
+    values = set()
+    for v in (conf or {}).values():
+        if not v:
+            continue
+        values.add(v)
+        try:
+            password = urlsplit(v).password
+        except ValueError:
+            password = None
+        if password:
+            values |= {password, unquote(password)}
+    for v in sorted(values, key=len, reverse=True):
+        text = text.replace(v, REDACTED)
+    text = _URL_PASSWORD.sub(lambda m: m.group(1) + REDACTED + "@", text)
+    return _KV_PASSWORD.sub(lambda m: m.group(1) + REDACTED, text)
+
+
+def _error(exc: BaseException, conf: dict | None, limit: int) -> str:
+    """One exception as a finding's text: redacted, then cut to limit."""
+    return f"{type(exc).__name__}: {_redact(str(exc), conf)[:limit]}"
 
 
 def _connect(conf: dict, snapshot=None):
@@ -301,7 +339,7 @@ def read_restored(conf: dict) -> dict:
         try:
             r["restored_sha256"] = _digest(s3, buckets["raw"], r["object_key"])
         except Exception as exc:  # a missing object or block: a finding, not a crash
-            r["restored_error"] = f"{type(exc).__name__}: {str(exc)[:160]}"
+            r["restored_error"] = _error(exc, conf, 160)
     try:
         out["raw_keys"] = [o["Key"] for page in s3.get_paginator("list_objects_v2").paginate(
             Bucket=buckets["raw"]) for o in page.get("Contents", [])]
@@ -318,7 +356,7 @@ def read_live(conf: dict, restored: dict) -> dict:
         con, buckets = _connect(conf, snapshot)
         head, _ = _connect(conf)
     except Exception as exc:
-        return {"error": f"{type(exc).__name__}: {str(exc)[:200]}"}
+        return {"error": _error(exc, conf, 200)}
     out = {"snapshot": snapshot, "snapshot_time": _snapshot_time(con, snapshot),
            "tables": _table_counts(con), "rows": _rows(con), "high_digests": {}}
     # The keys the verdict asks head about: every high key (one gone from the
@@ -340,7 +378,7 @@ def read_live(conf: dict, restored: dict) -> dict:
         except Exception as exc:
             code = getattr(exc, "response", {}).get("Error", {}).get("Code", "")
             out["high_digests"][key] = ("gone" if code in ("NoSuchKey", "404")
-                                        else f"error:{type(exc).__name__}: {str(exc)[:160]}")
+                                        else "error:" + _error(exc, conf, 160))
     return out
 
 
@@ -400,6 +438,8 @@ def _self_test() -> bool:
     check("an unlistable raw bucket is red", red(lambda r, l: r.update(raw_keys=None)))
     check("a creds file is read, not the environment",
           _creds_self_test())
+    for label, ok in _redact_self_test():
+        check(label, ok)
     r, live = good()
     live["high_digests"]["k/" + h] = "gone"
     live["listed_at_head"] = {"k/" + h: True}
@@ -424,6 +464,32 @@ def _self_test() -> bool:
     live["tables"] = r["tables"] = {"main.asset_inventory": 1}
     check("nothing compared at all is red", not verdict(compare(r, live)))
     return ok_all
+
+
+def _redact_self_test() -> list[tuple[str, bool]]:
+    """Each plant, and its control: the unredacted text does hold the secret."""
+    pw = "Pl@nt3d:pw/1"
+    dsn = f"postgresql://explorer_ro:{pw.replace('@', '%40').replace(':', '%3A').replace('/', '%2F')}@h:5432/d"
+    conf = {"LAKE_CATALOG_DSN": dsn, "AWS_SECRET_ACCESS_KEY": "s3cr3tKEYvalue", "EMPTY": ""}
+    attach = (f'IO Error: Failed to attach DuckLake MetaData "__ducklake_metadata_lake" at path '
+              f'+ "postgres:{dsn}": connection refused')
+    libpq = f"connection to server failed: host=h user=explorer_ro password={pw} dbname=d"
+    other = "Unable to connect to Postgres at \"postgresql://someone:else@x/y\""
+    # The secret straddles position 200: a cut before redacting leaves a part.
+    straddle = "x" * 195 + "s3cr3tKEYvalue"
+    out = []
+    for label, text, secrets in (
+            ("a failed DuckLake attach", attach, [dsn, pw, "Pl%40nt3d"]),
+            ("a libpq password=", libpq, [pw]),
+            ("a DSN not from the creds file", other, ["else"]),
+            ("a secret cut by the length limit", straddle, ["s3cr3"])):
+        red = _error(RuntimeError(text), conf, 200)
+        held = any(x in text[:200] for x in secrets)  # what a cut-first version keeps
+        out.append((f"_redact: {label} keeps no credential (control: the raw text holds one)",
+                    held and not any(x in red for x in secrets) and REDACTED[:5] in red))
+    out.append(("_redact: text with no credential is unchanged",
+                _redact("NoSuchKey: k/abc", conf) == "NoSuchKey: k/abc"))
+    return out
 
 
 def _creds_self_test() -> bool:
@@ -459,19 +525,37 @@ def main(argv=None) -> int:
 
     if args.self_test:
         return 0 if _self_test() else 1
+    conf: dict = {}
+    try:
+        return _run(args, conf)
+    except Exception as exc:
+        # Nothing reaches stderr as a raw traceback: its message is an
+        # exception's text, which may hold a DSN (c98200).
+        print(f"lake_restore_compare {args.mode}: {_error(exc, conf, 300)}", file=sys.stderr)
+        return 2
+
+
+def _run(args, conf: dict) -> int:
+    """One mode. conf is filled in place, so main's guard can redact with it."""
+    if args.mode in ("restored", "live"):
+        conf.update(read_creds(args.creds))
     if args.mode == "restored":
         try:
-            out = read_restored(read_creds(args.creds))
+            out = read_restored(conf)
         except Exception as exc:
-            out = {"error": f"{type(exc).__name__}: {str(exc)[:200]}"}
+            out = {"error": _error(exc, conf, 200)}
         with open(args.out, "w") as f:
             json.dump(out, f)
         return 0
     if args.mode == "live":
         with open(args.restored) as f:
             restored = json.load(f)
+        try:
+            out = read_live(conf, restored)
+        except Exception as exc:  # past the attach, e.g. a catalog restart mid-read
+            out = {"error": _error(exc, conf, 200)}
         with open(args.out, "w") as f:
-            json.dump(read_live(read_creds(args.creds), restored), f)
+            json.dump(out, f)
         return 0
     if args.mode == "compare":
         with open(args.restored) as f:
@@ -489,7 +573,7 @@ def main(argv=None) -> int:
         bad = sum(1 for _, ok, _ in findings if not ok)
         print(f"restore-test: FAIL - {label}{bad} finding(s) failed (above)")
         return 1
-    p.print_help()
+    print("lake_restore_compare: no mode given (restored, live or compare)", file=sys.stderr)
     return 2
 
 

@@ -335,6 +335,44 @@ docker run --rm --network none --user "$UIDGID" -v "$REPO/scripts:/work:ro" \
 check "lake_restore_compare.py --self-test passes, every plant turning the verdict" 0 "$?"
 grep -q '^\[FAIL\]' "$T/selftest.log" && sed 's/^/       /' "$T/selftest.log"
 
+echo "--- 6 (c98200): a failed live attach prints no credential"
+# A live run whose catalog host does not resolve, with a planted explorer_ro
+# password and S3 secret. DuckDB's attach error carries the whole DSN, so
+# both the live.json the run writes and the verdict output must lack them.
+# The control is the same run with _redact as the identity: the assertion
+# must catch it, or it proves nothing.
+mkdir -p "$T/leak"
+leak_pw="Pl4nted-$(head -c 6 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+( umask 077
+  printf '%s\n' "AWS_ACCESS_KEY_ID=GKplanted" "AWS_SECRET_ACCESS_KEY=s3-$leak_pw" \
+    "LAKE_S3_ENDPOINT=garage:3900" "LAKE_S3_REGION=garage" \
+    "LAKE_S3_LANDING_BUCKET=lake-landing" "LAKE_S3_RAW_BUCKET=lake-raw" \
+    "LAKE_S3_STAGING_LAYER_BUCKET=lake-staging" "LAKE_S3_INTERMEDIATE_BUCKET=lake-intermediate" \
+    "LAKE_S3_CURATED_BUCKET=lake-curated" \
+    "LAKE_CATALOG_DSN=postgresql://explorer_ro:$leak_pw@no-such-catalog.invalid:5432/lake_catalog" \
+    >"$T/leak/creds" )
+printf '%s' '{"snapshot": 1, "snapshot_time": "t", "tables": {}, "rows": [], "raw_keys": []}' >"$T/leak/restored.json"
+leak_run() {  # $1: label, $2: python to run the module with
+  docker run --rm --network none --user "$UIDGID" -e HOME=/tmp -e PYTHONPATH=/work:/work/kek:/work/lake \
+    -v "$REPO/scripts:/work:ro" -v "$T/leak:/out" -v "$T/leak/creds:/secrets/creds:ro" \
+    -v "$EXT_DIR:/tmp/.duckdb/extensions:ro" --entrypoint python "$LAKE_IMAGE" -c "$2" \
+    live --restored /out/restored.json --out "/out/$1.json" >"$T/leak/$1.log" 2>&1
+  docker run --rm --network none --user "$UIDGID" -v "$REPO/scripts:/work:ro" -v "$T/leak:/out" \
+    --entrypoint python "$LAKE_IMAGE" /work/lake_restore_compare.py compare \
+    --restored /out/restored.json --live "/out/$1.json" >>"$T/leak/$1.log" 2>&1
+}
+leak_main='import sys; sys.argv[0] = "lake_restore_compare.py"; sys.path.insert(0, "/work"); import lake_restore_compare as m'
+leak_run redacted "$leak_main; sys.exit(m.main(sys.argv[1:]))"
+leak_run identity "$leak_main; m._redact = lambda text, conf: text; sys.exit(m.main(sys.argv[1:]))"
+check "6: the failed attach reached the verdict as a live-read FAIL" 1 \
+  "$(grep -c '^restore-test: FAIL' "$T/leak/redacted.log")"
+check "6: the failed attach's error names the attach, redacted" 1 \
+  "$(grep -q 'Failed to attach DuckLake.*<redacted>' "$T/leak/redacted.json" && echo 1)"
+check "6: no planted credential in live.json or the verdict output" 1 \
+  "$(cat "$T/leak/redacted.json" "$T/leak/redacted.log" | grep -qF "$leak_pw"; echo $?)"
+check "6 (control): with _redact as the identity, the same run does print it" 0 \
+  "$(cat "$T/leak/identity.json" "$T/leak/identity.log" | grep -qF "$leak_pw"; echo $?)"
+
 echo "--- backup #1, then writes the backup does not hold"
 backup && pass "backup_lake takes the first snapshot"
 lake /source/seed.py after >>"$T/seed.log" 2>&1 || fail "the writes after the backup failed"
