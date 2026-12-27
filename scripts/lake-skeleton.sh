@@ -43,6 +43,10 @@
 #   lake-skeleton.sh backup    one restic snapshot of the catalog, Garage's
 #                              metadata and its blocks, in every backup
 #                              target (system_3 #14250; nightly by cron)
+#   lake-skeleton.sh restore-test [data|ssd]
+#                              restore the newest backup into a throwaway
+#                              Garage and Postgres and compare it with the
+#                              live lake; one verdict line (system_3 #14251)
 #
 # `destroy` was the point, not an afterthought: under §11.0 this stack ran
 # before encryption existed, so its safety rested on being genuinely
@@ -2096,7 +2100,7 @@ name_check() {
     return 1
   fi
   case "$verb $sub" in
-    "explorer-env sync"|"explorer-decrypt-up "*|"lake-key-load "*|"move-layers "*|"backup "*|"move "*)
+    "explorer-env sync"|"explorer-decrypt-up "*|"lake-key-load "*|"move-layers "*|"backup "*|"restore-test "*|"move "*)
       echo "refusing: '$verb${sub:+ $sub}' acts on the live deploy, not on" \
            "$PROJECT; a copy (LAKE_SKELETON_NAME=$SKELETON_NAME) may not run it" >&2
       return 1
@@ -2503,6 +2507,313 @@ backup_lake() {
     return 1
   fi
   echo "backup: ok in $used target(s)"
+}
+
+# --- restore-test (system_3 #14251) -------------------------------------------
+#
+# Restores the newest snapshot of one backup target into a throwaway Garage and
+# a throwaway Postgres, in a scratch directory on dm-crypt, and compares them
+# with the live lake: the object count, and the sha256 of every object the
+# catalog names (report 1114 §2, accepted by the operator, c77395 on #11565).
+# The live lake is only read. One verdict line, then the exit code:
+#   0  PASS
+#   1  FAIL: a check failed, or a restore step did
+#   2  REFUSED: a precondition failed and nothing was restored
+#
+# How the restore is put together (proven on a throwaway Garage v2.3.0,
+# c98122 on #14251). `garage meta snapshot` writes one LMDB file and none of
+# node_key, cluster_layout or the config. So the throwaway Garage starts with
+# that file as meta/db.lmdb/data.mdb, the restored blocks as its data
+# directory and a fresh config. It gets a new node id and no layout, and after
+# `layout assign` and `apply` it serves the restored buckets and objects. A
+# listing alone proves nothing: with no blocks at all Garage still lists every
+# object, and only a read fails. So every object is read and hashed.
+#
+# The three comparison runs (scripts/lake_restore_compare.py) never share a
+# network: `restored` runs on this run's internal network, `live` on the live
+# lake's network with the explorer's read-only key and the explorer_ro role,
+# and `compare` with none.
+LAKE_RESTORE_SCRATCH_NAME="restore-test"
+
+restore_refuse() {
+  echo "restore-test: REFUSED - $*"
+  return 2
+}
+
+restore_fail() {
+  echo "restore-test: FAIL - $*"
+  return 1
+}
+
+# The image a compose service is pinned to, read from the compose file, so the
+# throwaway stack runs exactly what the live one runs. $1 a pattern in the tag.
+restore_pinned_image() {
+  sed -n "s/^    image: \(.*$1.*\)$/\1/p" "$COMPOSE_FILE" | head -n 1
+}
+
+# Every catalog role the bootstrap creates (CATALOG_*_ROLE). The catalog's RLS
+# policies name them, so pg_restore needs them to exist. Taken from the
+# variables, so a role added later is picked up here too.
+restore_catalog_roles() {
+  local v
+  for v in $(compgen -v CATALOG_ | grep -E '^CATALOG_[A-Z_]+_ROLE$'); do
+    printf '%s\n' "${!v}"
+  done | sort -u
+}
+
+# Emptied by the traps: the throwaway containers, their network and the
+# scratch directory. Globals, for the traps.
+restore_cleanup() {
+  if [ -n "${restore_run:-}" ]; then
+    docker rm -f "$restore_run-garage" "$restore_run-pg" >/dev/null 2>&1 || true
+    docker network rm "$restore_run" >/dev/null 2>&1 || true
+  fi
+  [ -z "${restore_scratch:-}" ] || rm -rf -- "$restore_scratch"
+}
+
+# The newest snapshot's JSON line from `restic snapshots latest --json`, and
+# fields of it, without a JSON tool on the host (the script needs none
+# elsewhere). The paths are the backup's own two: ROOT/backup-stage and
+# DATA_DIR, so no quote or comma is in them.
+restore_json_field() {  # $1 the json, $2 the field
+  printf '%s' "$1" | grep -oE "\"$2\":\"[^\"]*\"" | head -n 1 | cut -d'"' -f4
+}
+restore_json_paths() {  # $1 the json: one path per line
+  printf '%s' "$1" | grep -oE '"paths":\[[^]]*\]' | head -n 1 |
+    sed -e 's/^"paths":\[//' -e 's/\]$//' | tr ',' '\n' | sed -e 's/^"//' -e 's/"$//'
+}
+
+# One lake-client run. $1 the network, $2 the env file, then the script's
+# arguments. Never root: the image runs as this user, with HOME=/tmp so the
+# DuckDB extensions are read from the host cache, offline (as compose does).
+restore_compare_run() {
+  local net="$1" envf="$2"
+  shift 2
+  docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+    --network "$net" ${envf:+--env-file "$envf"} \
+    -e PYTHONPATH=/work:/work/kek:/work/lake \
+    -v "$SRC_DIR/scripts:/work:ro" -v "$restore_scratch/out:/out" \
+    -v "${LAKE_DUCKDB_EXT_DIR:-$HOME/.duckdb/extensions}:/tmp/.duckdb/extensions:ro" \
+    --entrypoint python "$LAKE_RESTORE_CLIENT_IMAGE" /work/lake_restore_compare.py "$@"
+}
+
+restore_test() {
+  local target="${1:-data}" repo lock need avail snap snap_id snap_time p
+  local stage_path="" data_path="" dump lmdb blocks
+  local key_out key_id key_secret pg_pw ro_key ro_secret ro_dsn
+  local garage_image catalog_image live_net i ready rc
+  set +x
+  umask 077
+  LAKE_BACKUP_PASSWORD_FILE="${LAKE_BACKUP_PASSWORD_FILE:-/lake/lake-backup/lake-backup.pass}"
+  LAKE_RESTORE_CLIENT_IMAGE="${LAKE_RESTORE_CLIENT_IMAGE:-aspirant-lake-duckdb:local}"
+  restore_run=""
+  restore_scratch=""
+
+  # 1. Refusals. Nothing is written before every one has passed.
+  case "$target" in
+    data) repo="$LAKE_BACKUP_DATA_REPO" ;;
+    ssd)
+      findmnt -rn --mountpoint "$LAKE_BACKUP_SSD_MOUNT" >/dev/null 2>&1 ||
+        { restore_refuse "$LAKE_BACKUP_SSD_MOUNT is not mounted (the ssd target)"; return; }
+      repo="$LAKE_BACKUP_SSD_MOUNT/lake-restic"
+      ;;
+    *) restore_refuse "unknown target '$target'; use data or ssd"; return ;;
+  esac
+  # The backup's lock: no `forget --prune` can remove the snapshot while it is
+  # being restored, and no two restore tests share the scratch directory.
+  lock="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/lake-backup.lock"
+  exec 7>"$lock"
+  flock -n 7 || { restore_refuse "$lock is held; a backup or restore test is still going"; return; }
+  [ -e "$repo/config" ] || { restore_refuse "$repo holds no restic repository"; return; }
+  if [ ! -s "$LAKE_BACKUP_PASSWORD_FILE" ]; then
+    restore_refuse "the backup password file $LAKE_BACKUP_PASSWORD_FILE is missing or empty"
+    return
+  fi
+  [ "$(stat -c %a -- "$LAKE_BACKUP_PASSWORD_FILE")" = 600 ] ||
+    { restore_refuse "$LAKE_BACKUP_PASSWORD_FILE is not mode 600"; return; }
+  [ -d "$ROOT" ] || { restore_refuse "$ROOT does not exist"; return; }
+  layer1_check "$ROOT" >/dev/null ||
+    { restore_refuse "$ROOT is not on dm-crypt; the restore would leave the lake's bytes on an unencrypted disk"; return; }
+  for i in "$GARAGE_CONTAINER" "$CATALOG_CONTAINER"; do
+    [ "$(docker inspect -f '{{.State.Running}}' "$i" 2>/dev/null)" = true ] ||
+      { restore_refuse "the live lake is not up ($i is not running); there is nothing to compare with"; return; }
+  done
+  ro_key="$(env_get "$ENV_FILE" EXPLORER_S3_ACCESS_KEY)"
+  ro_secret="$(env_get "$ENV_FILE" EXPLORER_S3_SECRET_KEY)"
+  ro_dsn="$(env_get "$ENV_FILE" LAKE_CATALOG_RO_DSN)"
+  for i in ro_key ro_secret ro_dsn; do
+    case "${!i}" in
+      ""|pending) restore_refuse "$ENV_FILE has no read-only credential set (EXPLORER_S3_*, LAKE_CATALOG_RO_DSN)"; return ;;
+    esac
+  done
+  snap="$(backup_restic "$repo" snapshots latest --host "$LAKE_BACKUP_HOST" \
+            --tag "$LAKE_BACKUP_TAG" --json 2>/dev/null)"
+  snap_id="$(restore_json_field "$snap" short_id)"
+  [ -n "$snap_id" ] || { restore_refuse "$repo has no $LAKE_BACKUP_TAG snapshot to restore"; return; }
+  snap_time="$(restore_json_field "$snap" time)"
+  need="$(backup_restic "$repo" stats latest --host "$LAKE_BACKUP_HOST" \
+            --tag "$LAKE_BACKUP_TAG" --mode restore-size --json 2>/dev/null |
+          grep -oE '"total_size":[0-9]+' | cut -d: -f2)"
+  [ -n "$need" ] || { restore_refuse "could not read the snapshot's size"; return; }
+  avail="$(df -B1 --output=avail -- "$ROOT" | tail -n 1 | tr -d ' ')"
+  if [ "$avail" -lt $((need + need / 10 + 1073741824)) ]; then
+    restore_refuse "$ROOT has $avail bytes free; the snapshot restores to $need, plus 10% and 1 GiB of room"
+    return
+  fi
+
+  # 2. Scratch, emptied whatever the outcome. A run killed past the traps
+  # leaves it, and destroy_check refuses the unknown entry rather than delete
+  # the lake around it; the next run empties it first.
+  restore_scratch="$ROOT/$LAKE_RESTORE_SCRATCH_NAME"
+  restore_run="lake-restore-test-$(openssl rand -hex 4)"
+  trap 'restore_cleanup; _cleanup_kek_file' EXIT
+  trap 'restore_cleanup; _cleanup_kek_file; exit 130' INT TERM
+  rm -rf -- "$restore_scratch"
+  mkdir -m 700 -- "$restore_scratch" "$restore_scratch/out" ||
+    { restore_fail "making $restore_scratch"; return; }
+  echo "restore-test: snapshot $snap_id ($snap_time) from $target, into $restore_scratch"
+
+  # 3. Restore. The password reaches restic only as RESTIC_PASSWORD_FILE.
+  if ! backup_restic "$repo" restore "$snap_id" --target "$restore_scratch/files" \
+         >"$restore_scratch/restic.log" 2>&1; then
+    tail -n 5 "$restore_scratch/restic.log" >&2
+    restore_fail "snapshot $snap_id: restic restore"
+    return
+  fi
+  while IFS= read -r p; do
+    case "$p" in
+      */"$LAKE_BACKUP_STAGE_NAME") stage_path="$p" ;;
+      ?*) data_path="$p" ;;
+    esac
+  done < <(restore_json_paths "$snap")
+  dump="$restore_scratch/files$stage_path/catalog.dump"
+  lmdb="$restore_scratch/files$stage_path/garage-meta/db.lmdb"
+  blocks="$restore_scratch/files$data_path"
+  if [ -z "$stage_path" ] || [ ! -s "$dump" ]; then
+    restore_fail "snapshot $snap_id holds no catalog dump"
+    return
+  fi
+  if [ ! -s "$lmdb" ]; then
+    restore_fail "snapshot $snap_id holds no Garage metadata snapshot (db.lmdb)"
+    return
+  fi
+  if [ -z "$data_path" ] || [ ! -d "$blocks" ]; then
+    restore_fail "snapshot $snap_id holds no Garage data directory"
+    return
+  fi
+
+  # 4. The throwaway stack, on a network with no way out.
+  garage_image="$(restore_pinned_image garage:)"
+  catalog_image="$(restore_pinned_image lake-catalog-postgres:)"
+  docker network create --internal "$restore_run" >/dev/null ||
+    { restore_fail "creating the network $restore_run"; return; }
+  mkdir -p "$restore_scratch/garage/meta/db.lmdb" "$restore_scratch/pg"
+  mv -- "$lmdb" "$restore_scratch/garage/meta/db.lmdb/data.mdb"
+  cat >"$restore_scratch/garage.toml" <<EOF
+replication_factor = 1
+metadata_dir = "/var/lib/garage/meta"
+data_dir = "/var/lib/garage/data"
+db_engine = "lmdb"
+rpc_bind_addr = "[::]:3901"
+rpc_public_addr = "127.0.0.1:3901"
+rpc_secret = "$(openssl rand -hex 32)"
+[s3_api]
+api_bind_addr = "[::]:3900"
+s3_region = "garage"
+EOF
+  docker run -d --user "$(id -u):$(id -g)" --name "$restore_run-garage" \
+    --network "$restore_run" --network-alias garage \
+    -e GARAGE_CONFIG_FILE=/etc/garage/garage.toml \
+    -v "$restore_scratch/garage.toml:/etc/garage/garage.toml:ro" \
+    -v "$restore_scratch/garage/meta:/var/lib/garage/meta" \
+    -v "$blocks:/var/lib/garage/data" \
+    "$garage_image" >/dev/null || { restore_fail "starting the throwaway Garage"; return; }
+  pg_pw="$(openssl rand -hex 24)"
+  printf 'POSTGRES_USER=ducklake\nPOSTGRES_DB=lake_catalog_skeleton\nPOSTGRES_PASSWORD=%s\n' \
+    "$pg_pw" >"$restore_scratch/pg.env"
+  docker run -d --user "$(id -u):$(id -g)" --name "$restore_run-pg" \
+    --network "$restore_run" --network-alias pg --env-file "$restore_scratch/pg.env" \
+    -v "$restore_scratch/pg:/var/lib/postgresql/data" \
+    "$catalog_image" >/dev/null || { restore_fail "starting the throwaway Postgres"; return; }
+
+  restore_garage() { docker exec -e GARAGE_CONFIG_FILE=/etc/garage/garage.toml "$restore_run-garage" /garage "$@"; }
+  ready=0
+  for i in $(seq 1 60); do
+    restore_garage status >/dev/null 2>&1 && { ready=1; break; }
+    sleep 1
+  done
+  [ "$ready" = 1 ] || { restore_fail "the throwaway Garage did not start on the restored metadata"; return; }
+  i="$(restore_garage node id -q 2>/dev/null | cut -d@ -f1)"
+  restore_garage layout assign -z dc1 -c 1G "$i" >/dev/null 2>&1 &&
+    restore_garage layout apply --version 1 >/dev/null 2>&1 ||
+    { restore_fail "the throwaway Garage's layout"; return; }
+  # A key of its own, read-only: the restored metadata holds the live keys
+  # too, and none of them is used.
+  key_out="$(restore_garage key create restore-test-read 2>/dev/null)"
+  key_id="$(printf '%s\n' "$key_out" | sed -n 's/^Key ID: *//p')"
+  key_secret="$(printf '%s\n' "$key_out" | sed -n 's/^Secret key: *//p')"
+  key_out=""
+  [ -n "$key_id" ] && [ -n "$key_secret" ] || { restore_fail "a read key on the throwaway Garage"; return; }
+  for i in "${LAYER_BUCKETS[@]}"; do
+    restore_garage bucket allow --read "$i" --key restore-test-read >/dev/null 2>&1 ||
+      { restore_fail "the restored metadata has no bucket $i"; return; }
+  done
+
+  ready=0
+  for i in $(seq 1 60); do
+    docker exec "$restore_run-pg" pg_isready -h 127.0.0.1 -U ducklake -d lake_catalog_skeleton \
+      >/dev/null 2>&1 && { ready=1; break; }
+    sleep 1
+  done
+  [ "$ready" = 1 ] || { restore_fail "the throwaway Postgres did not start"; return; }
+  for i in $(restore_catalog_roles); do
+    docker exec "$restore_run-pg" psql -q -v ON_ERROR_STOP=1 -U ducklake -d lake_catalog_skeleton \
+      -c "CREATE ROLE \"$i\" NOLOGIN" >/dev/null 2>&1 ||
+      { restore_fail "creating the catalog role $i in the throwaway Postgres"; return; }
+  done
+  if ! docker exec -i "$restore_run-pg" pg_restore --exit-on-error --single-transaction \
+         --no-owner --no-acl -U ducklake -d lake_catalog_skeleton \
+         <"$dump" >"$restore_scratch/pg_restore.log" 2>&1; then
+    tail -n 5 "$restore_scratch/pg_restore.log" >&2
+    restore_fail "snapshot $snap_id: the catalog dump does not restore"
+    return
+  fi
+
+  # 5. Compare. Each env file is 0600 in the scratch directory, which the
+  # traps delete; no credential is in an argv.
+  {
+    printf 'LAKE_CATALOG_DSN=postgresql://ducklake:%s@pg:5432/lake_catalog_skeleton\n' "$pg_pw"
+    printf 'LAKE_S3_ENDPOINT=garage:3900\nLAKE_S3_REGION=garage\n'
+    printf 'AWS_ACCESS_KEY_ID=%s\nAWS_SECRET_ACCESS_KEY=%s\n' "$key_id" "$key_secret"
+    restore_bucket_env
+  } >"$restore_scratch/restored.env"
+  {
+    printf 'LAKE_CATALOG_DSN=%s\n' "$ro_dsn"
+    # The live services' own endpoint (docker-compose.lake-skeleton.yml): the
+    # Garage service on the project's network.
+    printf 'LAKE_S3_ENDPOINT=garage:3900\nLAKE_S3_REGION=garage\n'
+    printf 'AWS_ACCESS_KEY_ID=%s\nAWS_SECRET_ACCESS_KEY=%s\n' "$ro_key" "$ro_secret"
+    restore_bucket_env
+  } >"$restore_scratch/live.env"
+  key_secret="" pg_pw="" ro_secret=""
+  live_net="${PROJECT}_lake"
+  restore_compare_run "$restore_run" "$restore_scratch/restored.env" \
+    restored --out /out/restored.json || { restore_fail "reading the restored lake"; return; }
+  restore_compare_run "$live_net" "$restore_scratch/live.env" \
+    live --restored /out/restored.json --out /out/live.json || { restore_fail "reading the live lake"; return; }
+  rm -f -- "$restore_scratch/restored.env" "$restore_scratch/live.env"
+  rc=0
+  restore_compare_run none "" compare --restored /out/restored.json --live /out/live.json \
+    --label "$snap_id ($snap_time, $target)" || rc=$?
+  [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ] || { restore_fail "the comparison did not run (exit $rc)"; return; }
+  return "$rc"
+}
+
+restore_bucket_env() {
+  printf 'LAKE_S3_LANDING_BUCKET=%s\nLAKE_S3_RAW_BUCKET=%s\nLAKE_S3_STAGING_LAYER_BUCKET=%s\n' \
+    "$LANDING_BUCKET" "$RAW_BUCKET" "$STAGING_LAYER_BUCKET"
+  printf 'LAKE_S3_INTERMEDIATE_BUCKET=%s\nLAKE_S3_CURATED_BUCKET=%s\n' \
+    "$INTERMEDIATE_BUCKET" "$CURATED_BUCKET"
 }
 
 # Structural, not per-verb (#10492): every verb below that can reach `compose`
@@ -2940,6 +3251,11 @@ case "${1:-}" in
     backup_lake || exit 1
     ;;
 
+  restore-test)
+    restore_test "${2:-data}"
+    exit $?
+    ;;
+
   move-layers)
     move_layers || exit 1
     ;;
@@ -2960,7 +3276,7 @@ case "${1:-}" in
     ;;
 
   *)
-    sed -n '3,45p' "${BASH_SOURCE[0]}"
+    sed -n '3,49p' "${BASH_SOURCE[0]}"
     exit 1
     ;;
 esac
