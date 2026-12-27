@@ -446,7 +446,7 @@ CATALOG_LOCK_WAIT_S="${CATALOG_LOCK_WAIT_S:-600}"
 catalog_lock_take() {
   local answer waited=0
   coproc CATALOG_LOCK {
-    docker exec -i -e PGAPPNAME=lake-promote-lock lake-skeleton-catalog \
+    docker exec -i -e PGAPPNAME=lake-promote-lock "$CATALOG_CONTAINER" \
       psql -X -q -A -t -v ON_ERROR_STOP=1 -U ducklake -d lake_catalog_skeleton 2>/dev/null
   }
   while :; do
@@ -470,7 +470,7 @@ catalog_lock_take() {
 }
 
 catalog_running() {
-  [ -n "$(docker ps -q --filter name=^lake-skeleton-catalog$)" ]
+  [ -n "$(docker ps -q --filter "name=^${CATALOG_CONTAINER}$")" ]
 }
 
 # Upsert a key into $ENV_FILE.
