@@ -1357,6 +1357,59 @@ explicitly and assert on `ducklake_data_file`, exactly as `verify` does here.
 
 ---
 
+## A second copy beside the live lake: `LAKE_SKELETON_NAME` (system_3 #14078)
+
+A verify can run its own skeleton on the same Docker daemon as the live one
+(#13793). One variable names the copy, and every name follows it:
+
+| | Unset (the live skeleton) | `LAKE_SKELETON_NAME=lscopy-1` |
+|---|---|---|
+| Compose project | `aspirant-lake-skeleton` | `aspirant-lscopy-1` |
+| Network | `aspirant-lake-skeleton_lake` | `aspirant-lscopy-1_lake` |
+| Containers | `lake-skeleton-garage`, `-catalog`, … | `lscopy-1-garage`, `-catalog`, … |
+| Catalog DSN host | `lake-skeleton-catalog` | `lscopy-1-catalog` |
+| Client image | `aspirant-lake-duckdb:local` | `aspirant-lake-duckdb:copy-lscopy-1` |
+| Promotion lock | `$XDG_RUNTIME_DIR/lake-promote.lock` | `$XDG_RUNTIME_DIR/lake-promote-lscopy-1.lock` |
+
+Unset or empty, every name is the live one, byte for byte.
+`tests/lake_skeleton_unit.sh` checks that, and that no `docker exec` or DSN in
+the script names a live container. The client image takes its own tag, so a
+copy that builds it never retags the image the live cron runs. A copy is
+driven through `scripts/lake-skeleton.sh`, which passes the name to compose
+only for a copy.
+
+Before anything else, a copy is refused (non-zero exit, nothing touched) when:
+- the name is not lowercase letters, digits and `-`, starting with a letter,
+  at most 31 characters;
+- `LAKE_SKELETON_ROOT` is unset, or the root or Garage data dir is the live
+  one (`/lake/lake-skeleton`, `/data/lake-skeleton/garage-data`), lies inside
+  it, or contains it;
+- the verb acts on the live deploy rather than on the copy's project:
+  `explorer-env sync` (writes the deploy's `.env`), `explorer-decrypt-up` and
+  `lake-key-load` (the deploy's explorer-api), `move-layers` (calls the env
+  sync), `backup` (the live backup password, repositories and lock), and
+  `move` (the live lake's old root).
+
+`restore-rows` refuses by itself under a copy, because its writer probe sees
+the deploy's explorer-api. The rotations act through the copy's catalog and
+its own env file.
+
+A round, as run on the cell on 2026-12-26: the live garage and catalog kept
+their container id and `Created` time across it.
+
+```bash
+parent="$(mktemp -d)"
+export LAKE_SKELETON_NAME=lscopy-1 LAKE_SKELETON_ROOT="$parent/root"
+scripts/lake-skeleton.sh up
+LAKE_KEK_HEX="$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')" scripts/lake-skeleton.sh seed
+scripts/lake-skeleton.sh destroy
+```
+
+Give the root a path that does not exist yet. `up` writes the fixtures-only
+marker only into a root it creates, and `destroy` refuses a root without that
+marker as possibly real data. `seed` takes a key made for the run (security
+c87876 item 4), never the real one.
+
 ## Teardown, and why it is an acceptance criterion
 
 The skeleton's safety argument is only as good as its disposability, so

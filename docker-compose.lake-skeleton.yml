@@ -25,7 +25,15 @@
 # Docker Hub (TLS handshake timeouts over its Wi-Fi dongle), and pinning keeps
 # the stack off the surprise-upgrade path that §4 calls out.
 
-name: aspirant-lake-skeleton
+# LAKE_SKELETON_NAME (system_3 #14078) names a second copy of the skeleton, so
+# a verify can run one beside the live lake on the same Docker daemon. It sets
+# the project (and so the `<project>_lake` network), every container_name, and
+# the client image's tag (`copy-<name>`, so a copy's build never retags the live
+# cron's `aspirant-lake-duckdb:local`). Unset, every name is the one below, byte
+# for byte. Drive a copy only through
+# scripts/lake-skeleton.sh, which refuses the verbs that reach the live deploy
+# and a copy whose root or data dir is the live one.
+name: aspirant-${LAKE_SKELETON_NAME:-lake-skeleton}
 
 # Bound every container's log file, as docker-compose.yml does (system_3
 # #5244). This file is a separate compose project, so it needs its own anchor;
@@ -52,7 +60,7 @@ services:
   garage:
     logging: *default-logging
     image: ghcr.io/the-anonymous-aspirant/garage:v2.3.0@sha256:866bd13ed2038ba7e7190e840482bc27234c4afaf77be8cfa439ae088c1e4690
-    container_name: lake-skeleton-garage
+    container_name: ${LAKE_SKELETON_NAME:-lake-skeleton}-garage
     restart: unless-stopped
     volumes:
       - ${LAKE_SKELETON_ROOT:-/lake/lake-skeleton}/config:/etc/garage:ro
@@ -75,7 +83,7 @@ services:
   catalog:
     logging: *default-logging
     image: ghcr.io/the-anonymous-aspirant/lake-catalog-postgres:16-alpine@sha256:0fc5c901ec0a3c55ce70b99b040daeb89d5b35b61febbced1b4b24dbc3153ec8
-    container_name: lake-skeleton-catalog
+    container_name: ${LAKE_SKELETON_NAME:-lake-skeleton}-catalog
     restart: unless-stopped
     # init + exec-form healthcheck, as docker-compose.yml's postgres
     # (system_3 #10684): no orphaned pg_isready for the postmaster to adopt.
@@ -111,8 +119,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile-LakeDuckDB
-    image: aspirant-lake-duckdb:local
-    container_name: lake-skeleton-duckdb
+    image: aspirant-lake-duckdb:${LAKE_SKELETON_NAME:+copy-}${LAKE_SKELETON_NAME:-local}
+    container_name: ${LAKE_SKELETON_NAME:-lake-skeleton}-duckdb
     # A client, not a server: it runs on demand via `lake-skeleton.sh verify`
     # and exits. Nothing depends on it staying up.
     profiles: ["client"]
@@ -263,8 +271,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile-LakeDuckDB
-    image: aspirant-lake-duckdb:local
-    container_name: lake-skeleton-promoter-normal
+    image: aspirant-lake-duckdb:${LAKE_SKELETON_NAME:+copy-}${LAKE_SKELETON_NAME:-local}
+    container_name: ${LAKE_SKELETON_NAME:-lake-skeleton}-promoter-normal
     profiles: ["client"]
     depends_on:
       garage:
@@ -307,8 +315,8 @@ services:
   # `lake-skeleton.sh list-staged`.
   staging-lister:
     logging: *default-logging
-    image: aspirant-lake-duckdb:local
-    container_name: lake-skeleton-staging-lister
+    image: aspirant-lake-duckdb:${LAKE_SKELETON_NAME:+copy-}${LAKE_SKELETON_NAME:-local}
+    container_name: ${LAKE_SKELETON_NAME:-lake-skeleton}-staging-lister
     profiles: ["client"]
     depends_on:
       garage:
@@ -344,8 +352,8 @@ services:
   # the non-internal `lake` bridge (security c75631 on #12146).
   gmail-linker:
     logging: *default-logging
-    image: aspirant-lake-duckdb:local
-    container_name: lake-skeleton-gmail-linker
+    image: aspirant-lake-duckdb:${LAKE_SKELETON_NAME:+copy-}${LAKE_SKELETON_NAME:-local}
+    container_name: ${LAKE_SKELETON_NAME:-lake-skeleton}-gmail-linker
     profiles: ["client"]
     depends_on:
       catalog:
