@@ -159,6 +159,10 @@ ENV_FILE="$work/lake.env"
 : >"$ENV_FILE"
 chmod 600 "$ENV_FILE"
 SRC_DIR="$REPO"
+# The DSN host the lifted functions write (aspirant-deploy PR 199): this run's
+# throwaway postgres answers to that name, as a network alias on this run's
+# own network only.
+CATALOG_CONTAINER=lake-skeleton-catalog
 LANDING_BUCKET=lake-landing RAW_BUCKET=lake-raw STAGING_LAYER_BUCKET=lake-staging
 INTERMEDIATE_BUCKET=lake-intermediate CURATED_BUCKET=lake-curated
 LAYER_BUCKETS=("$RAW_BUCKET" "$STAGING_LAYER_BUCKET" "$INTERMEDIATE_BUCKET" "$CURATED_BUCKET")
