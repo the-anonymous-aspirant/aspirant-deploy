@@ -1549,12 +1549,15 @@ A verify can run its own skeleton on the same Docker daemon as the live one
 | Containers | `lake-skeleton-garage`, `-catalog`, … | `lscopy-1-garage`, `-catalog`, … |
 | Catalog DSN host | `lake-skeleton-catalog` | `lscopy-1-catalog` |
 | Client image | `aspirant-lake-duckdb:local` | `aspirant-lake-duckdb:copy-lscopy-1` |
+| Gmail holder image | `aspirant-gmail-holder:local` | `aspirant-gmail-holder:copy-lscopy-1` |
 | Promotion lock | `$XDG_RUNTIME_DIR/lake-promote.lock` | `$XDG_RUNTIME_DIR/lake-promote-lscopy-1.lock` |
 
 Unset or empty, every name is the live one, byte for byte.
 `tests/lake_skeleton_unit.sh` checks that, and that no `docker exec` or DSN in
-the script names a live container. The client image takes its own tag, so a
-copy that builds it never retags the image the live cron runs. A copy is
+the script names a live container. The client image and the Gmail holder's
+image take their own tags, so a copy that builds either (the holder's through
+`verify`'s network probe, or a plain `docker compose build`) never retags the
+image the live cron or the live holder runs (#15267). A copy is
 driven through `scripts/lake-skeleton.sh`, which passes the name to compose
 only for a copy.
 
@@ -1567,8 +1570,10 @@ Before anything else, a copy is refused (non-zero exit, nothing touched) when:
 - the verb acts on the live deploy rather than on the copy's project:
   `explorer-env sync` (writes the deploy's `.env`), `explorer-decrypt-up` and
   `lake-key-load` (the deploy's explorer-api), `move-layers` (calls the env
-  sync), `backup` (the live backup password, repositories and lock), and
-  `move` (the live lake's old root).
+  sync), `backup` (the live backup password, repositories and lock),
+  `restore-test` (the live backups), `move` (the live lake's old root), and
+  `gmail-holder-up` (the deploy's Gmail holder: its mounts are the deploy's,
+  not the copy's; #15267).
 
 `restore-rows` refuses by itself under a copy, because its writer probe sees
 the deploy's explorer-api. The rotations act through the copy's catalog and

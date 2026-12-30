@@ -28,9 +28,10 @@
 # LAKE_SKELETON_NAME (system_3 #14078) names a second copy of the skeleton, so
 # a verify can run one beside the live lake on the same Docker daemon. It sets
 # the project (and so the `<project>_lake` network), every container_name, and
-# the client image's tag (`copy-<name>`, so a copy's build never retags the live
-# cron's `aspirant-lake-duckdb:local`). Unset, every name is the one below, byte
-# for byte. Drive a copy only through
+# two image tags, each `copy-<name>` under a copy so that a copy's build never
+# retags a live image: the client image (the live cron's
+# `aspirant-lake-duckdb:local`) and the Gmail holder's (`aspirant-gmail-holder:local`).
+# Unset, every name is the one below, byte for byte. Drive a copy only through
 # scripts/lake-skeleton.sh, which refuses the verbs that reach the live deploy
 # and a copy whose root or data dir is the live one.
 name: aspirant-${LAKE_SKELETON_NAME:-lake-skeleton}
@@ -402,7 +403,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile-GmailHolder
-    image: aspirant-gmail-holder:local
+    image: aspirant-gmail-holder:${LAKE_SKELETON_NAME:+copy-}${LAKE_SKELETON_NAME:-local}
     container_name: ${LAKE_SKELETON_NAME:-lake-skeleton}-gmail-holder
     profiles: ["gmail-holder"]
     restart: unless-stopped

@@ -288,6 +288,14 @@ check "all good: the probe runs on the holder's network, unprivileged, with ever
   probe_argv | grep -q '^ARGV: run --rm --pull never --network aspirant-lake-skeleton_gmail_holder --cap-drop ALL --read-only --security-opt no-new-privileges:true --entrypoint python aspirant-gmail-holder:local -c .* 172\.20\.0\.5 172\.21\.0\.3 *$' && echo yes || echo no)"
 check "all good: the probe mounts nothing and takes no environment" "$(probe_argv | grep -qE ' (-v|--volume|--mount|--env-file|-e|--env) ' && echo no || echo yes)"
 
+# A copy's verify probes the copy's own holder image, the tag its compose build
+# gave it, never the live aspirant-gmail-holder:local (system_3 #15267).
+run_verify LAKE_SKELETON_NAME=hcopy-t FAKE_EXPLORERS="abc" FAKE_IPS="172.20.0.5" FAKE_PORTS="" FAKE_PROBE_RC=0
+check "a copy: verify exits 0" "$([ "$RC" = 0 ] && echo yes || echo no)"
+check "a copy: the probe runs the copy's image on the copy's network" "$(
+  probe_argv | grep -q '^ARGV: run --rm --pull never --network aspirant-hcopy-t_gmail_holder --cap-drop ALL --read-only --security-opt no-new-privileges:true --entrypoint python aspirant-gmail-holder:copy-hcopy-t -c ' && echo yes || echo no)"
+check "a copy: the probe never names the live image" "$(probe_argv | grep -q 'aspirant-gmail-holder:local' && echo no || echo yes)"
+
 run_verify FAKE_EXPLORERS="abc def" FAKE_IPS="172.20.0.5" FAKE_PORTS="" FAKE_PROBE_RC=0
 check "two explorer-api containers: both are inspected" "$([ "$(grep -c '^ARGV: inspect -f {{range .NetworkSettings.Networks}}' "$LOG")" = 2 ] && echo yes || echo no)"
 
@@ -372,7 +380,7 @@ fi
 # into local listeners. A listener on a third port stands for explorer-api.
 
 PROBE="$TMPDIR_TEST/probe.py"
-sed -n "/aspirant-gmail-holder:local -c '\$/,/^' \\\$ips; then\$/p" scripts/lake-skeleton.sh | sed '1d;$d' > "$PROBE"
+sed -n "/\"\\\$GMAIL_HOLDER_IMAGE\" -c '\$/,/^' \\\$ips; then\$/p" scripts/lake-skeleton.sh | sed '1d;$d' > "$PROBE"
 check "the probe's script was found" "$([ -s "$PROBE" ] && grep -q 'garage", 3900' "$PROBE" && echo yes || echo no)"
 LISTEN="$TMPDIR_TEST/listen.py"
 cat > "$LISTEN" <<'PY'

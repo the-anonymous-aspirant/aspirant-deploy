@@ -626,6 +626,7 @@ fi
 CF=docker-compose.lake-skeleton.yml
 NAME_FORMS="\${LAKE_SKELETON_NAME:+copy-} \${LAKE_SKELETON_NAME:-lake-skeleton} \${LAKE_SKELETON_NAME:-local}"
 CLIENT_IMAGE_FORM='aspirant-lake-duckdb:${LAKE_SKELETON_NAME:+copy-}${LAKE_SKELETON_NAME:-local}'
+HOLDER_IMAGE_FORM='aspirant-gmail-holder:${LAKE_SKELETON_NAME:+copy-}${LAKE_SKELETON_NAME:-local}'
 LIVE_CONTAINERS="lake-skeleton-catalog lake-skeleton-duckdb lake-skeleton-garage lake-skeleton-gmail-holder lake-skeleton-gmail-linker lake-skeleton-promoter-normal lake-skeleton-staging-lister"
 # unset_render FILE: the file as compose reads it with LAKE_SKELETON_NAME unset.
 unset_render() {
@@ -641,9 +642,9 @@ compose_name_problems() {
   [ "$uses" = "$NAME_FORMS" ] || echo "uses other than the three forms: $uses"
   other="$(grep -n 'LAKE_SKELETON_NAME' "$f" | grep -vE '^[0-9]+:[[:space:]]*#' |
     grep -vE '^[0-9]+:(name: aspirant-\$\{LAKE_SKELETON_NAME:-lake-skeleton\}$|    container_name: \$\{LAKE_SKELETON_NAME:-lake-skeleton\}-[a-z-]+$)' |
-    grep -vF "    image: $CLIENT_IMAGE_FORM" || true)"
-  [ -z "$other" ] || echo "the name is used outside name:/container_name:/the client image: $other"
-  literal="$(grep -nE '^[[:space:]]+(container_name: lake-skeleton|image: aspirant-lake-duckdb:local)' "$f" || true)"
+    grep -vF "    image: $CLIENT_IMAGE_FORM" | grep -vF "    image: $HOLDER_IMAGE_FORM" || true)"
+  [ -z "$other" ] || echo "the name is used outside name:/container_name:/the two image tags: $other"
+  literal="$(grep -nE '^[[:space:]]+(container_name: lake-skeleton|image: aspirant-lake-duckdb:local|image: aspirant-gmail-holder:local)' "$f" || true)"
   [ -z "$literal" ] || echo "a literal live name: $literal"
   subst="$(unset_render "$f")"
   [ "$(grep '^name:' <<<"$subst")" = "name: aspirant-lake-skeleton" ] ||
@@ -654,8 +655,12 @@ compose_name_problems() {
     echo "unset, the client image is not aspirant-lake-duckdb:local"
   [ "$(grep -cF "    image: $CLIENT_IMAGE_FORM" "$f")" = 4 ] ||
     echo "the client image form is not on all four client services"
+  [ "$(grep -E '^[[:space:]]+image: aspirant-gmail-holder' <<<"$subst" | awk '{print $2}' | xargs)" = "aspirant-gmail-holder:local" ] ||
+    echo "unset, the holder image is not aspirant-gmail-holder:local"
+  [ "$(grep -cF "    image: $HOLDER_IMAGE_FORM" "$f")" = 1 ] ||
+    echo "the holder image form is not on the gmail-holder service"
 }
-assert_eq "compose: the name reaches the project, seven containers and the client image tag; unset, today's names" \
+assert_eq "compose: the name reaches the project, seven containers and both image tags; unset, today's names" \
   "" "$(compose_name_problems "$CF")"
 sed '0,/container_name: \${LAKE_SKELETON_NAME:-lake-skeleton}-catalog/s//container_name: lake-skeleton-catalog/' \
   "$CF" > "$TMPDIR_TEST/nc_literal.yml"
@@ -663,7 +668,10 @@ sed 's/\${LAKE_SKELETON_NAME:-lake-skeleton}-garage/${LAKE_SKELETON_NAME:-lake}-
   "$CF" > "$TMPDIR_TEST/nc_default.yml"
 sed '0,/image: aspirant-lake-duckdb:\${LAKE_SKELETON_NAME:+copy-}\${LAKE_SKELETON_NAME:-local}/s//image: aspirant-lake-duckdb:local/' \
   "$CF" > "$TMPDIR_TEST/nc_image.yml"
-for nc in nc_literal nc_default nc_image; do
+# The holder's image back to the shared live tag (system_3 #15267).
+sed 's/image: aspirant-gmail-holder:\${LAKE_SKELETON_NAME:+copy-}\${LAKE_SKELETON_NAME:-local}/image: aspirant-gmail-holder:local/' \
+  "$CF" > "$TMPDIR_TEST/nc_holder_image.yml"
+for nc in nc_literal nc_default nc_image nc_holder_image; do
   if [ -n "$(compose_name_problems "$TMPDIR_TEST/$nc.yml")" ]; then
     PASS=$((PASS + 1)); echo "[PASS] negative control: the compose check catches $nc"
   else
@@ -796,7 +804,7 @@ for v in up seed status destroy verify "explorer-env check" rotate-explorer-ro r
   # shellcheck disable=SC2086
   assert_eq "name_check: a copy may run '$v'" 0 "$(name_check_rc lscopy-t "$CR" "" $v)"
 done
-for v in "explorer-env sync" explorer-decrypt-up lake-key-load move-layers backup restore-test move; do
+for v in "explorer-env sync" explorer-decrypt-up lake-key-load move-layers backup restore-test move gmail-holder-up; do
   # shellcheck disable=SC2086
   rc="$(name_check_rc lscopy-t "$CR" "" $v)"
   assert_eq "name_check: a copy may not run '$v'" "1:yes" \
@@ -825,7 +833,7 @@ printf 'SOME_KEY=unchanged\n' > "$SB/deploy.env"
 printf 'x\n' > "$SB/root/lake-skeleton.env"
 sandbox_sum() { (cd "$SB" && find . -print0 | sort -z | xargs -0 ls -ld --time-style=+%s.%N 2>/dev/null; find . -type f -print0 | sort -z | xargs -0 sha256sum); }
 before="$(sandbox_sum)"
-for v in "explorer-env sync" explorer-decrypt-up lake-key-load move-layers backup restore-test move; do
+for v in "explorer-env sync" explorer-decrypt-up lake-key-load move-layers backup restore-test move gmail-holder-up; do
   log="$TMPDIR_TEST/run.$RANDOM.log"; : > "$log"
   rc=0
   # shellcheck disable=SC2086
