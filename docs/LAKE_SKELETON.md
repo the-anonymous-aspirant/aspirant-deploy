@@ -814,6 +814,114 @@ and sees its probe go red. With RLS off, the same graft lands and the owner
 reads the holder's row, which shows the test can see what the policies stop.
 
 
+### The Gmail key holder (system_3 #14171)
+
+The holder (`scripts/gmail/gmail_key_holder.py`, #14170) is a long-running
+service, `gmail-holder`. It holds the lake KEK in memory between restarts, and
+once a day it runs the Gmail pull, the ingest and the link as plain processes,
+with the key on fd 3 to the two that need it. It uses the key and the role
+above. After a restart it awaits the key, and `lake-key-load` hands it over:
+the holder is in `KEY_HOLDERS`, beside `explorer-api`. Its schedule comes from
+`scripts/gmail/gmail_key_holder.json`: 03:00 UTC, `attachments: false`. With
+`attachments: true`, the pull stores attachments and the link step runs
+(#11557).
+
+**It starts only on its own verb.** It is in the `gmail-holder` profile, so a
+plain `up` never starts it. `lake-skeleton.sh gmail-holder-up` builds its image
+and starts it as the invoking user, then waits until it reports
+`awaiting_key` (or `loaded`). The verb refuses, starting nothing, when any of
+these is missing:
+- what the holder mounts: `$GMAIL_SECRETS_DIR/gmail` (default
+  `~/secrets/gmail`), `$GMAIL_SECRETS_DIR/gmail-oauth-client.json`, and
+  `$GMAIL_STAGING_DIR` (default `/data/gmail`). dockerd would otherwise create
+  a missing bind source as an empty root-owned directory;
+- a value it needs in the env file, or one still `pending`: its key pair, its
+  two DSNs, and `LAKE_KEK_FINGERPRINT`.
+
+**The image** is `Dockerfile-GmailHolder`: `python:3.12-slim` by digest, plus
+the Gmail and lake-duckdb lock files, hash-checked. It is built on the cell and
+never pushed.
+
+**The hardening,** security's condition 4 (c83518 on system_3 #12990), item
+for item in the compose service:
+- `ulimits: core: 0`, so no core files;
+- `cap_drop: [ALL]` and only `IPC_LOCK` back, for the key buffer's `mlock`;
+- `no-new-privileges`;
+- a read-only root, with two tmpfs mounts: the key socket's directory
+  (`/run/gmail-holder`, 0700, `noexec`, the holder's own mount point, which
+  it checks) and `/tmp`;
+- `mem_limit: 2g`;
+- the invoking user's uid and gid, never root;
+- no docker socket, no published port, and no key file or key variable. The
+  holder refuses to start if any `LAKE_KEK*` other than the fingerprint and
+  the version is set, or `/run/secrets/lake_kek` exists.
+
+The code is mounted read-only. The OAuth token's directory and the staging
+directory are read-write, as for `gmail.sh`.
+
+**Its network is a bridge of its own, `gmail_holder`.** garage and catalog
+join it, so the holder reaches them by name. It is never on `lake`, because
+`explorer-api` is on `lake` and `explorer_api` and has no auth of its own:
+nginx's admin login is in front of it, and with decrypt on it serves decrypted
+objects. The bridge is not `internal`, because the pull reaches Google.
+
+`verify` proves the holder has no route to explorer-api, by attempt (security
+c97148 on #14171):
+1. The rendered `gmail-holder` service is on `gmail_holder` only, with no
+   `network_mode` and no published port.
+2. Every running `explorer-api` container is found by its compose label, and
+   none publishes a port. If no container, or no IP, is found, the check
+   FAILs: a check with nothing to try is not a pass.
+3. A throwaway probe container runs the holder's image on `gmail_holder`,
+   with no capabilities, no mounts and no key. It must first reach
+   `garage:3900` and `catalog:5432`, the positive control, and then must fail
+   to reach `:8000` on every explorer-api IP. If either control fails, the
+   check FAILs and gives no explorer verdict.
+
+The probe is never an exec into the holder, which may hold the key.
+`tests/gmail_holder_service_unit.sh` checks the service's hardening and
+network from `docker compose config --no-interpolate`, with one negative
+control per rule. It also checks the network check's verdicts under a fake
+`docker`, and runs the probe's own script against local listeners.
+
+**Installing it (after the merge):**
+1. **The merge restarts garage and catalog.** Adding `gmail_holder` to their
+   networks changes their config. Within about 10 minutes of the merge, the
+   cron's `auto-pull.sh` fast-forwards the checkout. The next `promote
+   --normal-only` run's `compose run` then recreates both, because
+   `promoter-normal` depends on garage. On a disposable project, `compose run`
+   recreated a running dependency whose networks had changed, and nothing
+   asked first. That run holds the promotion lock, so no promotion is cut
+   half-way. explorer-api cannot read the lake until garage and the catalog
+   are back.
+2. `lake-skeleton.sh gmail-holder-up`. It ends with `gmail-holder:
+   awaiting_key`.
+3. `LAKE_KEK_FINGERPRINT=<fingerprint> lake-skeleton.sh lake-key-load`, and
+   type the key once. Each holder that awaits it gets it, explorer-api
+   included when it runs with decrypt on.
+4. `lake-skeleton.sh verify`. Its last section, the holder's network, must be
+   all PASS.
+
+From then on, each restart of the holder (a reboot, or a daemon restart)
+leaves it awaiting the key. At the hour with no key, it writes one line and
+runs nothing. A key loaded after the hour, on a day with no completed run,
+runs once at load. Re-sending the same key answers `loaded` and starts no
+run.
+
+**The residual the operator accepts at install** (system_3 #14186, c90666 and
+c90672):
+- the holder's Garage key can delete and overwrite any object in `lake-raw`
+  and `lake-staging`, other sources' objects included. #14186 showed this by
+  attempt on a throwaway stack. Garage grants per bucket, so the key cannot be
+  narrowed below a bucket;
+- nothing restores those objects until #12473's nightly backup runs;
+- the fix, if the operator declines, is a holder schema with its own bucket. A
+  raw bucket of the holder's own would not be enough on its own, because every
+  `main` table's data files live under `lake-staging`.
+
+The role's open routes are under "What stays open" above. The row-level
+security that keeps the role to the Gmail tables (#14215, PR 183) is merged.
+
 ### The keyed promoter's grants (system_3 #14736)
 
 The keyed promoter (system_3 #12389) is a long-running service, built by
@@ -1172,6 +1280,8 @@ Two side effects while decrypt is on, measured on the #10777 rig:
 5. Snapshots are recorded — time-travel is the skeleton's stand-in for object
    versioning (§7).
 6. Every fixture row is still self-labelling as synthetic (§11.0).
+7. The Gmail key holder has no route to explorer-api, shown by attempt with a
+   positive control; see "The Gmail key holder" above (#14171).
 
 ### What `verify-at-rest` proves (#4273)
 

@@ -122,8 +122,10 @@ else
 fi
 
 holder_svcs="$(awk '/^  [a-z-]+:$/ { svc = $1 } /LAKE_S3_GMAIL_HOLDER_|LAKE_CATALOG_GMAIL_INGEST_/ { print svc }' "$COMPOSE" | sort -u | tr '\n' ' ')"
-if [ "$holder_svcs" = "duckdb: " ]; then
-  pass "only the duckdb service (verify's) is handed the holder's credentials"
+# The holder's own service since #14171, and verify's duckdb, which probes
+# the grants as the key and the role. No other service.
+if [ "$holder_svcs" = "duckdb: gmail-holder: " ]; then
+  pass "only the gmail-holder service and the duckdb service (verify's) are handed the holder's credentials"
 else
   fail "the holder's credentials reach other services" "$holder_svcs"
 fi

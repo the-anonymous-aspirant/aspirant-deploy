@@ -245,6 +245,30 @@ class Intake(Base):
             send_raw(lst.path, OTHER_KEY.encode())
         self.assertTrue(key.same_as(OTHER_KEY.encode()))
 
+    def test_resending_the_same_key_answers_loaded_and_starts_no_run(self):
+        # Security c90662 on #14170, pinned for the service (#14171): after a
+        # restart of lake-key-load, or a second holder's prompt, the same key
+        # again answers `loaded` and does not set the run event, so it starts
+        # no second run; a different key is refused and the first stays.
+        lst, key, loaded = self.listener()
+        self.assertEqual(send_raw(lst.path, KEY.encode()), f"loaded {FP[:4]}")
+        self.assertTrue(loaded.is_set())
+        loaded.clear()
+        self.assertEqual(send_raw(lst.path, KEY.encode()), f"loaded {FP[:4]}")
+        self.assertFalse(loaded.is_set())
+        self.assertTrue(key.same_as(KEY.encode()))
+        with mock.patch.dict(os.environ, {"LAKE_KEK_FINGERPRINT": OTHER_FP}):
+            reply = send_raw(lst.path, OTHER_KEY.encode())
+        self.assertEqual(reply, "refused a different key is already loaded")
+        self.assertFalse(loaded.is_set())
+        self.assertTrue(key.same_as(KEY.encode()))
+        self.assert_no_key_in_logs()
+        # Negative control: a holder that installs the key again on a re-send
+        # sets the event, and the assertion above would see it.
+        with mock.patch.object(gkh.LockedKey, "loaded", new=property(lambda self: False)):
+            self.assertEqual(send_raw(lst.path, KEY.encode()), f"loaded {FP[:4]}")
+        self.assertTrue(loaded.is_set())
+
     def test_another_uid_is_refused(self):
         lst, key, _ = self.listener(peer_uid=lambda conn: os.getuid() + 1)
         self.assertEqual(send_raw(lst.path, KEY.encode()), "refused peer is not this container's user")

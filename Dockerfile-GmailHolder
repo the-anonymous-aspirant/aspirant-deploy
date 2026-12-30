@@ -1,0 +1,25 @@
+# Runtime for the Gmail key holder (system_3 #14171, #14104-B3; security c83518
+# condition 3 on #12990). The holder runs its fixed children as plain
+# processes, with no docker socket (c90316 on #14104): the pull and its token
+# need the Google client libraries (Dockerfile-Gmail's set), and the ingest and
+# the link need DuckDB and boto3 (Dockerfile-LakeDuckDB's set). So this image
+# installs both hash-locked sets and nothing else.
+#
+# No source is baked in: the compose service mounts ./scripts read-only, as
+# the other two images are used. The duckdb extensions come from the host
+# cache, read-only, as for `duckdb` (#5366).
+#
+# The supply chain is pinned as Dockerfile-Gmail's is, since this process
+# holds the lake KEK (system_3 #8815): the base by digest, the same base both
+# other images use, and every package, transitive ones included, by hash. The
+# packages both locks list (cffi, cryptography, pycparser, urllib3) pin the
+# same version in each, so pip sees one requirement for each. Bump either lock
+# in its own image first, then here.
+FROM python:3.12-slim@sha256:a0f57064cbdcd6285fa45f51237ab0b35ea8ebaed06a1f5973e89e19dfb86704
+COPY requirements/gmail.lock.txt /tmp/gmail.lock.txt
+COPY requirements/lake-duckdb.lock.txt /tmp/lake-duckdb.lock.txt
+RUN pip install --no-cache-dir --require-hashes \
+      -r /tmp/gmail.lock.txt -r /tmp/lake-duckdb.lock.txt \
+ && rm /tmp/gmail.lock.txt /tmp/lake-duckdb.lock.txt
+WORKDIR /work
+ENTRYPOINT ["python"]

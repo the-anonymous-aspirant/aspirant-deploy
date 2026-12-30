@@ -17,6 +17,10 @@
 # a holder can read `awaiting_key` before delivery and `loaded` after. The
 # verb runs under `script`, so its stdin is a terminal and the key is typed.
 #
+# The Gmail key holder (system_3 #14171) is the second holder. Its `state`
+# answers come from FAKE_GMAIL_SEQ the same way, and default to DOWN, so the
+# explorer-api cases see it as not running; its `accept` records its stdin.
+#
 # Usage: ./tests/lake_skeleton_key_load_unit.sh
 
 set -euo pipefail
@@ -35,11 +39,12 @@ cat > "$FAKE_BIN/docker" <<'SHIM'
 # FAKE_HEALTH_SEQ: what each /health exec prints, in turn, `|`-separated;
 #   the word DOWN makes that call fail with no output (not running).
 # FAKE_ACCEPT_RC: accept_key's exit code (default 0).
+# FAKE_GMAIL_SEQ / FAKE_GMAIL_ACCEPT_RC: the same, for gmail-holder.
 n=$(( $(cat "$DOCKER_FAKE_LOG.n" 2>/dev/null || echo 0) + 1 ))
 echo "$n" > "$DOCKER_FAKE_LOG.n"
 stdin=""
 case "$*" in
-  *" accept_key") stdin="$(cat)" ;;
+  *" accept_key"|*"/gmail_key_holder.py accept") stdin="$(cat)" ;;
 esac
 {
   echo "CALL: $n"
@@ -53,7 +58,7 @@ esac
   else
     echo "LOCK: held"
   fi
-  case "$*" in *" accept_key") echo "STDIN: $stdin" ;; esac
+  case "$*" in *" accept_key"|*"/gmail_key_holder.py accept") echo "STDIN: $stdin" ;; esac
   echo "END"
 } >> "$DOCKER_FAKE_LOG"
 case "$*" in
@@ -66,6 +71,19 @@ case "$*" in
     exit 0
     ;;
   *" accept_key") exit "${FAKE_ACCEPT_RC:-0}" ;;
+  *" exec -T gmail-holder python "*" state")
+    g=$(( $(cat "$DOCKER_FAKE_LOG.g" 2>/dev/null || echo 0) + 1 ))
+    echo "$g" > "$DOCKER_FAKE_LOG.g"
+    answer="$(printf '%s' "${FAKE_GMAIL_SEQ:-DOWN}" | cut -d'|' -f"$g")"
+    if [ "$answer" = DOWN ] || [ -z "$answer" ]; then exit 1; fi
+    printf '%s\n' "$answer"
+    exit 0
+    ;;
+  *"/gmail_key_holder.py accept")
+    rc="${FAKE_GMAIL_ACCEPT_RC:-0}"
+    [ "$rc" = 0 ] && echo "loaded ${stdin:0:4}"
+    exit "$rc"
+    ;;
 esac
 exit 0
 SHIM
@@ -93,6 +111,9 @@ check() {
 has() { grep -qF -- "$2" "$1" && echo yes || echo no; }
 calls() { grep -c '^CALL: ' "$LOG" || true; }
 accept_calls() { grep -c '^ARGV: .* accept_key$' "$LOG" || true; }
+gmail_accept_calls() { grep -c '^ARGV: .*/gmail_key_holder.py accept$' "$LOG" || true; }
+explorer_calls() { grep -c '^ARGV: .* explorer-api ' "$LOG" || true; }
+GMAIL_ARGV_TAIL='--profile gmail-holder exec -T gmail-holder python /work/scripts/gmail/gmail_key_holder.py'
 call_block() { awk -v n="$1" '$0=="CALL: "n{c=1} c{print} c&&/^END$/{exit}' "$LOG"; }
 no_key_in_output() { grep -qiF "$HEX" "$OUT" && echo no || echo yes; }
 no_key_in_argv() { grep '^ARGV: ' "$LOG" | grep -qiF "$HEX" && echo no || echo yes; }
@@ -103,7 +124,7 @@ no_key_in_env() { grep -E '^LAKE_KEK_(HEX|FILE|FILE_HOST): .' "$LOG" >/dev/null 
 run_verb() {
   local script="$1" typed="$2"
   shift 2
-  : > "$LOG"; rm -f "$LOG.n" "$LOG.h"; : > "$OUT"
+  : > "$LOG"; rm -f "$LOG.n" "$LOG.h" "$LOG.g"; : > "$OUT"
   RC=0
   {
     if [ -n "$typed" ]; then
@@ -141,7 +162,9 @@ run_verb ./scripts/lake-skeleton.sh "$HEX" LAKE_KEK_FINGERPRINT="$FPR" \
 check "awaiting: exit 0" "$([ "$RC" = 0 ] && echo yes || echo no)"
 check "awaiting: says delivered, with the fingerprint's first 4 characters" \
   "$(has "$OUT" "explorer-api: delivered, the key 630d")"
-check "awaiting: three docker calls (state, accept_key, state)" "$([ "$(calls)" = 3 ] && echo yes || echo no)"
+check "awaiting: three explorer-api calls (state, accept_key, state)" "$([ "$(explorer_calls)" = 3 ] && echo yes || echo no)"
+check "awaiting: one more call, gmail-holder's state, and nothing sent to it (not running)" \
+  "$([ "$(calls)" = 4 ] && [ "$(gmail_accept_calls)" = 0 ] && has "$OUT" "gmail-holder: does not answer (not running?); skipped" | grep -qx yes && echo yes || echo no)"
 check "awaiting: call 1 reads /health inside explorer-api" \
   "$(call_block 1 | grep -q '^ARGV: compose --profile explorer exec -T explorer-api python -c ' && echo yes || echo no)"
 check "awaiting: call 2 is accept_key inside explorer-api" \
@@ -210,6 +233,57 @@ check "not confirmed: exit 1" "$([ "$RC" = 1 ] && echo yes || echo no)"
 check "not confirmed: says what it read" "$(has "$OUT" "it reads 'awaiting_key ', expected 'loaded 630d'")"
 check "not confirmed: never says delivered" "$(grep -q 'explorer-api: delivered' "$OUT" && echo no || echo yes)"
 
+# --- the Gmail key holder (system_3 #14171) ----------------------------------------
+
+run_verb ./scripts/lake-skeleton.sh "$HEX" LAKE_KEK_FINGERPRINT="$FPR" \
+  FAKE_HEALTH_SEQ="DOWN" FAKE_GMAIL_SEQ="awaiting_key |loaded 630d"
+check "gmail awaiting: exit 0" "$([ "$RC" = 0 ] && echo yes || echo no)"
+check "gmail awaiting: says delivered" "$(has "$OUT" "gmail-holder: delivered, the key 630d")"
+check "gmail awaiting: state, accept, state, each its own program inside gmail-holder" "$(
+  [ "$(grep -c "^ARGV: compose .* $GMAIL_ARGV_TAIL state\$" "$LOG")" = 2 ] &&
+  [ "$(grep -c "^ARGV: compose .* $GMAIL_ARGV_TAIL accept\$" "$LOG")" = 1 ] && echo yes || echo no)"
+check "gmail awaiting: it goes through the lake project's compose" \
+  "$(grep -q '^ARGV: compose -p [^ ]* -f [^ ]*docker-compose.lake-skeleton.yml .* accept$' "$LOG" && echo yes || echo no)"
+check "gmail awaiting: accept receives the typed key on its stdin, once" \
+  "$(grep -qxF "STDIN: $HEX" "$LOG" && [ "$(grep -c "^STDIN: " "$LOG")" = 1 ] && echo yes || echo no)"
+check "gmail awaiting: nothing is recreated" "$(grep -q '^ARGV: compose .* up ' "$LOG" && echo no || echo yes)"
+check "gmail awaiting: the key is in no argv" "$(no_key_in_argv)"
+check "gmail awaiting: the key is in no docker environment" "$(no_key_in_env)"
+check "gmail awaiting: the key is not in the output" "$(no_key_in_output)"
+check "gmail awaiting: the summary counts one holder" "$(has "$OUT" "delivered to 1 holder(s)")"
+
+run_verb ./scripts/lake-skeleton.sh "$HEX" LAKE_KEK_FINGERPRINT="$FPR" \
+  FAKE_HEALTH_SEQ="awaiting_key |loaded 630d" FAKE_GMAIL_SEQ="awaiting_key |loaded 630d"
+check "both awaiting: one typing, both delivered" \
+  "$([ "$RC" = 0 ] && [ "$(accept_calls)" = 1 ] && [ "$(gmail_accept_calls)" = 1 ] && has "$OUT" "delivered to 2 holder(s)" | grep -qx yes && echo yes || echo no)"
+check "both awaiting: each holder's accept got the key, and only those two" \
+  "$([ "$(grep -cxF "STDIN: $HEX" "$LOG")" = 2 ] && [ "$(grep -c "^STDIN: " "$LOG")" = 2 ] && echo yes || echo no)"
+check "both awaiting: gmail-holder's accept does not run under explorer-api's lock" \
+  "$(awk '/^ARGV: .*\/gmail_key_holder\.py accept$/{f=1} f&&/^LOCK:/{print; exit}' "$LOG" | grep -qx 'LOCK: free' && echo yes || echo no)"
+
+run_verb ./scripts/lake-skeleton.sh "$HEX" LAKE_KEK_FINGERPRINT="$FPR" FAKE_GMAIL_SEQ="loaded 630d"
+check "gmail already loaded: exit 0, nothing sent" \
+  "$([ "$RC" = 0 ] && [ "$(gmail_accept_calls)" = 0 ] && has "$OUT" "gmail-holder: already loaded with the key 630d" | grep -qx yes && echo yes || echo no)"
+
+run_verb ./scripts/lake-skeleton.sh "$HEX" LAKE_KEK_FINGERPRINT="$FPR" FAKE_GMAIL_SEQ="loaded beef"
+check "gmail holds another key: exit 1, nothing sent, named" \
+  "$([ "$RC" = 1 ] && [ "$(gmail_accept_calls)" = 0 ] && has "$OUT" "gmail-holder: holds another key (beef" | grep -qx yes && echo yes || echo no)"
+
+run_verb ./scripts/lake-skeleton.sh "$HEX" LAKE_KEK_FINGERPRINT="$FPR" \
+  FAKE_GMAIL_SEQ="awaiting_key |awaiting_key " FAKE_GMAIL_ACCEPT_RC=3
+check "gmail accept cannot reach the socket: exit 1, says so with exit 3" \
+  "$([ "$RC" = 1 ] && has "$OUT" "gmail-holder: refused the key (exit 3)" | grep -qx yes && echo yes || echo no)"
+check "gmail accept fails: never says delivered" "$(grep -q 'gmail-holder: delivered' "$OUT" && echo no || echo yes)"
+
+run_verb ./scripts/lake-skeleton.sh "$HEX" LAKE_KEK_FINGERPRINT="$FPR" FAKE_GMAIL_SEQ="awaiting_key |awaiting_key "
+check "gmail not confirmed: exit 1, says what it read" \
+  "$([ "$RC" = 1 ] && has "$OUT" "gmail-holder: did not confirm the key: it reads 'awaiting_key '" | grep -qx yes && echo yes || echo no)"
+
+run_verb_locked ./scripts/lake-skeleton.sh "$HEX" LAKE_KEK_FINGERPRINT="$FPR" \
+  FAKE_HEALTH_SEQ="awaiting_key " FAKE_GMAIL_SEQ="awaiting_key |loaded 630d"
+check "explorer-api's lock held: gmail-holder still gets the key, the verb still exits 1" \
+  "$([ "$RC" = 1 ] && [ "$(accept_calls)" = 0 ] && [ "$(gmail_accept_calls)" = 1 ] && has "$OUT" "gmail-holder: delivered" | grep -qx yes && echo yes || echo no)"
+
 # --- refusals: nothing reaches docker ----------------------------------------------
 
 for var in LAKE_KEK_HEX LAKE_KEK_FILE LAKE_KEK_FILE_HOST; do
@@ -277,7 +351,7 @@ check "the verb never exports the key" "$(grep -qE 'export[^#]*_decrypt_hex|decl
 check "the verb recreates nothing" "$(grep -qE 'compose[^#]* up |--force-recreate' "$VERB" && echo no || echo yes)"
 check "the dispatcher stages no key file for this verb" \
   "$(grep -qxF '   [ "${1:-}" != "lake-key-load" ]; then' ./scripts/lake-skeleton.sh && echo yes || echo no)"
-check "explorer-api is a holder" "$(grep -qx 'KEY_HOLDERS=(explorer-api)' ./scripts/lake-skeleton.sh && echo yes || echo no)"
+check "explorer-api and gmail-holder are the holders" "$(grep -qx 'KEY_HOLDERS=(explorer-api gmail-holder)' ./scripts/lake-skeleton.sh && echo yes || echo no)"
 check "every holder has its state and deliver functions" "$(
   holders="$(sed -n 's/^KEY_HOLDERS=(\(.*\))$/\1/p' ./scripts/lake-skeleton.sh)"
   ok=yes
@@ -339,6 +413,18 @@ c="$(cut_copy key-in-argv 's/explorer-api accept_key) ||$/explorer-api accept_ke
 if cut_found "$c"; then
   run_verb "$c" "$HEX" LAKE_KEK_FINGERPRINT="$FPR" FAKE_HEALTH_SEQ="awaiting_key |loaded 630d"
   check "negative control: a key passed as an argument is caught" "$([ "$(no_key_in_argv)" = no ] && echo yes || echo no)"
+fi
+
+c="$(cut_copy gmail-key-in-argv 's/python "\$GMAIL_HOLDER_PROGRAM" accept ||$/python "$GMAIL_HOLDER_PROGRAM" accept "$_decrypt_hex" ||/')"
+if cut_found "$c"; then
+  run_verb "$c" "$HEX" LAKE_KEK_FINGERPRINT="$FPR" FAKE_GMAIL_SEQ="awaiting_key |loaded 630d"
+  check "negative control: a key passed to gmail-holder's accept as an argument is caught" "$([ "$(no_key_in_argv)" = no ] && echo yes || echo no)"
+fi
+
+c="$(cut_copy gmail-not-a-holder 's/^KEY_HOLDERS=(explorer-api gmail-holder)$/KEY_HOLDERS=(explorer-api)/')"
+if cut_found "$c"; then
+  run_verb "$c" "$HEX" LAKE_KEK_FINGERPRINT="$FPR" FAKE_GMAIL_SEQ="awaiting_key |loaded 630d"
+  check "negative control: without the KEY_HOLDERS entry, gmail-holder gets nothing" "$([ "$(gmail_accept_calls)" = 0 ] && echo yes || echo no)"
 fi
 
 c="$(cut_copy no-set-x-off 's/^  set +x$/  :/')"
