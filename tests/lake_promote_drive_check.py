@@ -856,6 +856,77 @@ check("control: a take that reads no EXECUTE as no record promotes the upload pa
 clear_landing()
 
 # ===========================================================================
+print("an upload claiming a catalogued digest with other bytes is read, never filed (security R1, c99803):")
+
+
+def stage_claiming(upload_id, claimed, *, sensitivity, cat):
+    """Bytes of their own under a manifest that claims another file's digest."""
+    data = f"SYNTHETIC other bytes {upload_id}\n".encode()
+    s3.put_object(Bucket=LANDING, Key=P._object_key(upload_id), Body=data)
+    s3.put_object(Bucket=LANDING, Key=P._manifest_key(upload_id), Body=json.dumps({
+        "claimed_sha256": claimed, "bucket": cat, "sensitivity": sensitivity,
+        "source_filename": "invented-claim.txt", "mime": "text/plain", "size_bytes": len(data),
+        "upload_time": "2026-12-26T00:00:00Z",
+    }).encode())
+
+
+def keyed_run():
+    drv = drive_records.DriveRecords.connect(PROMOTER_DSN)
+    try:
+        return P.promote_keyed(s3=pro_s3, landing_bucket=LANDING, bucket=RAW,
+                               store=lake_ingest.DuckDBCatalogStore(pro_con), kek=kek,
+                               expected_fingerprint=P.fingerprint(kek), catalog_lock=contextlib.nullcontext(),
+                               drive=drv, now=NOW, spool_dir="/tmp")
+    finally:
+        drv.close()
+
+
+def manual_run():
+    drv = drive_records.DriveRecords.connect(OWNER_DSN)
+    try:
+        return P.promote(s3=s3, landing_bucket=LANDING, bucket=RAW, store=store, now=NOW, drive=drv,
+                         kek=kek, spool_dir="/tmp")
+    finally:
+        drv.close()
+
+
+def claim_refused(summary, item, upload_id, claimed):
+    r = row(item)
+    return (r["bucket_kind"] == "landing" and r["sha256"] is None and staged(upload_id) == 2
+            and reason(summary, upload_id) == "ValueError" and n_assets(claimed) == 1)
+
+
+clear_landing()
+CLAIMED = d_k  # catalogued above by the keyed run, and filed in its folder
+for mode, runner, sens, cat in (("keyed (high_only)", keyed_run, "high", "medical"),
+                                ("manual verb", manual_run, "normal", "docs")):
+    uid = f"up-claim-{mode.split()[0]}"
+    stage_claiming(uid, CLAIMED, sensitivity=sens, cat=cat)
+    item = waiting_row(uid, f"claim-{mode.split()[0]}.txt", taxes, "operator", y2026)
+    summary = runner()
+    check(f"{mode}: not filed, still in Landing, still staged, counted failed",
+          claim_refused(summary, item, uid, CLAIMED), f"{summary['failed']} {row(item)} staged={staged(uid)}")
+    OWNER.execute("DELETE FROM drive.items WHERE id = %s", (item,))
+    clear_landing()
+
+# control: with the duplicate path's read removed (every claim taken as read),
+# the keyed run files the row under the claimed digest and deletes the bytes.
+uid = "up-claim-ctl"
+stage_claiming(uid, CLAIMED, sensitivity="high", cat="medical")
+item = waiting_row(uid, "claim-ctl.txt", taxes, "operator", y2026)
+_real_verify = P.verify_staged_object
+P.verify_staged_object = lambda s3_, bucket_, upload_id, claimed: (True, 0)
+try:
+    summary = keyed_run()
+finally:
+    P.verify_staged_object = _real_verify
+check("control: with the read removed, the keyed run files it under the claimed digest and deletes the bytes",
+      row(item)["bucket_kind"] == "operator" and row(item)["sha256"] == CLAIMED and staged(uid) == 0,
+      f"{summary['failed']} {row(item)} staged={staged(uid)}")
+OWNER.execute("DELETE FROM drive.items WHERE id = %s", (item,))
+clear_landing()
+
+# ===========================================================================
 print("a dry run says it checked no destination:")
 stage("up-dry")
 out = io.StringIO()

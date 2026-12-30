@@ -641,11 +641,15 @@ def _promote_body(
             # crashed between the row and the delete (property 2). The next
             # run's job is to finish that delete, not re-promote.
             #
-            # Unattended, the normal-only mode reads the bytes first (security
-            # c80736 on #12233, recommended): a `normal` upload whose manifest
-            # merely claims a catalogued hash must not vanish with nobody
-            # watching. It stays staged and is counted as failed.
-            if normal_only:
+            # Every mode that writes reads the bytes first, and so does the
+            # normal-only dry run (security c80736 on #12233): the manifest is
+            # untrusted, so an upload that merely claims a catalogued hash must
+            # not vanish, and must not be filed in the drive under a digest
+            # nobody read (security R1 on PR 202, c99803; c97280's "the commit
+            # only after the copy has confirmed it"). It stays staged, its row
+            # stays waiting, and it is counted as failed. A plain dry run
+            # neither files nor deletes, so it reads nothing here.
+            if normal_only or not dry_run:
                 try:
                     matched, _size = verify_staged_object(s3, landing_bucket, upload_id, claimed_sha256)
                     if not matched:
