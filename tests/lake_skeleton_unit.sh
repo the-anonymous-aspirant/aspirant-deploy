@@ -796,7 +796,7 @@ for v in up seed status destroy verify "explorer-env check" rotate-explorer-ro r
   # shellcheck disable=SC2086
   assert_eq "name_check: a copy may run '$v'" 0 "$(name_check_rc lscopy-t "$CR" "" $v)"
 done
-for v in "explorer-env sync" explorer-decrypt-up lake-key-load move-layers backup move; do
+for v in "explorer-env sync" explorer-decrypt-up lake-key-load move-layers backup restore-test move; do
   # shellcheck disable=SC2086
   rc="$(name_check_rc lscopy-t "$CR" "" $v)"
   assert_eq "name_check: a copy may not run '$v'" "1:yes" \
@@ -825,7 +825,7 @@ printf 'SOME_KEY=unchanged\n' > "$SB/deploy.env"
 printf 'x\n' > "$SB/root/lake-skeleton.env"
 sandbox_sum() { (cd "$SB" && find . -print0 | sort -z | xargs -0 ls -ld --time-style=+%s.%N 2>/dev/null; find . -type f -print0 | sort -z | xargs -0 sha256sum); }
 before="$(sandbox_sum)"
-for v in "explorer-env sync" explorer-decrypt-up lake-key-load move-layers backup move; do
+for v in "explorer-env sync" explorer-decrypt-up lake-key-load move-layers backup restore-test move; do
   log="$TMPDIR_TEST/run.$RANDOM.log"; : > "$log"
   rc=0
   # shellcheck disable=SC2086
