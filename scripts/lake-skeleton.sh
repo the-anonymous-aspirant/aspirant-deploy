@@ -3570,7 +3570,7 @@ case "${1:-}" in
     ;;
 
   *)
-    sed -n '3,49p' "${BASH_SOURCE[0]}"
+    sed -n '3,53p' "${BASH_SOURCE[0]}"
     exit 1
     ;;
 esac
