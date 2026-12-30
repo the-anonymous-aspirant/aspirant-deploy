@@ -403,7 +403,7 @@ services:
       context: .
       dockerfile: Dockerfile-GmailHolder
     image: aspirant-gmail-holder:local
-    container_name: lake-skeleton-gmail-holder
+    container_name: ${LAKE_SKELETON_NAME:-lake-skeleton}-gmail-holder
     profiles: ["gmail-holder"]
     restart: unless-stopped
     depends_on:

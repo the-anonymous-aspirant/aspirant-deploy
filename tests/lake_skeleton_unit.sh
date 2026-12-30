@@ -626,7 +626,7 @@ fi
 CF=docker-compose.lake-skeleton.yml
 NAME_FORMS="\${LAKE_SKELETON_NAME:+copy-} \${LAKE_SKELETON_NAME:-lake-skeleton} \${LAKE_SKELETON_NAME:-local}"
 CLIENT_IMAGE_FORM='aspirant-lake-duckdb:${LAKE_SKELETON_NAME:+copy-}${LAKE_SKELETON_NAME:-local}'
-LIVE_CONTAINERS="lake-skeleton-catalog lake-skeleton-duckdb lake-skeleton-garage lake-skeleton-gmail-linker lake-skeleton-promoter-normal lake-skeleton-staging-lister"
+LIVE_CONTAINERS="lake-skeleton-catalog lake-skeleton-duckdb lake-skeleton-garage lake-skeleton-gmail-holder lake-skeleton-gmail-linker lake-skeleton-promoter-normal lake-skeleton-staging-lister"
 # unset_render FILE: the file as compose reads it with LAKE_SKELETON_NAME unset.
 unset_render() {
   sed -e 's/\${LAKE_SKELETON_NAME:-lake-skeleton}/lake-skeleton/g' \
@@ -649,13 +649,13 @@ compose_name_problems() {
   [ "$(grep '^name:' <<<"$subst")" = "name: aspirant-lake-skeleton" ] ||
     echo "unset, the project is not aspirant-lake-skeleton"
   [ "$(grep -E '^[[:space:]]+container_name:' <<<"$subst" | awk '{print $2}' | sort | xargs)" = "$LIVE_CONTAINERS" ] ||
-    echo "unset, the container names are not today's six"
+    echo "unset, the container names are not today's seven"
   [ "$(grep -E '^[[:space:]]+image: aspirant-lake-duckdb' <<<"$subst" | awk '{print $2}' | sort -u | xargs)" = "aspirant-lake-duckdb:local" ] ||
     echo "unset, the client image is not aspirant-lake-duckdb:local"
   [ "$(grep -cF "    image: $CLIENT_IMAGE_FORM" "$f")" = 4 ] ||
     echo "the client image form is not on all four client services"
 }
-assert_eq "compose: the name reaches the project, six containers and the client image tag; unset, today's names" \
+assert_eq "compose: the name reaches the project, seven containers and the client image tag; unset, today's names" \
   "" "$(compose_name_problems "$CF")"
 sed '0,/container_name: \${LAKE_SKELETON_NAME:-lake-skeleton}-catalog/s//container_name: lake-skeleton-catalog/' \
   "$CF" > "$TMPDIR_TEST/nc_literal.yml"
