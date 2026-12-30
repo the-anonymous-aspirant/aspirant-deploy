@@ -52,7 +52,9 @@ Usage
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -74,11 +76,13 @@ from envelope_store import encrypt_for_storage_stream  # noqa: E402
 from kek_loader import (  # noqa: E402
     ENV_KEK_FINGERPRINT,
     ENV_KEK_HEX,
+    fingerprint,
     load_kek_from_env,
     load_kek_from_file,
 )
 
 import catalog  # noqa: E402
+import catalog_lock  # noqa: E402
 import layout  # noqa: E402
 
 # lake_ingest.py owns the DuckDB catalog-store wrapper (ensure_tables' schema-
@@ -411,6 +415,57 @@ def promote(
     run_id: str | None = None,
     dry_run: bool = False,
     normal_only: bool = False,
+    high_only: bool = False,
+    catalog_lock=None,
+    ensure_tables: bool = True,
+) -> dict[str, Any]:
+    """Promote staged uploads under the catalog lock, and write the run to the ledger.
+
+    ``catalog_lock`` is the one lock every promotion takes (system_3 #14737,
+    `scripts/lake/catalog_lock.py`): a context manager held around the whole
+    run, from the catalog's first read to its last write, so a keyed run, a
+    normal-only run and a stop-window verb never overlap. `_run` passes one
+    for every run that can commit; a dry run commits nothing and takes none.
+    `None` is for the tests and the synthetic skeleton.
+
+    ``high_only`` is the keyed promoter's mode (`promote_keyed`). It is the
+    mirror of ``normal_only``: every upload that does not resolve ``high`` is
+    counted in ``left_for_normal_run`` and stepped over before any GET of its
+    object, so it stays staged for the normal-only cron. The promoter's key
+    can write raw but not read it back (#14736), and the ``normal`` path reads
+    its copy back, so letting one through would leave an orphan in raw on
+    every run (security c95659 condition 1).
+
+    ``ensure_tables`` False skips `store.ensure_tables()`; the keyed path has
+    already run `store.check_tables()`, because its role may not create.
+    """
+    if normal_only and high_only:
+        raise ValueError("normal_only and high_only are opposite modes; pass at most one")
+    lock = catalog_lock if catalog_lock is not None else contextlib.nullcontext()
+    with lock:
+        return _promote_body(
+            s3=s3, landing_bucket=landing_bucket, bucket=bucket, store=store, kek=kek,
+            kek_version=kek_version, spool_dir=spool_dir, now=now, run_id=run_id,
+            dry_run=dry_run, normal_only=normal_only, high_only=high_only,
+            ensure_tables=ensure_tables,
+        )
+
+
+def _promote_body(
+    *,
+    s3,
+    landing_bucket: str,
+    bucket: str,
+    store,
+    kek: bytes | None,
+    kek_version: int,
+    spool_dir: str,
+    now: datetime | None,
+    run_id: str | None,
+    dry_run: bool,
+    normal_only: bool,
+    high_only: bool,
+    ensure_tables: bool,
 ) -> dict[str, Any]:
     """Promote every staged upload, and write the run to the ledger.
 
@@ -438,7 +493,8 @@ def promote(
     promoted_at = now.strftime("%Y-%m-%d %H:%M:%S")
     started = time.monotonic()
 
-    store.ensure_tables()
+    if ensure_tables:
+        store.ensure_tables()
     known = store.known_sha256()
 
     summary: dict[str, Any] = {
@@ -451,8 +507,10 @@ def promote(
         "failed": [],
         "bytes_promoted": 0,
         "waiting_for_key": 0,
+        "left_for_normal_run": 0,
         "dry_run": dry_run,
         "normal_only": normal_only,
+        "high_only": high_only,
         "ledger_row": False,
     }
 
@@ -461,7 +519,10 @@ def promote(
         summary["failure_reason"] = reason
         summary["duration_seconds"] = round(time.monotonic() - started, 3)
         changed = summary["written_normal"] or summary["written_high"] or summary["skipped"]
-        if not dry_run and (changed or not normal_only):
+        # Both unattended modes (the 5-minute cron and the keyed promoter's
+        # loop) write a row only when they changed the lake.
+        unattended = normal_only or high_only
+        if not dry_run and (changed or not unattended):
             summary["ledger_row"] = True
             store.add_run(
                 catalog.run_row(
@@ -523,6 +584,13 @@ def promote(
             # Ahead of the duplicate clean-up below as well: this mode leaves
             # a `high` upload exactly as it found it, objects and manifest.
             summary["waiting_for_key"] += 1
+            continue
+
+        if high_only and not is_high:
+            # The mirror, for the keyed promoter (security c95659 condition 1):
+            # ahead of the duplicate clean-up and of every object GET, so a
+            # `normal` upload is left exactly as found, for the normal-only cron.
+            summary["left_for_normal_run"] += 1
             continue
 
         if claimed_sha256 in known:
@@ -627,6 +695,70 @@ def promote(
             catalog.partial_reason(len(summary["failed"]), summary["uploads_seen"], "upload", "promoted"),
         )
     return finish(catalog.RUN_STATUS_SUCCESS)
+
+
+class KekFingerprintError(RuntimeError):
+    """The key handed to `promote_keyed` is not the one the ceremony fingerprint names."""
+
+
+def promote_keyed(
+    *,
+    s3,
+    landing_bucket: str,
+    bucket: str,
+    store,
+    kek: bytes | bytearray,
+    expected_fingerprint: str,
+    catalog_lock,
+    kek_version: int = DEFAULT_KEK_VERSION,
+    spool_dir: str = "/scratch-spool",
+    now: datetime | None = None,
+    run_id: str | None = None,
+) -> dict[str, Any]:
+    """The keyed promoter's one entry (system_3 #14737; #12389 item 4).
+
+    ``expected_fingerprint`` and ``catalog_lock`` have no default, so the
+    service cannot reach the optional-fingerprint path `_run` keeps for the
+    tests and the synthetic skeleton, nor a run without the lock. The key is
+    checked against the fingerprint before any S3 or catalog call. The run
+    promotes ``high`` uploads only (``high_only``), and checks the catalog's
+    tables rather than creating them, because the ``lake_promoter`` role has
+    no DDL (#14736; `layout.py ensure-tables` makes them at `up`).
+    """
+    if not expected_fingerprint:
+        raise KekFingerprintError("no ceremony fingerprint was given; the keyed run refuses")
+    if kek is None or len(kek) != 32:
+        raise KekFingerprintError("the keyed run needs the 32-byte key")
+    got = fingerprint(bytes(kek)).lower()
+    if not hmac.compare_digest(got, expected_fingerprint.strip().lower()):
+        raise KekFingerprintError("the key's fingerprint does not match the ceremony fingerprint")
+    store.check_tables()
+    return promote(
+        s3=s3, landing_bucket=landing_bucket, bucket=bucket, store=store, kek=bytes(kek),
+        kek_version=kek_version, spool_dir=spool_dir, now=now, run_id=run_id,
+        high_only=True, catalog_lock=catalog_lock, ensure_tables=False,
+    )
+
+
+def count_high_waiting(s3, landing_bucket: str) -> tuple[int, list[str]]:
+    """How many staged uploads resolve ``high``, and the ids whose manifest failed.
+
+    Landing reads only (the listing and each manifest), never an object GET:
+    the keyed promoter writes this count to `lake_promoter_state` whether or
+    not it holds the key, so the operator's line can say uploads wait. A
+    manifest that cannot be read is not counted, and its id is returned so the
+    caller can log it by id alone.
+    """
+    waiting, unreadable = 0, []
+    for upload_id in list_staged_uploads(s3, landing_bucket):
+        try:
+            manifest = read_manifest(s3, landing_bucket, upload_id)
+        except ManifestError:
+            unreadable.append(upload_id)
+            continue
+        if resolve_upload_sensitivity(manifest)[0] == catalog.SENSITIVITY_HIGH:
+            waiting += 1
+    return waiting, unreadable
 
 
 # --------------------------------------------------------------------------
@@ -771,12 +903,24 @@ def _run(args: argparse.Namespace) -> int:
             normal_only=args.normal_only, now=now,
         )
     else:
-        con = _connect_lake(buckets["staging"], endpoint, region, os.environ["LAKE_CATALOG_DSN"])
-        summary = promote(
-            s3=s3, landing_bucket=landing_bucket, bucket=bucket,
-            store=DuckDBCatalogStore(con), kek=kek, kek_version=kek_version, spool_dir=spool_dir,
-            normal_only=args.normal_only, now=now,
-        )
+        dsn = os.environ["LAKE_CATALOG_DSN"]
+        # The one catalog lock (#14737). The 5-minute cron tries once and
+        # skips a busy fire, as its host flock does (`flock -n`); the keyed
+        # verb waits up to 10 minutes, as its flock does (`flock -w 600`).
+        lock = catalog_lock.CatalogLock(dsn, wait_s=0 if args.normal_only else 600)
+        con = _connect_lake(buckets["staging"], endpoint, region, dsn)
+        try:
+            summary = promote(
+                s3=s3, landing_bucket=landing_bucket, bucket=bucket,
+                store=DuckDBCatalogStore(con), kek=kek, kek_version=kek_version,
+                spool_dir=spool_dir, normal_only=args.normal_only, now=now, catalog_lock=lock,
+            )
+        except catalog_lock.LockBusy:
+            if not args.normal_only:
+                raise
+            print(f"{now.strftime('%Y-%m-%dT%H:%M:%SZ')} promote --normal-only: skipped;"
+                  " another promotion holds the catalog lock")
+            return 0
 
     if args.normal_only:
         _report_normal_only(summary, now)
@@ -794,3 +938,6 @@ if __name__ == "__main__":
     except CatalogSchemaError as exc:
         print(f"REFUSED: {exc}", file=sys.stderr)
         raise SystemExit(4)
+    except catalog_lock.LockBusy as exc:
+        print(f"REFUSED: {exc}. Run this verb again when it ends.", file=sys.stderr)
+        raise SystemExit(5)
