@@ -98,6 +98,13 @@ else
   PROMOTE_LOCK_NAME="lake-promote-$SKELETON_NAME.lock"
 fi
 PROJECT="aspirant-$SKELETON_NAME"
+# The Gmail key holder's image, as compose tags it: a copy's is
+# `copy-<name>`, so a copy's build never re-tags the live holder's image.
+if [ "$NAME_IS_DEFAULT" = 1 ]; then
+  GMAIL_HOLDER_IMAGE="aspirant-gmail-holder:local"
+else
+  GMAIL_HOLDER_IMAGE="aspirant-gmail-holder:copy-$SKELETON_NAME"
+fi
 GARAGE_CONTAINER="$SKELETON_NAME-garage"
 CATALOG_CONTAINER="$SKELETON_NAME-catalog"
 # The live deploy's paths, which a copy may neither use nor contain.
@@ -2166,6 +2173,8 @@ path_within() {
 #       move-layers          calls explorer_env_sync
 #       backup               the live backup password, repositories and lock
 #       move                 its default source is the live lake's old root
+#       gmail-holder-up      the deploy's Gmail holder: its mounts are the
+#                            deploy's, not the copy's (system_3 #15267)
 #     The rotations act through the catalog container and $ENV_FILE, so they
 #     follow the name. restore-rows refuses by itself under a copy, because
 #     lake_writers_running sees the deploy's explorer-api.
@@ -2193,7 +2202,7 @@ name_check() {
     return 1
   fi
   case "$verb $sub" in
-    "explorer-env sync"|"explorer-decrypt-up "*|"lake-key-load "*|"move-layers "*|"backup "*|"restore-test "*|"move "*)
+    "explorer-env sync"|"explorer-decrypt-up "*|"lake-key-load "*|"move-layers "*|"backup "*|"restore-test "*|"move "*|"gmail-holder-up "*)
       echo "refusing: '$verb${sub:+ $sub}' acts on the live deploy, not on" \
            "$PROJECT; a copy (LAKE_SKELETON_NAME=$SKELETON_NAME) may not run it" >&2
       return 1
@@ -2469,7 +2478,7 @@ else:
   # shellcheck disable=SC2086  # one argument per IP
   if docker run --rm --pull never --network "$net" --cap-drop ALL --read-only \
       --security-opt no-new-privileges:true --entrypoint python \
-      aspirant-gmail-holder:local -c '
+      "$GMAIL_HOLDER_IMAGE" -c '
 import socket, sys
 def reach(host, port):
     try:
