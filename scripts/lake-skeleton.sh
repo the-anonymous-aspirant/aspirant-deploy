@@ -28,9 +28,9 @@
 #                              type its key at the terminal (#10777, #12965)
 #   lake-key-load              after a restart, type the KEK once and hand it
 #                              to every holder awaiting it (#14103)
-#   lake-skeleton.sh gmail-holder-up
+#   LAKE_KEK_FINGERPRINT=<fp> lake-skeleton.sh gmail-holder-up
 #                              build and start the Gmail key holder, which then
-#                              awaits the key (system_3 #14171)
+#                              awaits the key (system_3 #14171, #15332)
 #   lake-skeleton.sh status    show containers, published ports, and disk use
 #   lake-skeleton.sh down      stop the stack, keep the scratch data
 #   lake-skeleton.sh destroy   stop the stack and delete every byte it owns,
@@ -2275,6 +2275,23 @@ fi
 
 _decrypt_unset() { _decrypt_hex=""; unset _decrypt_hex; }
 
+# fingerprint_preflight <verb>: the ceremony fingerprint, from this shell
+# only, never the env file: a value there would reach every service that reads
+# LAKE_KEK_FINGERPRINT, the client's seed included (system_3 #15332). Sets and
+# exports fpr, lower-cased, or refuses.
+fingerprint_preflight() {
+  local verb="$1"
+  fpr="${LAKE_KEK_FINGERPRINT:-}"
+  fpr="${fpr,,}"
+  if ! [[ "$fpr" =~ ^[0-9a-f]{16}$ ]]; then
+    echo "refusing: LAKE_KEK_FINGERPRINT is not set to the ceremony fingerprint" \
+         "(sha256(KEK)[:16], 16 hex characters). Run:" \
+         "LAKE_KEK_FINGERPRINT=<fingerprint> $0 $verb" >&2
+    exit 1
+  fi
+  export LAKE_KEK_FINGERPRINT="$fpr"
+}
+
 # key_preflight <verb>: what is refused before the key is asked for. Sets fpr
 # to the ceremony fingerprint, lower-cased.
 key_preflight() {
@@ -2287,14 +2304,7 @@ key_preflight() {
       exit 1
     fi
   done
-  fpr="${LAKE_KEK_FINGERPRINT:-}"
-  fpr="${fpr,,}"
-  if ! [[ "$fpr" =~ ^[0-9a-f]{16}$ ]]; then
-    echo "refusing: LAKE_KEK_FINGERPRINT is not set to the ceremony fingerprint" \
-         "(sha256(KEK)[:16], 16 hex characters)" >&2
-    exit 1
-  fi
-  export LAKE_KEK_FINGERPRINT="$fpr"
+  fingerprint_preflight "$verb"
   for tool in xxd sha256sum flock; do
     if ! command -v "$tool" >/dev/null 2>&1; then
       echo "refusing: $tool is not installed; it checks the key against the" \
@@ -3274,6 +3284,12 @@ case "${1:-}" in
     # the key: run lake-key-load. Refuses first, changing nothing, when what
     # the holder mounts or needs is missing: a missing bind source would be
     # created by dockerd as an empty root-owned directory.
+    #
+    # The fingerprint comes from this shell, as for explorer-decrypt-up and
+    # lake-key-load (system_3 #15332). compose interpolates it into the
+    # holder's container config; restart: unless-stopped keeps it there, and
+    # only this verb recreates the holder.
+    fingerprint_preflight gmail-holder-up
     secrets="${GMAIL_SECRETS_DIR:-$HOME/secrets}"
     staging="${GMAIL_STAGING_DIR:-/data/gmail}"
     for path in "$secrets/gmail" "$staging"; do
@@ -3288,7 +3304,7 @@ case "${1:-}" in
       exit 1
     fi
     for var in LAKE_S3_GMAIL_HOLDER_ACCESS_KEY LAKE_S3_GMAIL_HOLDER_SECRET_KEY \
-               LAKE_CATALOG_GMAIL_INGEST_DSN LAKE_CATALOG_GMAIL_LINKER_DSN LAKE_KEK_FINGERPRINT; do
+               LAKE_CATALOG_GMAIL_INGEST_DSN LAKE_CATALOG_GMAIL_LINKER_DSN; do
       value="$(env_get "$ENV_FILE" "$var")"
       if [ -z "$value" ] || [ "$value" = "pending" ]; then
         echo "refusing: $var is not set in $ENV_FILE (run '$0 up' first). Nothing was started." >&2
@@ -3311,7 +3327,7 @@ case "${1:-}" in
       fi
       sleep 2
     done
-    echo "gmail-holder: ${state}. Load the key with: $0 lake-key-load"
+    echo "gmail-holder: ${state}. Load the key with: LAKE_KEK_FINGERPRINT=<fingerprint> $0 lake-key-load"
     ;;
 
   verify-at-rest)

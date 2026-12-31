@@ -252,6 +252,8 @@ case "\$*" in
   compose*" config --no-interpolate "*) exec "$REAL_DOCKER" "\$@" ;;
   compose*" run --rm duckdb "*) exit 0 ;;
   compose*"build -q gmail-holder") exit "\${FAKE_BUILD_RC:-0}" ;;
+  compose*" up -d gmail-holder") echo "UP-FPR: \${LAKE_KEK_FINGERPRINT:-<unset>}" >> "$LOG" ;;
+  compose*" exec -T gmail-holder python "*) printf '%s\n' "\${FAKE_HOLDER_STATE:-}" ;;
   "ps -q --filter label=com.docker.compose.service=explorer-api") printf '%s' "\${FAKE_EXPLORERS:-}" | tr ' ' '\n' ;;
   "inspect -f {{range .NetworkSettings.Networks}}"*) printf '%s\n' "\${FAKE_IPS:-}" ;;
   "inspect -f {{range \\\$p, \\\$b := .NetworkSettings.Ports}}"*) printf '%s\n' "\${FAKE_PORTS:-}" ;;
@@ -324,19 +326,29 @@ else
 fi
 
 # --- gmail-holder-up: refuses before docker when a mount or a value is missing ---------
+#
+# The fingerprint comes from the verb's shell, never the env file (system_3
+# #15332): the cell's env file has no LAKE_KEK_FINGERPRINT line, and full_env
+# writes none either.
 
 SEC="$TMPDIR_TEST/secrets"; STG="$TMPDIR_TEST/staging"
 mkdir -p "$SEC/gmail" "$STG"; echo '{}' > "$SEC/gmail-oauth-client.json"
 full_env() {
   printf '%s\n' LAKE_S3_GMAIL_HOLDER_ACCESS_KEY=GKsynthetic LAKE_S3_GMAIL_HOLDER_SECRET_KEY=synthetic \
     LAKE_CATALOG_GMAIL_INGEST_DSN=postgresql://synthetic@catalog/x \
-    LAKE_CATALOG_GMAIL_LINKER_DSN=postgresql://synthetic@catalog/y LAKE_KEK_FINGERPRINT=630dcd2966c43366 \
+    LAKE_CATALOG_GMAIL_LINKER_DSN=postgresql://synthetic@catalog/y \
     > "$ROOT_DIR/lake-skeleton.env"
 }
+FPR=630dcd2966c43366
+# run_up [VAR=value ...]: the shell fingerprint is $UP_FPR (default $FPR);
+# UP_FPR= runs with none. UP_SCRIPT picks the script (default the real one).
 run_up() {
   : > "$LOG"; RC=0
-  env PATH="$FAKE_BIN:$PATH" LAKE_SKELETON_ROOT="$ROOT_DIR" GMAIL_SECRETS_DIR="$SEC" GMAIL_STAGING_DIR="$STG" "$@" \
-    bash ./scripts/lake-skeleton.sh gmail-holder-up > "$OUT" 2>&1 || RC=$?
+  local fpr_arg=()
+  [ -z "${UP_FPR-$FPR}" ] || fpr_arg=(LAKE_KEK_FINGERPRINT="${UP_FPR-$FPR}")
+  env -u LAKE_KEK_FINGERPRINT -u LAKE_KEK_HEX PATH="$FAKE_BIN:$PATH" LAKE_SKELETON_ROOT="$ROOT_DIR" \
+    GMAIL_SECRETS_DIR="$SEC" GMAIL_STAGING_DIR="$STG" "${fpr_arg[@]}" "$@" \
+    timeout 20 bash "${UP_SCRIPT:-./scripts/lake-skeleton.sh}" gmail-holder-up > "$OUT" 2>&1 || RC=$?
 }
 no_docker_but_config() { grep '^ARGV: ' "$LOG" | grep -qv ' config ' && echo no || echo yes; }
 
@@ -358,6 +370,49 @@ check "gmail-holder-up, a pending holder key: refuses by name, starts nothing" \
   "$([ "$RC" = 1 ] && has "LAKE_S3_GMAIL_HOLDER_SECRET_KEY is not set" | grep -qx yes && [ "$(no_docker_but_config)" = yes ] && echo yes || echo no)"
 check "gmail-holder-up's refusal does not print the env's values" "$(grep -qE 'synthetic|630dcd' "$OUT" && echo no || echo yes)"
 full_env
+
+# The fingerprint (#15332): from the shell, refused when absent or malformed,
+# and handed to compose for the holder's container config.
+UP_FPR= run_up
+check "gmail-holder-up, no fingerprint in the shell: refuses, names the shell form, starts nothing" \
+  "$([ "$RC" = 1 ] && has "LAKE_KEK_FINGERPRINT=<fingerprint> ./scripts/lake-skeleton.sh gmail-holder-up" | grep -qx yes && [ "$(no_docker_but_config)" = yes ] && echo yes || echo no)"
+check "gmail-holder-up, no fingerprint: the refusal does not send you to up" \
+  "$(grep -qE "run '[^']*' up first|lake-skeleton.sh up" "$OUT" && echo no || echo yes)"
+UP_FPR=630dcd29 run_up
+check "gmail-holder-up, a malformed fingerprint: refuses, starts nothing" \
+  "$([ "$RC" = 1 ] && has "16 hex characters" | grep -qx yes && [ "$(no_docker_but_config)" = yes ] && echo yes || echo no)"
+UP_FPR=630DCD2966C43366 run_up FAKE_HOLDER_STATE="awaiting_key 0"
+check "gmail-holder-up, an env file with no fingerprint line and the fingerprint in the shell: starts the holder" \
+  "$([ "$RC" = 0 ] && grep -q '^ARGV: compose .* up -d gmail-holder$' "$LOG" && has "gmail-holder: awaiting_key" | grep -qx yes && echo yes || echo no)"
+check "gmail-holder-up hands compose the shell's fingerprint, lower-cased" \
+  "$(grep -qx "UP-FPR: $FPR" "$LOG" && echo yes || echo no)"
+check "gmail-holder-up's closing line gives lake-key-load's fingerprint form" \
+  "$(has "Load the key with: LAKE_KEK_FINGERPRINT=<fingerprint> ./scripts/lake-skeleton.sh lake-key-load")"
+check "the env file was not written: still no fingerprint line" \
+  "$(grep -q '^LAKE_KEK_FINGERPRINT' "$ROOT_DIR/lake-skeleton.env" && echo no || echo yes)"
+c="$(cut scripts/lake-skeleton.sh env-file-fingerprint '               LAKE_CATALOG_GMAIL_INGEST_DSN LAKE_CATALOG_GMAIL_LINKER_DSN; do
+=>
+               LAKE_CATALOG_GMAIL_INGEST_DSN LAKE_CATALOG_GMAIL_LINKER_DSN LAKE_KEK_FINGERPRINT; do')"
+if [ -n "$c" ]; then
+  COPIES+=("$c")
+  # As before #15332: the fingerprint required in the env file. The cell's env file refuses.
+  UP_SCRIPT="$c" run_up FAKE_HOLDER_STATE="awaiting_key 0"
+  check "negative control: requiring the fingerprint in the env file refuses the cell's env file" \
+    "$([ "$RC" = 1 ] && has "LAKE_KEK_FINGERPRINT is not set in" | grep -qx yes && [ "$(no_docker_but_config)" = yes ] && echo yes || echo no)"
+else
+  fail "negative control env-file-fingerprint: the change matched nothing"
+fi
+c="$(cut scripts/lake-skeleton.sh no-fingerprint-refusal '    fingerprint_preflight gmail-holder-up
+=>
+    true')"
+if [ -n "$c" ]; then
+  COPIES+=("$c")
+  UP_FPR= UP_SCRIPT="$c" run_up FAKE_HOLDER_STATE="awaiting_key 0"
+  check "negative control: without the fingerprint refusal, the holder starts with none" \
+    "$(grep -qx 'UP-FPR: <unset>' "$LOG" && echo yes || echo no)"
+else
+  fail "negative control no-fingerprint-refusal: the change matched nothing"
+fi
 c="$(cut scripts/lake-skeleton.sh no-mount-refusal '      if [ ! -d "$path" ]; then
 =>
       if false; then')"
@@ -366,7 +421,7 @@ if [ -n "$c" ]; then
   # A copy without the refusal goes on to docker (here the fake), past the point the real verb stops.
   : > "$LOG"; RC=0
   PATH="$FAKE_BIN:$PATH" LAKE_SKELETON_ROOT="$ROOT_DIR" GMAIL_SECRETS_DIR="$SEC" GMAIL_STAGING_DIR="$TMPDIR_TEST/no-such-staging" \
-    timeout 10 bash "$c" gmail-holder-up > "$OUT" 2>&1 || RC=$?
+    LAKE_KEK_FINGERPRINT="$FPR" timeout 10 bash "$c" gmail-holder-up > "$OUT" 2>&1 || RC=$?
   check "negative control: without the mount refusal, gmail-holder-up calls docker up" \
     "$(grep -q '^ARGV: compose .* up -d gmail-holder$' "$LOG" && echo yes || echo no)"
 else

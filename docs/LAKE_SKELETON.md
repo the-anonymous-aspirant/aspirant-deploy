@@ -507,6 +507,7 @@ scripts/lake-skeleton.sh explorer-env sync  # copy the explorer's credentials in
 scripts/lake-skeleton.sh rotate-explorer-ro  # new explorer_ro password (see "Rotating")
 LAKE_KEK_FINGERPRINT=<fp> scripts/lake-skeleton.sh explorer-decrypt-up  # decrypt on; asks for the KEK
 LAKE_KEK_FINGERPRINT=<fp> scripts/lake-skeleton.sh lake-key-load  # after a restart: the KEK, once, to every holder awaiting it
+LAKE_KEK_FINGERPRINT=<fp> scripts/lake-skeleton.sh gmail-holder-up  # build and start the Gmail holder; it then awaits the KEK
 scripts/lake-skeleton.sh status   # containers, published ports, disk use
 scripts/lake-skeleton.sh down     # stop, keep data
 scripts/lake-skeleton.sh destroy  # stop and delete every byte it owns; refuses real data (see Teardown)
@@ -905,8 +906,18 @@ these is missing:
   `~/secrets/gmail`), `$GMAIL_SECRETS_DIR/gmail-oauth-client.json`, and
   `$GMAIL_STAGING_DIR` (default `/data/gmail`). dockerd would otherwise create
   a missing bind source as an empty root-owned directory;
-- a value it needs in the env file, or one still `pending`: its key pair, its
-  two DSNs, and `LAKE_KEK_FINGERPRINT`.
+- a value it needs in the env file, or one still `pending`: its key pair and
+  its two DSNs;
+- `LAKE_KEK_FINGERPRINT` in the shell, 16 hex characters, as for
+  `explorer-decrypt-up` and `lake-key-load`.
+
+**The fingerprint is never kept in the env file** (system_3 #15332). Every
+service that reads `${LAKE_KEK_FINGERPRINT:-}` would get a value from there,
+the client included, and `seed`'s throwaway key would then be checked against
+the real fingerprint. The holder does not need it stored: compose puts the
+shell's value into the holder's container config, `restart: unless-stopped`
+keeps that config across reboots, and only `gmail-holder-up` recreates the
+holder.
 
 **The image** is `Dockerfile-GmailHolder`: `python:3.12-slim` by digest, plus
 the Gmail and lake-duckdb lock files, hash-checked. It is built on the cell and
@@ -964,8 +975,8 @@ control per rule. It also checks the network check's verdicts under a fake
    asked first. That run holds the promotion lock, so no promotion is cut
    half-way. explorer-api cannot read the lake until garage and the catalog
    are back.
-2. `lake-skeleton.sh gmail-holder-up`. It ends with `gmail-holder:
-   awaiting_key`.
+2. `LAKE_KEK_FINGERPRINT=<fingerprint> lake-skeleton.sh gmail-holder-up`. It
+   ends with `gmail-holder: awaiting_key`.
 3. `LAKE_KEK_FINGERPRINT=<fingerprint> lake-skeleton.sh lake-key-load`, and
    type the key once. Each holder that awaits it gets it, explorer-api
    included when it runs with decrypt on.
