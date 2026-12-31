@@ -38,6 +38,20 @@ sys.path.insert(0, str(REPO / "scripts" / "lake"))
 import catalog_lock  # noqa: E402
 import lake_promote_staging as lps  # noqa: E402
 
+# system_3 #14179: a run that writes must be handed the drive's records. This
+# suite has no drive schema, so every upload reads as one with no record, as
+# promotion ran before the drive. tests/lake_promote_drive_unit.sh runs the
+# drive's own cases against a real catalog.
+_real_promote = lps.promote
+
+
+def _promote_with_no_drive(**kwargs):
+    kwargs.setdefault("drive", lps.NoDriveRecords())
+    return _real_promote(**kwargs)
+
+
+lps.promote = _promote_with_no_drive
+
 DSN = os.environ["LOCK_TEST_DSN"]
 FAILS = 0
 
@@ -176,6 +190,7 @@ def test_keyed_and_normal_runs_never_commit_at_once():
         lps.promote_keyed(s3=keyed_s3, landing_bucket="landing", bucket="raw", store=store,
                           kek=kek, expected_fingerprint=lps.fingerprint(kek),
                           catalog_lock=catalog_lock.CatalogLock(DSN, wait_s=60),
+                          drive=lps.NoDriveRecords(),
                           spool_dir=spool)
 
     def normal(wait_s):

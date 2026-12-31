@@ -468,3 +468,180 @@ SELECT 'landing', 'Landing'
 INSERT INTO drive.buckets (kind, name)
 SELECT 'raw', 'Raw'
  WHERE NOT EXISTS (SELECT 1 FROM drive.buckets WHERE kind = 'raw');
+
+-- ---------------------------------------------------------------------------
+-- Promotion's filing (system_3 #14179, D2; report 1380 C5.1 to C5.3; security
+-- c97265 on #14179).
+--
+-- The ledger: one row per stored file the drive has given a place, written
+-- in the same transaction as that place. A file D3 later removes keeps its
+-- row, so the placer never puts it back in view (C5.3). Owner only: no role
+-- has any privilege here, by grant or by default, and the revokes below run
+-- every time, for each role that exists.
+CREATE TABLE IF NOT EXISTS drive.placed_files (
+  sha256 text PRIMARY KEY CONSTRAINT placed_sha256_shape CHECK (sha256 ~ '^[0-9a-f]{64}$'),
+  -- No foreign key: the item may be gone (D3), and the row must stay.
+  item_id bigint NOT NULL,
+  how text NOT NULL CONSTRAINT placed_how_known CHECK (how IN ('promoted', 'placed')),
+  placed_at timestamptz NOT NULL DEFAULT now()
+);
+REVOKE ALL ON drive.placed_files FROM PUBLIC;
+DO $do$
+DECLARE r text;
+BEGIN
+  FOREACH r IN ARRAY ARRAY['explorer_drive', 'explorer_ro', 'lake_promoter', 'gmail_ingest',
+                           'gmail_linker', 'staging_lister'] LOOP
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = r) THEN
+      EXECUTE pg_catalog.format('REVOKE ALL ON drive.placed_files FROM %I', r);
+    END IF;
+  END LOOP;
+END
+$do$;
+
+-- Where a waiting upload stands, as one code. Read under take_upload's and
+-- file_upload's locks; the codes are the promoter's reasons, and name nothing.
+CREATE OR REPLACE FUNCTION drive.upload_state(item bigint, digest text) RETURNS text
+LANGUAGE plpgsql STABLE
+SET search_path = pg_catalog, pg_temp
+AS $fn$
+DECLARE w record; b record; f record;
+BEGIN
+  SELECT i.bucket_kind, i.dest_bucket_id, i.dest_parent_id INTO w FROM drive.items i WHERE i.id = item;
+  IF NOT FOUND THEN RETURN 'none'; END IF;
+  IF w.bucket_kind <> 'landing' THEN RETURN 'filed'; END IF;
+  IF drive.in_trash(item) THEN RETURN 'in_trash'; END IF;
+  SELECT k.kind, k.trashed_at INTO b FROM drive.buckets k WHERE k.id = w.dest_bucket_id;
+  IF NOT FOUND OR b.kind NOT IN ('raw', 'operator') THEN RETURN 'destination_missing'; END IF;
+  IF b.trashed_at IS NOT NULL THEN RETURN 'destination_in_trash'; END IF;
+  IF w.dest_parent_id IS NOT NULL THEN
+    SELECT p.kind, p.bucket_id INTO f FROM drive.items p WHERE p.id = w.dest_parent_id;
+    IF NOT FOUND OR f.kind <> 'folder' OR f.bucket_id <> w.dest_bucket_id THEN
+      RETURN 'destination_missing';
+    END IF;
+    IF drive.in_trash(w.dest_parent_id) THEN RETURN 'destination_in_trash'; END IF;
+  END IF;
+  IF b.kind = 'raw' AND EXISTS (SELECT 1 FROM drive.items r
+                                 WHERE r.bucket_kind = 'raw' AND r.sha256 = digest) THEN
+    RETURN 'in_raw';
+  END IF;
+  IF EXISTS (SELECT 1 FROM drive.items o, drive.items me
+              WHERE me.id = item AND o.id <> me.id AND o.trashed_at IS NULL
+                AND o.bucket_id = w.dest_bucket_id
+                AND coalesce(o.parent_id, 0) = coalesce(w.dest_parent_id, 0)
+                AND o.name_key = me.name_key) THEN
+    RETURN 'name_taken';
+  END IF;
+  RETURN 'waiting';
+END
+$fn$;
+
+CREATE OR REPLACE FUNCTION drive.check_upload_args(p_upload_id text, p_sha256 text) RETURNS void
+LANGUAGE plpgsql IMMUTABLE
+SET search_path = pg_catalog, pg_temp
+AS $fn$
+BEGIN
+  IF p_upload_id IS NULL OR p_upload_id !~ '^[A-Za-z0-9_-]{1,64}$' THEN
+    PERFORM drive.refuse('upload_id_shape');
+  END IF;
+  IF p_sha256 IS NULL OR p_sha256 !~ '^[0-9a-f]{64}$' THEN
+    PERFORM drive.refuse('sha256_shape');
+  END IF;
+END
+$fn$;
+
+-- Take a waiting upload's row FOR UPDATE, and its destination's bucket and
+-- folder FOR SHARE, in the caller's transaction: they stay locked until it
+-- ends (C5.3). Returns the state and the row's id, nothing else (C6.2): no
+-- name, no destination. A row no longer in Landing is not locked and its id
+-- is not returned: `filed` says only that this upload was filed.
+--
+-- SECURITY DEFINER so lake_promoter, which has no privilege on any drive
+-- table, can take its own upload and nothing else (security c97265). The
+-- search_path is D1's, pg_catalog then pg_temp, with every relation named in
+-- full: a definer function that leaves pg_temp out searches it first.
+CREATE OR REPLACE FUNCTION drive.take_upload(p_upload_id text, p_sha256 text)
+RETURNS TABLE (state text, item_id bigint)
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $fn$
+DECLARE w record;
+BEGIN
+  PERFORM drive.check_upload_args(p_upload_id, p_sha256);
+  SELECT i.id, i.dest_bucket_id, i.dest_parent_id INTO w FROM drive.items i
+   WHERE i.upload_id = p_upload_id AND i.bucket_kind = 'landing'
+   FOR UPDATE;
+  IF NOT FOUND THEN
+    state := CASE WHEN EXISTS (SELECT 1 FROM drive.items i WHERE i.upload_id = p_upload_id)
+                  THEN 'filed' ELSE 'none' END;
+    item_id := NULL;
+    RETURN NEXT;
+    RETURN;
+  END IF;
+  PERFORM 1 FROM drive.buckets k WHERE k.id = w.dest_bucket_id FOR SHARE;
+  IF w.dest_parent_id IS NOT NULL THEN
+    PERFORM 1 FROM drive.items p WHERE p.id = w.dest_parent_id FOR SHARE;
+  END IF;
+  state := drive.upload_state(w.id, p_sha256);
+  item_id := w.id;
+  RETURN NEXT;
+END
+$fn$;
+
+-- File a waiting upload, in the caller's transaction, after take_upload took
+-- it. Checks again and fails closed with drive.refuse (the state's code as
+-- the limit). On `waiting`, moves the row to its destination with its digest;
+-- on `in_raw` (the destination is Raw and the file already has its one Raw
+-- place) removes the waiting row. Either way it writes the drive.events row
+-- and the ledger row. Every value arrives as a parameter (C5.1).
+CREATE OR REPLACE FUNCTION drive.file_upload(p_upload_id text, p_sha256 text)
+RETURNS TABLE (filed_id bigint, filed_kind text)
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $fn$
+DECLARE w record; st text; existing bigint;
+BEGIN
+  PERFORM drive.check_upload_args(p_upload_id, p_sha256);
+  SELECT i.id, i.dest_bucket_id, i.dest_bucket_kind, i.dest_parent_id INTO w FROM drive.items i
+   WHERE i.upload_id = p_upload_id AND i.bucket_kind = 'landing'
+   FOR UPDATE;
+  IF NOT FOUND THEN PERFORM drive.refuse('not_waiting'); END IF;
+  st := drive.upload_state(w.id, p_sha256);
+  IF st = 'in_raw' THEN
+    SELECT r.id INTO existing FROM drive.items r WHERE r.bucket_kind = 'raw' AND r.sha256 = p_sha256;
+    DELETE FROM drive.items i WHERE i.id = w.id;
+    INSERT INTO drive.events (subject, action, outcome, place_kind, item_ids)
+    VALUES ('lake-promoter', 'promote_already_filed', 'ok', 'raw', ARRAY[existing]);
+    INSERT INTO drive.placed_files AS l (sha256, item_id, how)
+    VALUES (p_sha256, existing, 'promoted') ON CONFLICT (sha256) DO NOTHING;
+    filed_id := existing;
+    filed_kind := 'raw';
+    RETURN NEXT;
+    RETURN;
+  END IF;
+  IF st <> 'waiting' THEN PERFORM drive.refuse(st); END IF;
+  UPDATE drive.items i
+     SET bucket_id = w.dest_bucket_id, bucket_kind = w.dest_bucket_kind,
+         parent_id = w.dest_parent_id, sha256 = p_sha256,
+         dest_bucket_id = NULL, dest_bucket_kind = NULL, dest_parent_id = NULL
+   WHERE i.id = w.id;
+  -- items_parent_in_bucket is deferred to COMMIT, where it would run as the
+  -- caller: lake_promoter, who may not read drive.items. Checked here
+  -- instead, as this function's owner, and before any byte is copied.
+  SET CONSTRAINTS drive.items_parent_in_bucket IMMEDIATE;
+  INSERT INTO drive.events (subject, action, outcome, place_kind, item_ids)
+  VALUES ('lake-promoter', 'promote', 'ok', w.dest_bucket_kind, ARRAY[w.id]);
+  INSERT INTO drive.placed_files AS l (sha256, item_id, how)
+  VALUES (p_sha256, w.id, 'promoted') ON CONFLICT (sha256) DO NOTHING;
+  filed_id := w.id;
+  filed_kind := w.dest_bucket_kind;
+  RETURN NEXT;
+END
+$fn$;
+
+-- Postgres grants EXECUTE to PUBLIC on a new function. Revoked here, on every
+-- run (CREATE OR REPLACE keeps the ACL); bootstrap_promoter_role grants
+-- lake_promoter EXECUTE on the two it calls.
+REVOKE EXECUTE ON FUNCTION drive.take_upload(text, text) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION drive.file_upload(text, text) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION drive.upload_state(bigint, text) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION drive.check_upload_args(text, text) FROM PUBLIC;

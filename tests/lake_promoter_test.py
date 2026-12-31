@@ -38,6 +38,20 @@ import catalog_lock  # noqa: E402
 import kek_loader  # noqa: E402
 import key_holder  # noqa: E402
 import lake_promote_staging as lps  # noqa: E402
+
+# system_3 #14179: a run that writes must be handed the drive's records. This
+# suite has no drive schema, so every upload reads as one with no record, as
+# promotion ran before the drive. tests/lake_promote_drive_unit.sh runs the
+# drive's own cases against a real catalog.
+_real_promote = lps.promote
+
+
+def _promote_with_no_drive(**kwargs):
+    kwargs.setdefault("drive", lps.NoDriveRecords())
+    return _real_promote(**kwargs)
+
+
+lps.promote = _promote_with_no_drive
 import lake_promoter as lp  # noqa: E402
 
 KEY = os.urandom(32)
@@ -151,7 +165,7 @@ def keyed(s3, store, *, spool, kek=KEY, fp=FP, lock=None, **kw):
     return lps.promote_keyed(
         s3=s3, landing_bucket=LANDING, bucket=RAW, store=store, kek=kek,
         expected_fingerprint=fp, catalog_lock=lock or contextlib.nullcontext(),
-        spool_dir=spool, now=NOW, **kw,
+        spool_dir=spool, now=NOW, **{"drive": lps.NoDriveRecords(), **kw},
     )
 
 
@@ -298,7 +312,7 @@ class EntryPoint(Base):
         s3, store = StubS3(), StubStore()
         with self.assertRaises(TypeError):
             lps.promote_keyed(s3=s3, landing_bucket=LANDING, bucket=RAW, store=store, kek=KEY,
-                              catalog_lock=contextlib.nullcontext())
+                              catalog_lock=contextlib.nullcontext(), drive=lps.NoDriveRecords())
         with self.assertRaises(TypeError):
             lps.promote_keyed(s3=s3, landing_bucket=LANDING, bucket=RAW, store=store, kek=KEY,
                               expected_fingerprint=FP)
@@ -353,6 +367,12 @@ class FakeDeps:
 
     def lake_connection(self):
         return mock.Mock()
+
+    def drive_records(self):
+        # No Postgres in this suite: every upload reads as one with no record
+        # (system_3 #14179). tests/lake_promote_drive_unit.sh runs the keyed
+        # path's filing against a real catalog.
+        return lps.NoDriveRecords()
 
     def store(self, con):
         return self.store_
@@ -483,7 +503,7 @@ class Logs(Base):
         lines = [f for f in [lps.promote_keyed(
             s3=s3, landing_bucket=LANDING, bucket=RAW, store=StubStore(), kek=KEY,
             expected_fingerprint=FP, catalog_lock=contextlib.nullcontext(),
-            spool_dir=self.spool, now=NOW)] for f in f["failed"]]
+            spool_dir=self.spool, now=NOW, drive=lps.NoDriveRecords())] for f in f["failed"]]
         self.assertTrue(any(MARKER in f["error"] for f in lines))
 
     def test_both_excepthooks_and_the_top_level_handler_print_the_class_only(self):

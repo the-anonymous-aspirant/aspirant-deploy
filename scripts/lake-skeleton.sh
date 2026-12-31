@@ -1205,9 +1205,30 @@ GRANT SELECT ON public.lake_promoter_state TO $CATALOG_RO_ROLE;
 SQL
 }
 
+# The keyed promoter's reach into the drive (system_3 #14179; security c97265
+# on #14179): no table privilege, only EXECUTE on the two owner-defined
+# functions that take and file the one upload being promoted. `up` makes the
+# drive (bootstrap_drive) before this role, so the schema is there; on a
+# catalog with no drive the block grants nothing, and the keyed run then
+# refuses every upload as `drive_unreadable`, which fails closed.
+promoter_drive_sql() {
+  cat <<SQL
+DO \$\$
+BEGIN
+  IF to_regnamespace('drive') IS NOT NULL THEN
+    GRANT USAGE ON SCHEMA drive TO $CATALOG_PROMOTER_ROLE;
+    GRANT EXECUTE ON FUNCTION drive.take_upload(text, text), drive.file_upload(text, text)
+      TO $CATALOG_PROMOTER_ROLE;
+  END IF;
+END
+\$\$;
+SQL
+}
+
 bootstrap_promoter_role() {
   bootstrap_append_role "$CATALOG_PROMOTER_ROLE" lake_promoter \
-    LAKE_CATALOG_PROMOTER_PASSWORD LAKE_CATALOG_PROMOTER_DSN "keyed promoter" "$(promoter_state_sql)"
+    LAKE_CATALOG_PROMOTER_PASSWORD LAKE_CATALOG_PROMOTER_DSN "keyed promoter" \
+    "$(promoter_state_sql; promoter_drive_sql)"
 }
 
 # The explorer drive's records and its role (system_3 #14178; security c89672

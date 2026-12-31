@@ -38,6 +38,20 @@ sys.path.insert(0, os.path.join(_REPO, "scripts", "lake"))
 
 import catalog  # noqa: E402
 import lake_promote_staging as promote_mod  # noqa: E402
+
+# system_3 #14179: a run that writes must be handed the drive's records. This
+# suite has no drive schema, so every upload reads as one with no record, as
+# promotion ran before the drive. tests/lake_promote_drive_unit.sh runs the
+# drive's own cases against a real catalog.
+_real_promote = promote_mod.promote
+
+
+def _promote_with_no_drive(**kwargs):
+    kwargs.setdefault("drive", promote_mod.NoDriveRecords())
+    return _real_promote(**kwargs)
+
+
+promote_mod.promote = _promote_with_no_drive
 from envelope_store import decrypt_from_storage  # noqa: E402
 
 # Each test gets its own bucket pair. moto's in-process S3 persists for the
@@ -914,7 +928,7 @@ def test_normal_only_main_loads_no_key_and_names_no_file():
 
     seen = {}
     real = {name: getattr(promote_mod, name) for name in
-            ("load_kek_from_file", "load_kek_from_env", "promote", "_connect_lake")}
+            ("load_kek_from_file", "load_kek_from_env", "promote", "_connect_lake", "_connect_drive")}
     real_client = boto3.client
 
     def refuse_loader(*_a, **_k):
@@ -938,6 +952,7 @@ def test_normal_only_main_loads_no_key_and_names_no_file():
     promote_mod.load_kek_from_env = refuse_loader
     promote_mod.promote = run_promote
     promote_mod._connect_lake = lambda *_a: store.con
+    promote_mod._connect_drive = lambda *_a: promote_mod.NoDriveRecords()
     # The catalog lock (#14737): a recording stand-in, no Postgres here.
     real_lock = promote_mod.catalog_lock.CatalogLock
 
@@ -1082,7 +1097,8 @@ def test_keyed_run_checks_and_never_creates_the_tables(kek):
         return promote_mod.promote_keyed(
             s3=s3, landing_bucket=landing, bucket=raw_bucket, store=store, kek=kek,
             expected_fingerprint=promote_mod.fingerprint(kek),
-            catalog_lock=contextlib.nullcontext(), spool_dir=tempfile.mkdtemp())
+            catalog_lock=contextlib.nullcontext(), spool_dir=tempfile.mkdtemp(),
+            drive=promote_mod.NoDriveRecords())
 
     bare = promote_mod.DuckDBCatalogStore(duckdb.connect())
     try:

@@ -83,6 +83,8 @@ from kek_loader import (  # noqa: E402
 
 import catalog  # noqa: E402
 import catalog_lock  # noqa: E402
+import drive_place  # noqa: E402
+from drive_records import FILE, DriveRecords, DriveRefused, InTrash, NoDriveRecords  # noqa: E402
 import layout  # noqa: E402
 
 # lake_ingest.py owns the DuckDB catalog-store wrapper (ensure_tables' schema-
@@ -418,6 +420,8 @@ def promote(
     high_only: bool = False,
     catalog_lock=None,
     ensure_tables: bool = True,
+    drive=None,
+    place: bool = False,
 ) -> dict[str, Any]:
     """Promote staged uploads under the catalog lock, and write the run to the ledger.
 
@@ -438,16 +442,30 @@ def promote(
 
     ``ensure_tables`` False skips `store.ensure_tables()`; the keyed path has
     already run `store.check_tables()`, because its role may not create.
+
+    ``drive`` is the drive's records (system_3 #14179, `drive_records.py`):
+    each upload's row is taken and filed through it, before its copy. A run
+    that writes must be handed one, so a caller that forgot it fails here
+    rather than promoting uploads past their records (C5.2); a dry run
+    checks no destination and takes `NoDriveRecords`. ``place`` runs the
+    placer (`drive_place.py`) after the loop, inside the lock; only the
+    normal-only cron's run, which holds the owner's DSN, sets it.
     """
     if normal_only and high_only:
         raise ValueError("normal_only and high_only are opposite modes; pass at most one")
+    if drive is None:
+        if not dry_run:
+            raise ValueError("a run that writes needs the drive's records (drive=)")
+        drive = NoDriveRecords()
+    if place and dry_run:
+        raise ValueError("a dry run places nothing")
     lock = catalog_lock if catalog_lock is not None else contextlib.nullcontext()
     with lock:
         return _promote_body(
             s3=s3, landing_bucket=landing_bucket, bucket=bucket, store=store, kek=kek,
             kek_version=kek_version, spool_dir=spool_dir, now=now, run_id=run_id,
             dry_run=dry_run, normal_only=normal_only, high_only=high_only,
-            ensure_tables=ensure_tables,
+            ensure_tables=ensure_tables, drive=drive, place=place,
         )
 
 
@@ -466,6 +484,8 @@ def _promote_body(
     normal_only: bool,
     high_only: bool,
     ensure_tables: bool,
+    drive,
+    place: bool,
 ) -> dict[str, Any]:
     """Promote every staged upload, and write the run to the ledger.
 
@@ -508,6 +528,10 @@ def _promote_body(
         "bytes_promoted": 0,
         "waiting_for_key": 0,
         "left_for_normal_run": 0,
+        "in_trash": 0,
+        "placed": 0,
+        "place_left": 0,
+        "place_failed": [],
         "dry_run": dry_run,
         "normal_only": normal_only,
         "high_only": high_only,
@@ -575,6 +599,9 @@ def _promote_body(
         )
 
     for upload_id, manifest in manifests.items():
+        # One drive transaction per upload: whatever the last one left open
+        # (a `continue` below) ends here, before the next row is taken.
+        drive.rollback()
         claimed_sha256 = manifest["claimed_sha256"]
 
         sensitivity, sensitivity_source = resolve_upload_sensitivity(manifest)
@@ -593,16 +620,36 @@ def _promote_body(
             summary["left_for_normal_run"] += 1
             continue
 
+        # The drive (system_3 #14179; report 1380 C5.1 to C5.3): take the
+        # upload's row before any object is read, and hold it until the
+        # catalog row is written. A row in Trash is not promoted, and an
+        # invalid destination is a failure with its reason; either way the
+        # upload stays staged. Nothing from the drive reaches the storage
+        # key, the dataset_id or the sensitivity: they come from the
+        # manifest below, exactly as before, and the drive returns no name.
+        try:
+            state, _item = drive.take(upload_id, claimed_sha256)
+        except InTrash:
+            summary["in_trash"] += 1
+            continue
+        except DriveRefused as exc:
+            _drive_failed(summary, upload_id, exc.reason)
+            continue
+
         if claimed_sha256 in known:
             # Already catalogued — a leftover staged duplicate from a run that
             # crashed between the row and the delete (property 2). The next
             # run's job is to finish that delete, not re-promote.
             #
-            # Unattended, the normal-only mode reads the bytes first (security
-            # c80736 on #12233, recommended): a `normal` upload whose manifest
-            # merely claims a catalogued hash must not vanish with nobody
-            # watching. It stays staged and is counted as failed.
-            if normal_only:
+            # Every mode that writes reads the bytes first, and so does the
+            # normal-only dry run (security c80736 on #12233): the manifest is
+            # untrusted, so an upload that merely claims a catalogued hash must
+            # not vanish, and must not be filed in the drive under a digest
+            # nobody read (security R1 on PR 202, c99803; c97280's "the commit
+            # only after the copy has confirmed it"). It stays staged, its row
+            # stays waiting, and it is counted as failed. A plain dry run
+            # neither files nor deletes, so it reads nothing here.
+            if normal_only or not dry_run:
                 try:
                     matched, _size = verify_staged_object(s3, landing_bucket, upload_id, claimed_sha256)
                     if not matched:
@@ -614,12 +661,24 @@ def _promote_body(
                     })
                     continue
             if not dry_run:
+                # A catalogued file still waiting in the drive: a run stopped
+                # between its catalog row and the drive's commit. File it now,
+                # before the staged copy goes, so it is never gone unfiled.
+                if state in FILE:
+                    try:
+                        drive.file(upload_id, claimed_sha256)
+                    except DriveRefused as exc:
+                        drive.rollback()
+                        _drive_failed(summary, upload_id, exc.reason)
+                        continue
+                drive.commit()
                 s3.delete_object(Bucket=landing_bucket, Key=_object_key(upload_id))
                 s3.delete_object(Bucket=landing_bucket, Key=_manifest_key(upload_id))
             summary["skipped"] += 1
             continue
 
         if is_high and kek is None:
+            drive.rollback()
             # Belt and braces over the pre-flight, as in lake_ingest.py: this
             # reads the resolved decision for the upload actually in hand.
             # NOT inside the broad per-upload guard below — a systemic
@@ -646,6 +705,13 @@ def _promote_body(
                 summary["written_high" if is_high else "written_normal"] += 1
                 summary["bytes_promoted"] += actual_size
                 continue
+
+            # Filed now, in the held transaction, so the drive's own checks
+            # (a name taken at the destination since the take, the one Raw
+            # place per file) refuse before a byte moves. Committed only
+            # after the catalog row below.
+            if state in FILE:
+                drive.file(upload_id, claimed_sha256)
 
             raw_key = _raw_key(manifest, now, claimed_sha256)
             if is_high:
@@ -676,18 +742,41 @@ def _promote_body(
                     kek_version=kek_version if is_high else None,
                 )
             )
+            # Catalog row, then the drive's commit, then the stage's clean-up.
+            # A stop between the first two leaves the row waiting and the
+            # stage in place: the next run files it on the duplicate path.
+            drive.commit()
             s3.delete_object(Bucket=landing_bucket, Key=_object_key(upload_id))
             s3.delete_object(Bucket=landing_bucket, Key=_manifest_key(upload_id))
 
             known.add(claimed_sha256)
             summary["written_high" if is_high else "written_normal"] += 1
             summary["bytes_promoted"] += actual_size
+        except DriveRefused as exc:
+            drive.rollback()
+            _drive_failed(summary, upload_id, exc.reason)
+            continue
         except Exception as exc:  # noqa: BLE001 - property 3: one bad upload, not the whole run
+            # Anything after file_upload, the copy, its digest, the catalog
+            # row, or any other class, undoes the filing at once: the row is
+            # back in Landing with no event and no ledger row, and no later
+            # upload's commit can carry it (security c97280 on #14179).
+            drive.rollback()
             summary["failed"].append({
                 "upload_id": upload_id, "error": f"{type(exc).__name__}: {exc}",
                 "error_class": type(exc).__name__,
             })
             continue
+
+    drive.rollback()
+    if place and drive.can_place:
+        # After the loop, and never for a digest a staged manifest still
+        # claims: that upload is promotion's to file (plan review c97266 Q1).
+        staged = {m["claimed_sha256"] for m in manifests.values()}
+        placed = drive_place.place(store, drive, staged)
+        summary["placed"] = placed["placed"]
+        summary["place_left"] = placed["left"]
+        summary["place_failed"] = placed["failed"]
 
     if summary["failed"]:
         return finish(
@@ -695,6 +784,19 @@ def _promote_body(
             catalog.partial_reason(len(summary["failed"]), summary["uploads_seen"], "upload", "promoted"),
         )
     return finish(catalog.RUN_STATUS_SUCCESS)
+
+
+def _drive_failed(summary: dict[str, Any], upload_id: str, reason: str) -> None:
+    """One upload not promoted for a drive reason: counted failed, by its
+    upload id and its code. Never a name (C6.2). A row found in Trash by
+    file_upload's own check is counted in Trash, as take_upload's is."""
+    if reason == "in_trash":
+        summary["in_trash"] += 1
+        return
+    summary["failed"].append({
+        "upload_id": upload_id, "error": f"drive: {reason}",
+        "error_class": "DriveRefused", "reason": reason,
+    })
 
 
 class KekFingerprintError(RuntimeError):
@@ -710,6 +812,7 @@ def promote_keyed(
     kek: bytes | bytearray,
     expected_fingerprint: str,
     catalog_lock,
+    drive,
     kek_version: int = DEFAULT_KEK_VERSION,
     spool_dir: str = "/scratch-spool",
     now: datetime | None = None,
@@ -736,7 +839,7 @@ def promote_keyed(
     return promote(
         s3=s3, landing_bucket=landing_bucket, bucket=bucket, store=store, kek=bytes(kek),
         kek_version=kek_version, spool_dir=spool_dir, now=now, run_id=run_id,
-        high_only=True, catalog_lock=catalog_lock, ensure_tables=False,
+        high_only=True, catalog_lock=catalog_lock, ensure_tables=False, drive=drive,
     )
 
 
@@ -792,6 +895,21 @@ def _connect_lake(staging_layer_bucket: str, endpoint: str, region: str, dsn: st
     return con
 
 
+def _connect_drive(dsn: str):
+    """The drive's records (system_3 #14179). A seam, as `_connect_lake` is,
+    so the entrypoint's tests can stand it in."""
+    return DriveRecords.connect(dsn)
+
+
+def _drive_line(summary: dict[str, Any]) -> str:
+    """The drive's part of a run's line: in Trash, and what the placer did."""
+    parts = [f"{summary['in_trash']} in Trash"]
+    if summary["placed"] or summary["place_left"] or summary["place_failed"]:
+        parts.append(f"{summary['placed']} placed in Raw, {summary['place_left']} left to place, "
+                     f"{len(summary['place_failed'])} not placed")
+    return ", ".join(parts)
+
+
 def _report_normal_only(summary: dict[str, Any], now: datetime) -> None:
     """One line per run, for the cron log, with the time the run started.
 
@@ -804,11 +922,14 @@ def _report_normal_only(summary: dict[str, Any], now: datetime) -> None:
         f"{now.strftime('%Y-%m-%dT%H:%M:%SZ')} promote --normal-only: {summary['status']}; "
         f"{summary['uploads_seen']} staged, {summary['written_normal']} promoted, "
         f"{summary['skipped']} duplicates cleaned, {summary['waiting_for_key']} waiting for the key, "
-        f"{len(summary['failed'])} failed"
+        f"{_drive_line(summary)}, {len(summary['failed'])} failed"
         f"{' (dry run)' if summary['dry_run'] else ''}; {run}"
     )
     for failure in summary["failed"]:
-        print(f"  [FAILED] {failure['upload_id']}: {failure['error_class']}", file=sys.stderr)
+        reason = f" {failure['reason']}" if failure.get("reason") else ""
+        print(f"  [FAILED] {failure['upload_id']}: {failure['error_class']}{reason}", file=sys.stderr)
+    for failure in summary["place_failed"]:
+        print(f"  [NOT PLACED] {failure['sha256'] or 'placer'}: {failure['reason']}", file=sys.stderr)
 
 
 def _report(summary: dict[str, Any]) -> None:
@@ -820,8 +941,10 @@ def _report(summary: dict[str, Any]) -> None:
     print(f"  skipped (known)      {summary['skipped']}")
     print(f"  bytes promoted       {summary['bytes_promoted']}")
     print(f"  waiting for the key  {summary['waiting_for_key']}")
+    print(f"  in Trash             {summary['in_trash']}")
     if summary["dry_run"]:
         print("  (skip counts assume an empty catalog; a dry run reads no catalog)")
+        print("  (no destination was checked; a dry run reads no drive record)")
     for failure in summary["failed"]:
         print(f"  [FAILED] {failure['upload_id']}: {failure['error']}", file=sys.stderr)
 
@@ -900,7 +1023,7 @@ def _run(args: argparse.Namespace) -> int:
         summary = promote(
             s3=s3, landing_bucket=landing_bucket, bucket=bucket, store=_NullStore(),
             kek=kek, kek_version=kek_version, spool_dir=spool_dir, dry_run=True,
-            normal_only=args.normal_only, now=now,
+            normal_only=args.normal_only, now=now, drive=NoDriveRecords(),
         )
     else:
         dsn = os.environ["LAKE_CATALOG_DSN"]
@@ -909,11 +1032,15 @@ def _run(args: argparse.Namespace) -> int:
         # verb waits up to 10 minutes, as its flock does (`flock -w 600`).
         lock = catalog_lock.CatalogLock(dsn, wait_s=0 if args.normal_only else 600)
         con = _connect_lake(buckets["staging"], endpoint, region, dsn)
+        # The drive's records, on a connection of their own (system_3 #14179).
+        # Only the normal-only cron places: it holds the owner's DSN.
+        drive = _connect_drive(dsn)
         try:
             summary = promote(
                 s3=s3, landing_bucket=landing_bucket, bucket=bucket,
                 store=DuckDBCatalogStore(con), kek=kek, kek_version=kek_version,
                 spool_dir=spool_dir, normal_only=args.normal_only, now=now, catalog_lock=lock,
+                drive=drive, place=args.normal_only,
             )
         except catalog_lock.LockBusy:
             if not args.normal_only:
@@ -921,6 +1048,8 @@ def _run(args: argparse.Namespace) -> int:
             print(f"{now.strftime('%Y-%m-%dT%H:%M:%SZ')} promote --normal-only: skipped;"
                   " another promotion holds the catalog lock")
             return 0
+        finally:
+            drive.close()
 
     if args.normal_only:
         _report_normal_only(summary, now)

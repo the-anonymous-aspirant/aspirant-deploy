@@ -228,6 +228,9 @@ eval "$gfn"
 eval "$rls_fn"
 eval "$app_fn"
 eval "$pro_fn"
+# The drive's grants for the role, apart from pro_fn so the static pins above
+# stay on promoter_state_sql's lines alone (system_3 #14179).
+eval "$(sed -n '/^promoter_drive_sql() {/,/^}/p' "$SKEL")"
 
 ready=0
 for _ in $(seq 1 30); do
@@ -302,6 +305,17 @@ grants_dump() {
   # so the lines are sorted.
   garage_cli key info "$PROMOTER_KEY_NAME" 2>/dev/null | grep -vE 'Secret|Created|Key ID' | sort
 }
+# `up` makes the drive before this role (system_3 #14179): the keyed run files
+# each upload through the drive's two functions, and with no drive it fails
+# every upload closed. So the drive is made first here too, as `up` makes it.
+SRC_DIR="$REPO"
+eval "$(grep -E '^CATALOG_DRIVE_ROLE=' "$SKEL")"
+eval "$(sed -n '/^bootstrap_drive() {/,/^}/p' "$SKEL")"
+if bootstrap_drive >"$work/drive.out" 2>&1; then
+  pass "bootstrap_drive makes the drive, as 'up' does before this role"
+else
+  fail "bootstrap_drive failed" "$(tail -n 2 "$work/drive.out" | tr '\n' ' ')"
+fi
 # Run as `up` runs it: plain statements under set -e, from an env file with
 # no line for the role yet (system_3 #14194). Then again, and the second run
 # must leave exactly what the first did.
@@ -329,6 +343,11 @@ for k in LAKE_S3_PROMOTER_ACCESS_KEY LAKE_S3_PROMOTER_SECRET_KEY LAKE_CATALOG_PR
   v="$(envval "$k")"
   if [ -n "$v" ] && [ "$v" != pending ]; then pass "$k is written"; else fail "$k is not written"; fi
 done
+if [ "$(catalog_psql -At -c "SELECT has_function_privilege('$CATALOG_PROMOTER_ROLE', 'drive.take_upload(text, text)', 'EXECUTE') AND has_function_privilege('$CATALOG_PROMOTER_ROLE', 'drive.file_upload(text, text)', 'EXECUTE')")" = t ]; then
+  pass "the promoter may EXECUTE drive.take_upload and drive.file_upload"
+else
+  fail "the promoter may not EXECUTE the drive's two functions"
+fi
 if [ "$(catalog_psql -At -c "SELECT has_table_privilege('$CATALOG_RO_ROLE', 'public.lake_promoter_state', 'SELECT')")" = t ]; then
   pass "explorer_ro can read lake_promoter_state"
 else
@@ -389,13 +408,13 @@ if lake "$work/promoter.env" /work/lake_promote_staging.py >"$work/promote1.out"
    grep -qE 'promoted high +1$' "$work/promote1.out"; then
   pass "the real promote runner promotes the high upload as the promoter's key and role, with the key"
 else
-  fail "the promote as the promoter did not promote the high upload" "$(grep -vE '^\s*$|▕' "$work/promote1.out" | tail -n 3 | tr '\n' ' ')"
+  fail "the promote as the promoter did not promote the high upload" "$(grep -vE '^\s*$|▕' "$work/promote1.out" | grep -iE 'staged|promoted|fail|drive|error' | tail -n 8 | tr '\n' ' ')"
 fi
 if lake "$work/promoter.env" /work/lake_promote_staging.py >"$work/promote2.out" 2>&1 &&
    grep -qE 'staged uploads seen +0$' "$work/promote2.out"; then
   pass "a re-run as the promoter finds nothing staged: the upload left landing"
 else
-  fail "the re-run as the promoter still found something staged" "$(grep -vE '^\s*$|▕' "$work/promote2.out" | tail -n 3 | tr '\n' ' ')"
+  fail "the re-run as the promoter still found something staged" "$(grep -vE '^\s*$|▕' "$work/promote2.out" | grep -iE 'staged|promoted|fail|drive|error' | tail -n 8 | tr '\n' ' ')"
 fi
 if grep -q "$kek_hex" "$work/promote1.out" "$work/promote2.out"; then
   fail "the runner's output carries the key"
