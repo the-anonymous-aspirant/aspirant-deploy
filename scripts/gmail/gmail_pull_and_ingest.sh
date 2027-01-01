@@ -14,7 +14,11 @@
 #   scripts/gmail/gmail_pull_and_ingest.sh --verify   ... and run verify-at-rest afterwards
 #   scripts/gmail/gmail_pull_and_ingest.sh --attachments
 #                                   also fetch attachment content (system_3 #11557);
-#                                   the pull prints its estimate first
+#                                   the pull prints its estimate first; on a full
+#                                   export it keeps metadata only
+#   scripts/gmail/gmail_pull_and_ingest.sh --attachments --attachments-on-full
+#                                   ... and fetch content on a full export too: the
+#                                   backfill, the operator's call (c75385 A5)
 #   scripts/gmail/gmail_pull_and_ingest.sh --link-run=<run id>
 #                                   only the link step, for a run kept after it failed;
 #                                   no KEK, no pull
@@ -67,7 +71,7 @@ usage() {
   awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "${BASH_SOURCE[0]}"
 }
 
-full=0; verify=0; dry=0; detach=0; detached=0; attachments=0; link_run=""
+full=0; verify=0; dry=0; detach=0; detached=0; attachments=0; on_full=0; link_run=""
 passthrough=()
 for arg in "$@"; do
   case "$arg" in
@@ -75,11 +79,12 @@ for arg in "$@"; do
     --verify) verify=1; passthrough+=("$arg") ;;
     --dry-run) dry=1; passthrough+=("$arg") ;;
     --attachments) attachments=1; passthrough+=("$arg") ;;
+    --attachments-on-full) on_full=1; passthrough+=("$arg") ;;
     --link-run=*) link_run="${arg#--link-run=}" ;;
     --detach) detach=1 ;;
     --kek-from-file) detached=1 ;;  # internal: the detached instance
     -h|--help) usage; exit 0 ;;
-    *) echo "gmail_pull_and_ingest: unknown argument '$arg' (--full, --dry-run, --verify, --attachments, --detach, --link-run=<run id>)" >&2; exit 2 ;;
+    *) echo "gmail_pull_and_ingest: unknown argument '$arg' (--full, --dry-run, --verify, --attachments, --attachments-on-full, --detach, --link-run=<run id>)" >&2; exit 2 ;;
   esac
 done
 
@@ -221,6 +226,7 @@ fi
 pull_args=()
 if [[ $full -eq 1 ]]; then pull_args+=(--full); fi
 if [[ $attachments -eq 1 ]]; then pull_args+=(--attachments); fi
+if [[ $on_full -eq 1 ]]; then pull_args+=(--attachments-on-full); fi
 
 # The pull prints exactly one summary line on stdout (counts only) and its
 # diagnostics on stderr; keep stderr flowing to the terminal and read the line.

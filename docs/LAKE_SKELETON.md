@@ -892,9 +892,14 @@ once a day it runs the Gmail pull, the ingest and the link as plain processes,
 with the key on fd 3 to the two that need it. It uses the key and the role
 above. After a restart it awaits the key, and `lake-key-load` hands it over:
 the holder is in `KEY_HOLDERS`, beside `explorer-api`. Its schedule comes from
-`scripts/gmail/gmail_key_holder.json`: 03:00 UTC, `attachments: false`. With
+`scripts/gmail/gmail_key_holder.json`: 03:00 UTC, `attachments: true`. With
 `attachments: true`, the pull stores attachments and the link step runs
-(#11557).
+(#11557); with `false`, the pull keeps attachment metadata only. A full
+export keeps metadata only either way: the holder never passes
+`--attachments-on-full`, so a backfill of old mail stays the operator's run
+(`GMAIL_INGEST.md`, "Backfill (A5)"). The image bakes in no source: the
+service mounts `./scripts` read-only and reads this file when it starts, so
+any restart picks up the checkout's value.
 
 **It starts only on its own verb.** It is in the `gmail-holder` profile, so a
 plain `up` never starts it. `lake-skeleton.sh gmail-holder-up` builds its image

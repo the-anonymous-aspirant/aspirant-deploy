@@ -180,8 +180,16 @@ security set in c75385 on #11557:
 - **Space (A5).** Before any fetch the pull prints the parts and bytes to fetch
   and the free space under the staging directory. If the bytes plus a margin
   (a tenth, at least 64 MB) do not fit, it exits 8 and writes nothing, so the
-  history id stays and the next run repeats the window. A backfill of the old
-  mail is `--full --attachments`, run only on the operator's word.
+  history id stays and the next run repeats the window.
+- **Backfill (A5).** On a full export (no state, `--full`, or a history id
+  Gmail has expired), `--attachments` keeps attachment metadata only. It
+  fetches nothing, prints the parts and bytes a backfill would take, and
+  records `att_skipped_full=<n>` in the summary. Content on a full export needs
+  `--attachments-on-full` as well, run only on the operator's word:
+  `gmail.sh pull --full --attachments --attachments-on-full`, or the same two
+  flags to `gmail_pull_and_ingest.sh`. The Gmail key holder never passes it,
+  so its daily pull fetches content only on incremental runs (security c100790
+  on #11557).
 - **Sensitivity (A7).** Each blob's manifest record is `kind
   message_attachment, sensitivity high`, whatever its type.
 - **Logs (A8).** Counts, bytes, ids and reason codes only.

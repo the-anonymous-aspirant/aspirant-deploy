@@ -893,9 +893,18 @@ def run_pull(
     force_full: bool = False,
     now: datetime | None = None,
     attachments: bool = False,
+    attachments_on_full: bool = False,
     disk_free=None,
 ) -> dict:
-    """One pull, end to end. Returns a summary of counts (no mail content)."""
+    """One pull, end to end. Returns a summary of counts (no mail content).
+
+    With `attachments`, a full export (no state, `--full`, or an expired
+    history id) keeps attachment metadata only unless `attachments_on_full`
+    is set too: fetching every part in the mailbox is a backfill, and c75385
+    A5 leaves the backfill to the operator, with the estimate in front of
+    them. The Gmail key holder never sets it (system_3 #11557, security
+    c100790).
+    """
     now = now or datetime.now(timezone.utc)
     staging.mkdir(mode=0o700, parents=True, exist_ok=True)
     state = None if force_full else read_state(staging)
@@ -914,8 +923,19 @@ def run_pull(
     fetched, att_counts = None, {}
     if attachments:
         to_fetch, over, already = plan_attachments(export["attachment_refs"], read_seen(staging))
-        check_space(staging, to_fetch, api.progress, disk_free)
         att_counts = {"att_parts": len(export["attachment_refs"]), "att_already": already}
+        if export["mode"] == "full" and not attachments_on_full:
+            # A backfill: counts only, no fetch (A5). The line names the size a
+            # backfill would take, so the operator can decide it.
+            attachments = False
+            att_counts["att_skipped_full"] = len(to_fetch)
+            api.progress.note(
+                f"full export: attachment content skipped, {len(to_fetch)} part(s),"
+                f" {sum(ref['size'] for ref in to_fetch)} bytes;"
+                " a backfill needs --attachments-on-full"
+            )
+        else:
+            check_space(staging, to_fetch, api.progress, disk_free)
     run_dir = None
     if changed:
         partial = _open_partial(staging, run_id)
@@ -1028,7 +1048,8 @@ def cmd_pull(args, staging: Path = STAGING_DIR, secrets_dir: Path | None = None)
         return code
     try:
         with _Lock(staging):
-            summary = run_pull(_build_api(creds), staging, force_full=args.full, attachments=args.attachments)
+            summary = run_pull(_build_api(creds), staging, force_full=args.full, attachments=args.attachments,
+                                  attachments_on_full=args.attachments_on_full)
     except BlockingIOError:
         print("another gmail pull holds the staging lock; try again when it ends", file=sys.stderr)
         return EXIT_LOCKED
@@ -1048,9 +1069,18 @@ def main(argv=None) -> int:
     parser.add_argument(
         "--attachments",
         action="store_true",
-        help="also fetch attachment content not fetched before (system_3 #11557); prints the estimate first",
+        help="also fetch attachment content not fetched before (system_3 #11557); prints the estimate first."
+        " On a full export it keeps metadata only, unless --attachments-on-full is given too",
+    )
+    parser.add_argument(
+        "--attachments-on-full",
+        action="store_true",
+        help="with --attachments, fetch content on a full export too: the backfill, the operator's call"
+        " (c75385 A5); the Gmail key holder never passes it",
     )
     args = parser.parse_args(argv)
+    if args.attachments_on_full and not args.attachments:
+        parser.error("--attachments-on-full needs --attachments")
     return cmd_pull(args)
 
 

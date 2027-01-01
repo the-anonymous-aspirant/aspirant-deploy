@@ -338,14 +338,14 @@ class PullTest(unittest.TestCase):
 
     # -- the command --------------------------------------------------------
 
-    def _cmd(self, env, attachments=False, **patches):
+    def _cmd(self, env, attachments=False, attachments_on_full=False, **patches):
         out, err = io.StringIO(), io.StringIO()
         secrets = Path(self.tmp.name) / "secrets"
         with mock.patch.dict(os.environ, env, clear=False), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             with contextlib.ExitStack() as stack:
                 for name, value in patches.items():
                     stack.enter_context(mock.patch.object(gmail_pull, name, value))
-                args = mock.Mock(full=False, attachments=attachments)
+                args = mock.Mock(full=False, attachments=attachments, attachments_on_full=attachments_on_full)
                 code = gmail_pull.cmd_pull(args, staging=self.staging, secrets_dir=secrets)
         return code, out.getvalue() + err.getvalue()
 
@@ -406,7 +406,8 @@ class PullTest(unittest.TestCase):
         env = {"LAKE_KEK_HEX": kek.hex(), "LAKE_KEK_FINGERPRINT": ""}
         self._store_token(kek)
         with mock.patch.object(gmail_pull.shutil, "disk_usage", return_value=mock.Mock(free=1000)):
-            code, text = self._cmd(env, attachments=True, _refresh=lambda _c: None, _build_api=lambda _c: api("s1")[0])
+            code, text = self._cmd(env, attachments=True, attachments_on_full=True,
+                                   _refresh=lambda _c: None, _build_api=lambda _c: api("s1")[0])
         self.assertEqual(code, gmail_pull.EXIT_NO_SPACE, text)
         self.assertIn("refused: 1 attachment part(s) to fetch", text)
         self.assertFalse((self.staging / gmail_pull.STATE_NAME).exists())
@@ -484,7 +485,12 @@ def attachment_message(mid: str, parts: list[dict]) -> dict:
 
 
 class AttachmentTest(unittest.TestCase):
-    """The attachment phase: off by default, on with `attachments=True`."""
+    """The attachment phase: off by default, on with `attachments=True`.
+
+    Most tests here fetch on a first pull, which is a full export, so the
+    helper sets `attachments_on_full` (the operator's backfill) unless a test
+    says otherwise. The guard's own tests are in FullExportBackfillTest.
+    """
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -503,6 +509,7 @@ class AttachmentTest(unittest.TestCase):
 
     def pull(self, a, attachments=True, now=NOW, **kw):
         kw.setdefault("disk_free", lambda path: 10**12)
+        kw.setdefault("attachments_on_full", True)
         return gmail_pull.run_pull(a, self.staging, now=now, attachments=attachments, **kw)
 
     def hostile(self):
@@ -696,6 +703,80 @@ class AttachmentTest(unittest.TestCase):
 def google_error(status: int, reason: str, message: str) -> HttpError:
     body = {"error": {"code": status, "message": message, "errors": [{"reason": reason, "message": message}]}}
     return HttpError(httplib2.Response({"status": status}), json.dumps(body).encode())
+
+
+class FullExportBackfillTest(unittest.TestCase):
+    """A full export with --attachments keeps metadata only: fetching every part
+    is a backfill, the operator's call (c75385 A5; security c100790 on #11557)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.staging = Path(self.tmp.name) / "staging"
+        self.out = io.StringIO()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def api(self, state, history=None):
+        svc = FakeService(state, history)
+        return gmail_pull.GmailApi(svc, progress=gmail_pull.Progress(out=self.out)), svc
+
+    def pull(self, a, now=NOW, **kw):
+        return gmail_pull.run_pull(a, self.staging, now=now, attachments=True, disk_free=lambda path: 10**12, **kw)
+
+    def assert_skipped(self, summary, svc):
+        self.assertEqual(summary["mode"], "full")
+        self.assertNotIn("messages.attachments.get", svc.calls)
+        run = Path(summary["run_dir"])
+        self.assertFalse((run / gmail_pull.ATTACHMENTS_DIR).exists())
+        self.assertFalse((run / gmail_pull.LINKS_NAME).exists())
+        manifest = json.loads((run / gmail_pull.MANIFEST_NAME).read_text("utf-8"))
+        self.assertEqual([r["kind"] for r in manifest["records"]], ["message_export"])
+        self.assertEqual((summary["att_parts"], summary["att_skipped_full"]), (1, 1))
+        self.assertNotIn("att_fetched", summary)
+        self.assertIn("a backfill needs --attachments-on-full", self.out.getvalue())
+        # The metadata stays in the sealed export.
+        export = load_export(summary["run_dir"])
+        atts = [x for m in export["messages"] for x in m["attachments"]]
+        self.assertEqual([x["part_id"] for x in atts], ["1"])
+
+    def test_an_expired_history_id_keeps_metadata_only(self):
+        self.staging.mkdir(parents=True)
+        (self.staging / gmail_pull.STATE_NAME).write_text(json.dumps({"history_id": "800"}))
+        a, svc = self.api("s2", FIXTURE["history_s1_to_s2"])
+        summary = self.pull(a)
+        self.assertEqual(summary["fallback"], "history_expired")
+        self.assert_skipped(summary, svc)
+
+    def test_no_state_keeps_metadata_only(self):
+        a, svc = self.api("s1")
+        summary = self.pull(a)
+        self.assertIsNone(summary["fallback"])
+        self.assert_skipped(summary, svc)
+
+    def test_an_incremental_run_still_fetches(self):
+        a, _ = self.api("s1")
+        first = self.pull(a)
+        self.assertEqual(first["att_skipped_full"], 1)
+        a2, svc2 = self.api("s2", FIXTURE["history_s1_to_s2"])
+        summary = self.pull(a2, now=LATER)
+        self.assertEqual(summary["mode"], "incremental")
+        self.assertEqual(svc2.calls.count("messages.attachments.get"), 1)
+        self.assertEqual(summary["att_fetched"], 1)
+        self.assertNotIn("att_skipped_full", summary)
+        self.assertTrue((Path(summary["run_dir"]) / gmail_pull.LINKS_NAME).exists())
+
+    def test_the_override_fetches_on_a_full_export(self):
+        a, svc = self.api("s1")
+        summary = self.pull(a, attachments_on_full=True)
+        self.assertEqual(summary["mode"], "full")
+        self.assertEqual(svc.calls.count("messages.attachments.get"), 1)
+        self.assertEqual(summary["att_fetched"], 1)
+        self.assertNotIn("att_skipped_full", summary)
+
+    def test_the_override_alone_is_refused(self):
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            gmail_pull.main(["--attachments-on-full"])
 
 
 class FakeClock:
