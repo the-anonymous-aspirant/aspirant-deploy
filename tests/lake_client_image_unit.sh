@@ -71,11 +71,29 @@ fi
 # read-only by the compose service (#5366) — not installed at build time, which
 # reached extensions.duckdb.org and died on the offline cell. The mount is the
 # load-bearing wiring: without it the client LOADs nothing and ingest/verify die.
-if grep -qE ':/root/\.duckdb/extensions:ro' "$COMPOSE"; then
+# Short syntax (`src:/root/.duckdb/extensions:ro`) or the long form
+# (system_3 #15447: `create_host_path: false` so a missing host path is
+# refused instead of created as root) both count; either way read-only.
+if python3 - "$COMPOSE" <<'PY'
+import sys
+import yaml
+
+spec = (yaml.safe_load(open(sys.argv[1])) or {}).get("services", {}).get("duckdb") or {}
+ok = False
+for v in spec.get("volumes") or []:
+    if isinstance(v, str):
+        if v.endswith(":/root/.duckdb/extensions:ro"):
+            ok = True
+    elif isinstance(v, dict):
+        if v.get("target") == "/root/.duckdb/extensions" and v.get("type") == "bind" and v.get("read_only"):
+            ok = True
+sys.exit(0 if ok else 1)
+PY
+then
   pass "compose mounts the host duckdb extension cache read-only into the client"
 else
   fail "compose does not mount the duckdb extension cache into the client" \
-       "the duckdb service must bind \${LAKE_DUCKDB_EXT_DIR:-\${HOME}/.duckdb/extensions} to /root/.duckdb/extensions:ro (#5366)"
+       "the duckdb service must bind \${LAKE_DUCKDB_EXT_DIR:-\${HOME}/.duckdb/extensions} read-only to /root/.duckdb/extensions, short or long syntax (#5366, #15447)"
 fi
 
 # The build must NOT reach extensions.duckdb.org — an install_extension on a RUN
