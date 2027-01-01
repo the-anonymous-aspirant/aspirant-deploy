@@ -30,6 +30,7 @@ import catalog  # noqa: E402
 # envelope format itself (mounted at /work/kek), not a copy of its bytes.
 import skeleton_content  # noqa: E402
 import layout  # noqa: E402
+from probe import round_trip_probe  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "kek"))
 from dek_envelope import AOBJ_MAGIC  # noqa: E402
 
@@ -95,15 +96,14 @@ con.execute(
 )
 
 # --- 1. bucket round-trip, in each layer bucket -----------------------------
+# The probe is not catalogued, so leaving it behind turns verify-at-rest's
+# check 7 and restore-test's check 4 — both "every raw-bucket object has a
+# catalog row" — red on every run (system_3 #15399). round_trip_probe deletes
+# it after reading it back, and its own failure is a check in its own right.
 for _bucket in LAYER_BUCKETS:
-    probe = f"s3://{_bucket}/_probe/round_trip.parquet"
-    con.execute(f"COPY (SELECT 42 AS answer, 'synthetic probe' AS note) TO '{probe}'")
-    row = con.execute(f"SELECT answer, note FROM read_parquet('{probe}')").fetchone()
-    check(
-        f"Garage bucket {_bucket} round-trips an object",
-        row == (42, "synthetic probe"),
-        f"read back {row!r} from {probe}",
-    )
+    read_ok, read_detail, delete_ok, delete_detail = round_trip_probe(con, s3, _bucket)
+    check(f"Garage bucket {_bucket} round-trips an object", read_ok, read_detail)
+    check(f"Garage bucket {_bucket} leaves no probe object behind", delete_ok, delete_detail)
 
 # --- 2. DuckLake catalog is queryable ------------------------------------
 # DATA_INLINING_ROW_LIMIT 0 is load-bearing, not tidiness. DuckLake inlines
