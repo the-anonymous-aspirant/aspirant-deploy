@@ -36,6 +36,7 @@
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
+. tests/unit_python.sh
 
 COMPOSE=docker-compose.lake-skeleton.yml
 DOCKERFILE=Dockerfile-LakeDuckDB
@@ -118,16 +119,17 @@ else
     # exactly as docker-compose.lake-skeleton.yml mounts them at run time
     # (#5366). --network none stays: a LOAD that succeeds here proves the mount
     # supplies the extension without any fetch from extensions.duckdb.org.
-    EXT_DIR="${LAKE_DUCKDB_EXT_DIR:-$HOME/.duckdb/extensions}"
-    if [ ! -d "$EXT_DIR" ]; then
-      skip "host duckdb extension cache ${EXT_DIR} absent; extension LOAD was NOT checked"
+    EXT_DIR="$(lake_duckdb_ext_dir)" || EXT_DIR=""
+    if [ -z "$EXT_DIR" ]; then
+      skip "host duckdb extension cache absent; extension LOAD was NOT checked"
+    else
+      docker run --rm --network none \
+        -v "$PWD:/repo:ro" \
+        -v "${EXT_DIR}:/root/.duckdb/extensions:ro" \
+        --entrypoint python \
+        "$IMAGE" \
+        /repo/tests/lake_client_image_probe.py || fails=$((fails + 1))
     fi
-    docker run --rm --network none \
-      -v "$PWD:/repo:ro" \
-      -v "${EXT_DIR}:/root/.duckdb/extensions:ro" \
-      --entrypoint python \
-      "$IMAGE" \
-      /repo/tests/lake_client_image_probe.py || fails=$((fails + 1))
   fi
 fi
 
