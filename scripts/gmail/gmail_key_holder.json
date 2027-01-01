@@ -3,5 +3,5 @@
   "timezone": "UTC",
   "socket_dir": "/run/gmail-holder",
   "staging_dir": "/staging",
-  "attachments": false
+  "attachments": true
 }
