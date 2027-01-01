@@ -50,10 +50,25 @@ MOVED="$ROOT/$LAYERS_RUN_DIR/moved-from.env"
 REMOVED="$ROOT/$LAYERS_RUN_DIR/removed.env"
 
 # --- stubs --------------------------------------------------------------------
+# A sentinel secret: every case asserts it reaches no argv and no output.
+SECRET="s3cr3t-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
 compose() {
   echo "compose $*" >> "$CALLS"
   case " $* " in
     *" run "*)
+      # What the client would be handed: the mode of the creds file and
+      # whether it carries the secret.
+      local a creds=""
+      for a in "$@"; do
+        case "$a" in *":/secrets/creds:ro") creds="${a%%:/secrets/creds:ro}" ;; esac
+      done
+      if [ -n "$creds" ] && [ -f "$creds" ]; then
+        stat -c '%a' "$creds" > "$TMPDIR_TEST/creds-mode"
+        grep -c "^AWS_SECRET_ACCESS_KEY=$SECRET\$" "$creds" > "$TMPDIR_TEST/creds-secret"
+        grep -c "^AWS_ACCESS_KEY_ID=GKremover\$" "$creds" > "$TMPDIR_TEST/creds-id"
+        stat -c '%a' "$(dirname "$creds")" > "$TMPDIR_TEST/scratch-mode"
+        echo "$(dirname "$creds")" > "$TMPDIR_TEST/scratch-path"
+      fi
       [ -z "${FAKE_RUN_DIES:-}" ] || exit 7
       return "${FAKE_RUN_RC:-0}"
       ;;
@@ -70,37 +85,50 @@ docker() {
   return "${FAKE_DOCKER_RC:-0}"
 }
 # garage_cli records each call and keeps just enough state, within one run,
-# to answer key info/create/delete and bucket delete/info/list consistently:
-# KEY_CREATED tracks the throwaway key's lifecycle, DELETED_BUCKETS what
-# `bucket delete` has removed so far.
-KEY_CREATED=0
+# to answer key list/create/delete and bucket delete/info/list consistently:
+# $KEY_FLAG (a file: `key create` runs in a command substitution, so a
+# variable set there would be lost) tracks the throwaway key's lifecycle,
+# DELETED_BUCKETS what `bucket delete` has removed so far. Its `key list` and `key create` print
+# what Garage v2.3.0 prints (measured 2027-01-01).
+KEY_FLAG="$TMPDIR_TEST/key-created"
+LIST_FAILS_NEXT="$TMPDIR_TEST/list-fails-next"
+key_exists() { [ -f "$KEY_FLAG" ]; }
 DELETED_BUCKETS=""
 garage_cli() {
   echo "garage $*" >> "$CALLS"
   case "$*" in
-    "key info $REMOVER_KEY_NAME --show-secret")
-      printf 'Key ID:     %s\nSecret key: %s\n' "${FAKE_KEY_ID:-GKremover}" "${FAKE_KEY_SECRET:-stubsecret}"
+    "key list")
+      [ -z "${FAKE_LIST_RC:-}" ] || return "$FAKE_LIST_RC"
+      [ ! -f "$LIST_FAILS_NEXT" ] || return 1
+      echo "ID                          Created     Name           Expiration"
+      echo "GKstanding000000000000001  2027-01-01  lake-skeleton  never"
+      local id
+      for id in ${FAKE_STALE_IDS:-}; do echo "$id  2027-01-01  $REMOVER_KEY_NAME  never"; done
+      echo "GKother0000000000000000001  2027-01-01  ${REMOVER_KEY_NAME}-not  never"
+      ! key_exists || echo "GKremover  2027-01-01  $REMOVER_KEY_NAME  never"
       return 0
-      ;;
-    "key info $REMOVER_KEY_NAME")
-      if [ -n "${FAKE_KEY_EXISTS:-}" ] || [ "$KEY_CREATED" = "1" ]; then
-        printf 'Key ID:     %s\n' "${FAKE_KEY_ID:-GKremover}"
-        return 0
-      fi
-      return 1
       ;;
     "key create $REMOVER_KEY_NAME")
       [ -z "${FAKE_KEY_CREATE_RC:-}" ] || return "$FAKE_KEY_CREATE_RC"
-      KEY_CREATED=1
+      : > "$KEY_FLAG"
+      echo "==== ACCESS KEY INFORMATION ===="
+      [ -n "${FAKE_CREATE_NO_ID:-}" ] || echo "Key ID:              GKremover"
+      echo "Key name:            $REMOVER_KEY_NAME"
+      echo "Secret key:          $SECRET"
       return 0
       ;;
     "key delete --yes "*)
       [ -z "${FAKE_KEY_DELETE_RC:-}" ] || return "$FAKE_KEY_DELETE_RC"
-      KEY_CREATED=0
+      [ -n "${FAKE_KEY_LINGERS:-}" ] || rm -f "$KEY_FLAG"
+      # A list that fails only once the key is deleted.
+      [ -z "${FAKE_LIST_FAILS_AFTER_DELETE:-}" ] || : > "$LIST_FAILS_NEXT"
       return 0
       ;;
     "bucket allow --read --write "*)
       return "${FAKE_ALLOW_RC:-0}"
+      ;;
+    "bucket deny --read --write --owner "*)
+      return "${FAKE_DENY_RC:-0}"
       ;;
     "bucket cleanup-incomplete-uploads --older-than 1s "*)
       return "${FAKE_CLEANUP_RC:-0}"
@@ -113,6 +141,11 @@ garage_cli() {
     "bucket info "*)
       local b="${*: -1}"
       case " $DELETED_BUCKETS " in *" $b "*) [ "$b" != "${FAKE_INFO_STILL_OK:-}" ] && return 1 ;; esac
+      printf '==== BUCKET INFORMATION ====\nGlobal alias:    %s\n\n' "$b"
+      echo "==== KEYS FOR THIS BUCKET ===="
+      echo "Permissions  Access key    Local aliases"
+      [ "$b" != "${FAKE_KEYS_LEFT:-}" ] || echo "RW           GKstanding000000000000001  lake-skeleton"
+      ! key_exists || echo "RW           GKremover  $REMOVER_KEY_NAME"
       return 0
       ;;
     "bucket list")
@@ -134,15 +167,23 @@ reset() {
   mkdir -p "$ROOT/$LAYERS_RUN_DIR"
   printf 'MOVE_OLD_BUCKET=%s\nMOVE_OLD_LANDING_BUCKET=%s\n' "$OLD" "$OLD_UPLOAD" > "$MOVED"
   : > "$CALLS"
-  KEY_CREATED=0
+  rm -f "$KEY_FLAG" "$LIST_FAILS_NEXT"
   DELETED_BUCKETS=""
+  rm -f "$TMPDIR_TEST"/creds-* "$TMPDIR_TEST"/scratch-*
   unset FAKE_RUN_RC FAKE_RUN_DIES FAKE_RUNNING FAKE_DOCKER_RC FAKE_ALLOW_RC FAKE_LOCK_RC \
-        FAKE_KEY_EXISTS FAKE_KEY_ID FAKE_KEY_SECRET FAKE_KEY_CREATE_RC FAKE_KEY_DELETE_RC \
+        FAKE_STALE_IDS FAKE_LIST_RC FAKE_LIST_FAILS_AFTER_DELETE FAKE_KEY_CREATE_RC FAKE_CREATE_NO_ID \
+        FAKE_KEY_DELETE_RC FAKE_KEY_LINGERS FAKE_DENY_RC FAKE_KEYS_LEFT \
         FAKE_CLEANUP_RC FAKE_DELETE_RC FAKE_INFO_STILL_OK FAKE_LIST_STILL_NAMES
 }
 calls() { grep -c -- "$1" "$CALLS"; }
 line_of() { grep -n -m1 -- "$1" "$CALLS" | cut -d: -f1; }
-run_remove() { RC=0; OUT="$( remove_old_buckets "$@" 2>&1 )" || RC=$?; }
+ALL_CALLS="$TMPDIR_TEST/all-calls"
+ALL_OUT="$TMPDIR_TEST/all-out"
+: > "$ALL_CALLS"; : > "$ALL_OUT"
+run_remove() {
+  RC=0; OUT="$( remove_old_buckets "$@" 2>&1 )" || RC=$?
+  cat "$CALLS" >> "$ALL_CALLS"; printf '%s\n' "$OUT" >> "$ALL_OUT"
+}
 nothing_reached() {
   check "$1: refuses" "1" "$RC"
   check "$1: starts nothing" "0" "$(calls '^compose')"
@@ -188,25 +229,51 @@ reset; FAKE_LOCK_RC=1 run_remove
 check "the catalog lock refused: refuses" "1" "$RC"
 check "and creates no key" "0" "$(calls 'key create')"
 
-reset; FAKE_KEY_EXISTS=1 run_remove
-check "a stale remover key already exists: refuses" "1" "$RC"
-check "and names it" "1" "$(grep -c "$REMOVER_KEY_NAME" <<<"$OUT")"
+reset; FAKE_STALE_IDS="GKstale1 GKstale2" run_remove
+check "a stale remover key already exists (two, sharing the name): refuses" "1" "$RC"
+check "and gives the delete for each by its id" "2" "$(grep -c 'garage key delete --yes GKstale[12]' <<<"$OUT")"
 check "and does not try to create it" "0" "$(calls 'key create')"
 check "and grants nothing" "0" "$(calls 'bucket allow')"
+check "a key whose name only starts with the remover's is not stale" "0" "$(grep -c 'GKother' <<<"$OUT")"
+
+reset; FAKE_LIST_RC=1 run_remove
+check "'garage key list' cannot be read: refuses, not read as no stale key" "1" "$RC"
+check "and does not try to create the key" "0" "$(calls 'key create')"
 
 reset; FAKE_KEY_CREATE_RC=1 run_remove
 check "the key cannot be created: refuses" "1" "$RC"
 check "and grants nothing" "0" "$(calls 'bucket allow')"
+check "and leaves no scratch directory" "0" "$([ -e "$ROOT/$LAYERS_RUN_DIR/remove-scratch" ] && echo 1 || echo 0)"
+
+reset; FAKE_CREATE_NO_ID=1 run_remove
+check "a create that prints no id: refuses" "1" "$RC"
+check "and grants nothing" "0" "$(calls 'bucket allow')"
+check "and still deletes the key it made, found by name" "1" "$(calls 'key delete --yes GKremover')"
 
 # --- a run that finishes ---------------------------------------------------------
 
 reset; run_remove
 check "a run that finishes returns 0" "0" "$RC"
-check "the grant is read and write, never --owner, on the old upload bucket" "1" \
-  "$(grep -cx "garage bucket allow --read --write $OLD_UPLOAD --key $REMOVER_KEY_NAME" "$CALLS")"
+check "the grant is read and write, never --owner, to the key's id, on the old upload bucket" "1" \
+  "$(grep -cx "garage bucket allow --read --write $OLD_UPLOAD --key GKremover" "$CALLS")"
 check "and on the old lake bucket" "1" \
-  "$(grep -cx "garage bucket allow --read --write $OLD --key $REMOVER_KEY_NAME" "$CALLS")"
-check "no --owner is ever granted" "0" "$(grep -c -- '--owner' "$CALLS")"
+  "$(grep -cx "garage bucket allow --read --write $OLD --key GKremover" "$CALLS")"
+check "and on nothing else" "2" "$(calls 'bucket allow')"
+check "no --owner is ever granted" "0" "$(grep -c -- 'allow.*--owner' "$CALLS")"
+check "the client is handed the secret in a 0600 file" "600" "$(cat "$TMPDIR_TEST/creds-mode" 2>/dev/null)"
+check "in a 0700 scratch directory" "700" "$(cat "$TMPDIR_TEST/scratch-mode" 2>/dev/null)"
+check "carrying the new key's id and secret" "1 1" \
+  "$(cat "$TMPDIR_TEST/creds-id" 2>/dev/null) $(cat "$TMPDIR_TEST/creds-secret" 2>/dev/null)"
+check "which is gone once the run ends" "0" \
+  "$([ -e "$(cat "$TMPDIR_TEST/scratch-path" 2>/dev/null)" ] && echo 1 || echo 0)"
+check "the client container is --rm" "1" "$(grep -c '^compose --profile client run --rm ' "$CALLS")"
+check "the key is proven gone by 'garage key list' after its delete" "1" "$(
+  d="$(line_of 'key delete')"; l="$(grep -n 'garage key list' "$CALLS" | tail -1 | cut -d: -f1)"
+  [ -n "$d" ] && [ -n "$l" ] && [ "$d" -lt "$l" ] && echo 1)"
+check "every standing key is denied on both old buckets before they are deleted" "8" "$(
+  x="$(line_of 'bucket delete')"
+  head -n "$x" "$CALLS" | grep -c -- '^garage bucket deny --read --write --owner lake-skeleton-\(bronze\|staging\) --key ')"
+check "and 'bucket info' shows no key on either" "2" "$(grep -c 'no key holds a grant on it' <<<"$OUT")"
 check "the check/delete is handed both old buckets" "1" \
   "$(grep -c -- "--old-bucket $OLD --old-upload-bucket $OLD_UPLOAD" "$CALLS")"
 check "bootstrap, then the key, then the grant, then the run, then the key delete" "1" "$(
@@ -246,7 +313,29 @@ check "and the key is still deleted" "1" "$(calls 'key delete --yes GKremover')"
 reset; FAKE_KEY_DELETE_RC=1 run_remove
 check "a key delete that fails: returns 1" "1" "$RC"
 check "and warns the key may still exist" "1" "$(grep -c '^WARNING: the throwaway key' <<<"$OUT")"
-check "and names it by id" "1" "$(grep -c 'GKremover' <<<"$OUT")"
+check "and names it by id" "1" "$(grep -c 'garage key delete --yes GKremover' <<<"$OUT")"
+check "and deletes no bucket" "0" "$(calls 'bucket delete')"
+check "and writes no removed.env" "0" "$([ -f "$REMOVED" ] && echo 1 || echo 0)"
+
+reset; FAKE_KEY_LINGERS=1 run_remove
+check "a key delete that returns 0 but 'key list' still names the key: returns 1" "1" "$RC"
+check "and warns" "1" "$(grep -c '^WARNING: the throwaway key' <<<"$OUT")"
+check "and deletes no bucket" "0" "$(calls 'bucket delete')"
+
+reset; FAKE_LIST_FAILS_AFTER_DELETE=1 run_remove
+check "a 'key list' that fails after the delete: returns 1, not read as gone" "1" "$RC"
+check "and warns" "1" "$(grep -c '^WARNING: the throwaway key' <<<"$OUT")"
+check "and deletes no bucket" "0" "$(calls 'bucket delete')"
+
+reset; FAKE_KEYS_LEFT="$OLD" run_remove
+check "a key still granted on an old bucket after the revoke: refuses" "1" "$RC"
+check "and names it" "1" "$(grep -c "a key still holds a grant on the old bucket $OLD" <<<"$OUT")"
+check "and says to run remove-old-buckets again" "1" "$(grep -c 'then run remove-old-buckets again' <<<"$OUT")"
+check "and deletes no bucket" "0" "$(calls 'bucket delete')"
+
+reset; FAKE_DENY_RC=1 run_remove
+check "a deny that fails: refuses" "1" "$RC"
+check "and deletes no bucket" "0" "$(calls 'bucket delete')"
 
 # --- the removal stops if a bucket cannot be proven gone ---------------------------
 
@@ -260,6 +349,13 @@ reset; FAKE_LIST_STILL_NAMES="$OLD_UPLOAD" run_remove
 check "a delete still named in 'bucket list': refuses" "1" "$RC"
 check "and names it" "1" "$(grep -c "still named in 'garage bucket list'" <<<"$OUT")"
 
+# --- no secret anywhere ------------------------------------------------------------
+
+check "the secret reached no garage, docker or compose argv in any case" "0" "$(grep -c -- "$SECRET" "$ALL_CALLS")"
+check "and no output line in any case" "0" "$(grep -c -- "$SECRET" "$ALL_OUT")"
+check "(and the cases did create it: the check is not vacuous)" "1" \
+  "$([ "$(grep -c 'key create' "$ALL_CALLS")" -gt 0 ] && echo 1)"
+
 # --- the usage text -------------------------------------------------------------
 
 range="$(grep -o "sed -n '3,[0-9]*p'" scripts/lake-skeleton.sh | head -1 | grep -o '3,[0-9]*')"
@@ -268,6 +364,10 @@ check "the usage text names remove-old-buckets" "1" "$(grep -c 'lake-skeleton.sh
 check "and ends at the end of its block, not inside an entry" "#" "$(sed -n "$((${range#3,} + 1))p" scripts/lake-skeleton.sh)"
 check "the dispatch routes remove-old-buckets to the verb" "1" \
   "$(grep -c 'remove_old_buckets || exit 1' scripts/lake-skeleton.sh)"
+check "and layout_check runs for it: it is not among the exempt verbs" "0" \
+  "$(grep -E '^  ""\|[a-z|-]+\) ;;$' scripts/lake-skeleton.sh | grep -c 'remove-old-buckets')"
+check "(the exempt-verb line is found, so that is not vacuous)" "1" \
+  "$(grep -cE '^  ""\|move\|move-layers\|status\|down\|destroy\) ;;$' scripts/lake-skeleton.sh)"
 
 # --- suite 2 (container): the check and the delete themselves ----------------------
 

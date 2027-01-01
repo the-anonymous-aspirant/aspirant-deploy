@@ -2163,17 +2163,19 @@ restore_rows() {
 #      names both old buckets, and neither is also a current layer bucket;
 #   2. takes the promotion lock, starts garage and the catalog, and refuses
 #      while a lake writer runs, as move-layers and restore-rows do;
-#   3. refuses if a key named $REMOVER_KEY_NAME already exists: a previous
-#      run may have died before its trap ran;
+#   3. refuses if `garage key list` names a key $REMOVER_KEY_NAME already, or
+#      cannot be read: a previous run may have died before its trap ran;
 #   4. creates that key, read and write on the two old buckets only, no
-#      standing key ever touched. From this moment an EXIT trap deletes the
-#      key by its id, which takes every grant of it with it;
+#      standing key ever touched, its secret in one 0600 file in a scratch
+#      directory. From this moment an EXIT trap deletes the key by its id,
+#      which takes every grant of it with it;
 #   5. runs scripts/lake/remove_old_buckets.py in the client, which checks
 #      every object in both old buckets against move-layers' and every
 #      restore-rows run's record, and deletes nothing if either bucket holds
 #      one the record does not clear. Only once both check clean does it
 #      delete every object, the old upload bucket first;
-#   6. the key deleted, proven gone;
+#   6. the key deleted, proven gone (`garage key list` names no
+#      $REMOVER_KEY_NAME), and `bucket info` on each old bucket lists no key;
 #   7. the old upload bucket's unfinished uploads cleared, then the bucket
 #      itself deleted and proven gone (`bucket info` fails and `bucket list`
 #      does not name it); then the old lake bucket the same way;
@@ -2183,15 +2185,35 @@ restore_rows() {
 # object gone deletes it by name, as a separate act.
 REMOVER_KEY_NAME="lake-skeleton-remover"
 
+# remover_keys_listed: the ids of every key named $REMOVER_KEY_NAME, one a
+# line, from `garage key list`; 2 when the list cannot be read, so a failed
+# list is never read as "no such key". By the list, not `key info NAME`:
+# measured on Garage v2.3.0 (2027-01-01), key names are not unique (a second
+# `key create` with a name in use succeeds), and `key info NAME` fails with
+# "2 matching keys" once two share it, which would read as no key at all.
+remover_keys_listed() {
+  local list
+  list="$(garage_cli key list 2>/dev/null)" || return 2
+  grep -q '^ID[[:space:]]' <<<"$list" || return 2
+  awk -v n="$REMOVER_KEY_NAME" '$1 ~ /^GK/ && $3 == n {print $1}' <<<"$list"
+}
+
+# Deletes the throwaway key by its id, then proves no key of that name is
+# left (security c101180 conditions 2 and 4). Returns 1, and says so, when
+# the delete fails or the list cannot show the key gone.
 remove_old_buckets_revoke() {
+  local left rc=0
   [ -n "${remover_key_id:-}" ] || return 0
-  if garage_cli key delete --yes "$remover_key_id" >/dev/null 2>&1 &&
-     ! garage_cli key info "$REMOVER_KEY_NAME" >/dev/null 2>&1; then
-    remover_key_id=""
-    return 0
+  if garage_cli key delete --yes "$remover_key_id" >/dev/null 2>&1; then
+    left="$(remover_keys_listed)" || rc=$?
+    if [ "$rc" = "0" ] && [ -z "$left" ]; then
+      remover_key_id=""
+      return 0
+    fi
   fi
   echo "WARNING: the throwaway key $REMOVER_KEY_NAME ($remover_key_id) may still exist;" \
-       "delete it by hand with 'garage key delete --yes $remover_key_id'" >&2
+       "delete it by hand with 'garage key delete --yes $remover_key_id', and check" \
+       "'garage key list' names no $REMOVER_KEY_NAME" >&2
   return 1
 }
 
@@ -2212,9 +2234,23 @@ bucket_gone_check() {
   return 0
 }
 
+# remove_old_buckets_end SCRATCH: the scratch directory and the key gone,
+# and the traps put back to the script's own. The traps are reset before
+# every return once they are set: they close over $scratch, a local that
+# stops existing once remove_old_buckets returns, and under `set -u` a trap
+# left pointing at it would read an unbound variable.
+remove_old_buckets_end() {
+  local ok=0
+  rm -rf -- "$1"
+  remove_old_buckets_revoke || ok=1
+  trap '_cleanup_kek_file' EXIT
+  trap '_cleanup_kek_file; exit 130' INT TERM
+  return "$ok"
+}
+
 remove_old_buckets() {
   local moved="$ROOT/$LAYERS_RUN_DIR/moved-from.env" removed="$ROOT/$LAYERS_RUN_DIR/removed.env"
-  local old_bucket old_upload lock running rc b scratch key_id secret
+  local old_bucket old_upload lock running rc b scratch created secret stale
 
   # 1. Refusals. Nothing is started, created or granted before these pass.
   if [ -f "$removed" ]; then
@@ -2268,60 +2304,84 @@ remove_old_buckets() {
 
   # 3. Refuse a stale remover key first (security c101180 condition 2): the
   # trap below cannot fire on SIGKILL, an OOM kill or a host crash.
-  if garage_cli key info "$REMOVER_KEY_NAME" >/dev/null 2>&1; then
+  rc=0
+  stale="$(remover_keys_listed)" || rc=$?
+  if [ "$rc" != "0" ]; then
+    echo "refusing: cannot read 'garage key list', so a stale $REMOVER_KEY_NAME cannot be" \
+         "ruled out; nothing was created or granted" >&2
+    return 1
+  fi
+  if [ -n "$stale" ]; then
     echo "refusing: a key named $REMOVER_KEY_NAME already exists; a previous run may have died" \
-         "before its trap ran. Find its id with 'garage key info $REMOVER_KEY_NAME', delete it" \
-         "with 'garage key delete --yes <id>', then run remove-old-buckets again. Nothing was" \
-         "created or granted." >&2
+         "before its trap ran. Delete each by its id, then run remove-old-buckets again:" >&2
+    printf '  garage key delete --yes %s\n' $stale >&2
+    echo "Nothing was created or granted." >&2
     return 1
   fi
 
-  # 4. The throwaway key. The trap is set before it is created, so even a
-  # key that half-applied its grants is deleted.
-  if ! garage_cli key create "$REMOVER_KEY_NAME" >/dev/null; then
-    echo "refusing: cannot create $REMOVER_KEY_NAME; nothing was granted or deleted" >&2
+  # 4. The throwaway key, into a scratch directory the trap deletes. Its id
+  # and secret are read once, from `key create`'s own output: the id names
+  # this key and no other even if a second key took the name meanwhile. The
+  # secret goes straight to one 0600 file and the variables are blanked
+  # (security c101180 condition 1, as restore-test's capture). The trap is
+  # set before the key exists, so it deletes even a half-granted key.
+  scratch="$ROOT/$LAYERS_RUN_DIR/remove-scratch"
+  rm -rf -- "$scratch"
+  if ! ( umask 077; mkdir -p -- "$scratch" ); then
+    echo "refusing: cannot make $scratch; nothing was created or granted" >&2
     return 1
   fi
-  remover_key_id="$(garage_cli key info "$REMOVER_KEY_NAME" 2>/dev/null | awk '/Key ID:/ {print $3}')"
-  trap 'remove_old_buckets_revoke; _cleanup_kek_file' EXIT
-  trap 'remove_old_buckets_revoke; _cleanup_kek_file; exit 130' INT TERM
-  if [ -z "$remover_key_id" ]; then
-    echo "refusing: cannot read $REMOVER_KEY_NAME's id; nothing was granted or deleted" >&2
-    remove_old_buckets_revoke
+  remover_key_id=""
+  trap 'rm -rf -- "$scratch"; remove_old_buckets_revoke; _cleanup_kek_file' EXIT
+  trap 'rm -rf -- "$scratch"; remove_old_buckets_revoke; _cleanup_kek_file; exit 130' INT TERM
+  rc=0
+  created="$(garage_cli key create "$REMOVER_KEY_NAME" 2>/dev/null)" || rc=$?
+  remover_key_id="$(awk '/^Key ID:/ {print $3}' <<<"$created")"
+  secret="$(awk '/^Secret key:/ {print $3}' <<<"$created")"
+  created=""
+  if [ "$rc" != "0" ] || [ -z "$remover_key_id" ] || [ -z "$secret" ]; then
+    secret=""
+    if [ -z "$remover_key_id" ]; then
+      # A create that printed no id may still have made the key: find it by
+      # name, now that no stale one can share it.
+      remover_key_id="$(remover_keys_listed 2>/dev/null | head -n 1)"
+    fi
+    echo "refusing: cannot create $REMOVER_KEY_NAME or read its id and secret;" \
+         "nothing was granted or deleted" >&2
+    remove_old_buckets_end "$scratch"
     return 1
   fi
+  # The redirect is inside the subshell: opened outside it, the file would
+  # be made under the caller's umask, not 077.
+  ( umask 077
+    { printf 'LAKE_S3_ENDPOINT=garage:3900\nLAKE_S3_REGION=garage\n'
+      printf 'AWS_ACCESS_KEY_ID=%s\nAWS_SECRET_ACCESS_KEY=%s\n' "$remover_key_id" "$secret"
+    } >"$scratch/creds"
+  )
+  rc=$?
+  secret=""
+  if [ "$rc" != "0" ]; then
+    echo "refusing: cannot write $scratch/creds; nothing was granted or deleted" >&2
+    remove_old_buckets_end "$scratch"
+    return 1
+  fi
+
   # Read and write only, never --owner (security c101180 condition 3): the
-  # key only has to delete objects, not the buckets themselves.
-  if ! garage_cli bucket allow --read --write "$old_upload" --key "$REMOVER_KEY_NAME" >/dev/null ||
-     ! garage_cli bucket allow --read --write "$old_bucket" --key "$REMOVER_KEY_NAME" >/dev/null; then
+  # key only has to delete objects, not the buckets themselves. Granted to
+  # the id, not the name.
+  if ! garage_cli bucket allow --read --write "$old_upload" --key "$remover_key_id" >/dev/null ||
+     ! garage_cli bucket allow --read --write "$old_bucket" --key "$remover_key_id" >/dev/null; then
     echo "refusing: cannot grant $REMOVER_KEY_NAME on the old buckets; nothing was deleted" >&2
-    remove_old_buckets_revoke
+    remove_old_buckets_end "$scratch"
     return 1
   fi
   echo "granted: $REMOVER_KEY_NAME may read and write the old buckets '$old_upload' and" \
        "'$old_bucket' until this run ends"
 
   # 5. The check, then the delete, in the client. The secret reaches it as
-  # one 0600 file, read in-process, never through the container's
-  # environment (security c101180 condition 1; as lake_restore_compare.py's
-  # CREDS_PATH). No credential is in an argv, a log or this shell's output.
-  scratch="$ROOT/$LAYERS_RUN_DIR/remove-scratch"
-  rm -rf -- "$scratch"
-  if ! mkdir -p -- "$scratch"; then
-    echo "refusing: cannot make $scratch; nothing was deleted" >&2
-    remove_old_buckets_revoke
-    return 1
-  fi
-  trap 'rm -rf -- "$scratch"; remove_old_buckets_revoke; _cleanup_kek_file' EXIT
-  trap 'rm -rf -- "$scratch"; remove_old_buckets_revoke; _cleanup_kek_file; exit 130' INT TERM
-  key_id="$(garage_cli key info "$REMOVER_KEY_NAME" --show-secret | awk '/Key ID:/ {print $3}')"
-  secret="$(garage_cli key info "$REMOVER_KEY_NAME" --show-secret | awk '/Secret key:/ {print $3}')"
-  ( umask 077
-    printf 'LAKE_S3_ENDPOINT=garage:3900\nLAKE_S3_REGION=garage\n' >"$scratch/creds"
-    printf 'AWS_ACCESS_KEY_ID=%s\nAWS_SECRET_ACCESS_KEY=%s\n' "$key_id" "$secret" >>"$scratch/creds"
-  )
-  secret=""
-
+  # the one 0600 file, mounted read-only and read in-process, never through
+  # the container's environment or an argv (as lake_restore_compare.py's
+  # CREDS_PATH); the container is --rm.
   rc=0
   compose --profile client run --rm \
     -v "$scratch/creds:/secrets/creds:ro" \
@@ -2331,19 +2391,12 @@ remove_old_buckets() {
       --old-bucket "$old_bucket" --old-upload-bucket "$old_upload" --run-dir /records \
       || rc=$?
 
-  # 6. The grant and the key back, proven gone, whatever the script did. The
-  # trap is reset before every return from here on: it closes over $scratch,
-  # a local that stops existing once this function returns, so a trap left
-  # pointing at it would read an unbound variable under `set -u`.
-  if ! remove_old_buckets_revoke; then
-    rm -rf -- "$scratch"
-    trap '_cleanup_kek_file' EXIT
-    trap '_cleanup_kek_file; exit 130' INT TERM
-    return 1
-  fi
-  rm -rf -- "$scratch"
-  trap '_cleanup_kek_file' EXIT
-  trap '_cleanup_kek_file; exit 130' INT TERM
+  # 6. The key deleted by its id and proven gone, whatever the script did;
+  # then `bucket info` on each old bucket must list no key at all, the
+  # standing keys' grants re-denied first (move-layers took them; a deny on a
+  # grant not held returns 0 on v2.3.0).
+  remove_old_buckets_end "$scratch" || return 1
+  OLD_BUCKETS_RERUN=remove-old-buckets old_buckets_revoke "$old_upload" "$old_bucket" || return 1
   if [ "$rc" != "0" ]; then
     echo "the check or the delete stopped (exit $rc); its output says what is unchanged." \
          "Run remove-old-buckets again to resume." >&2
