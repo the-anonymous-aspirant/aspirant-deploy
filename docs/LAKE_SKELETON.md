@@ -316,6 +316,104 @@ scripts/lake-skeleton.sh verify-at-rest
 docker compose --profile explorer up -d explorer-api  # or explorer-decrypt-up if it decrypts
 ```
 
+### Removing the old buckets: `remove-old-buckets` (system_3 #13808)
+
+`remove-old-buckets` deletes the two buckets `move-layers` left behind. They
+are read-only leftovers until this runs: no key has a grant on either
+(`old_buckets_revoke`, above), but their bytes are still on disk, and the old
+upload bucket can still hold a `sensitivity=high` upload as plaintext, waiting
+there since before the move. `scripts/lake/remove_old_buckets.py` does the
+checking and the object deletes, in the duckdb client; the verb fences it and
+does the rest, which needs the host: the throwaway key and the bucket-level
+deletes.
+
+**In order:**
+1. It refuses unless `$ROOT/move-layers/moved-from.env` names both old
+   buckets, and neither is also a current layer bucket.
+2. It takes the promotion lock, starts garage and the catalog, takes the
+   catalog lock, and refuses while a lake writer runs — the same checks
+   `move-layers` and `restore-rows` take.
+3. It refuses if `garage key list` names a key `lake-skeleton-remover`
+   already, or cannot be read: the trap below cannot fire on a kill past it,
+   so a dead run can leave one. The refusal gives `garage key delete --yes
+   <id>` for each. By the list, not `garage key info <name>`: on Garage
+   v2.3.0 key names are not unique (a second `key create` with a name in use
+   succeeds), and `key info <name>` fails once two keys share the name,
+   which would read as no key at all (measured in
+   `tests/lake_remove_old_buckets_garage_unit.sh`).
+4. It creates that key, with **read and write on the two old buckets only**
+   — never `--owner`, since the key only has to delete objects, not the
+   buckets themselves — granted to the key's id. No standing key is ever
+   granted here. The id and the secret are read once, from `key create`'s
+   own output, and the secret goes straight to a 0600 file in a 0700 scratch
+   directory; the shell variable is blanked. From before the key exists an
+   EXIT/INT/TERM trap deletes the scratch directory and the key by its id,
+   which takes every grant of it with it, whatever the run ends with.
+5. `remove_old_buckets.py` checks every object in both old buckets against
+   `move-layers/moves.tsv` and every `restore-rows/*/restore.tsv`: a plain
+   union of what a move or a restore copied, keyed by the old bucket's own
+   key, to the sha256 it hashed before copying. An object not in that
+   record, or whose stored bytes no longer hash to what the record says, is
+   printed with its key and size, and **nothing is deleted, in either
+   bucket.** There is no override: an operator who wants such an object gone
+   deletes it by name, as a separate act (analyst c89744 on #13808: an
+   uncatalogued blob, such as DS-2026-0001's six before #12526 restored their
+   rows, is exactly this case).
+   Only once both check clean does it delete, the old upload bucket first:
+   every object, in batches, re-listing each bucket afterward to confirm
+   nothing is left.
+   The credentials reach this run as that one file, mounted read-only and
+   read by the script, never through the container's environment or an argv
+   (security c98129 on #14251, applied here by c101180 on #13808):
+   `docker inspect` and `/proc/<pid>/environ` show nothing. The container is
+   `--rm`.
+6. The key is deleted by its id and proven gone: `garage key list` is read
+   and names no `lake-skeleton-remover`. A delete that fails, or a list that
+   cannot be read, is not taken as gone: the run stops, exits non-zero, and
+   prints the delete to run by hand. Then `old_buckets_revoke` runs on both
+   old buckets: every standing key's grant re-denied, and `garage bucket
+   info` must list no key at all on either.
+7. The old upload bucket's unfinished multipart uploads are cleared
+   (`garage bucket cleanup-incomplete-uploads`), then the bucket is deleted
+   and proven gone — `garage bucket info` fails **and** `garage bucket list`
+   does not name it; an empty bucket that still exists is not gone. Then the
+   old lake bucket, the same way.
+8. `$ROOT/move-layers/removed.env` is written, naming both old buckets and
+   when. A second run reads it and does nothing.
+
+**If it stops**, read its last lines, fix what they name (most likely: an
+uncatalogued object in one of the old buckets), and run it again. Nothing
+already deleted is re-deleted; nothing already checked clean is re-checked
+from a different starting point, since a bucket either way loses nothing
+until both check clean.
+A run killed past its trap (SIGKILL, an OOM kill, a host crash) can leave the
+throwaway key, and `move-layers/remove-scratch/creds` (0600) beside it, until
+the next run: step 3 refuses on the key and names its delete, and once it is
+deleted the next run's `rm -rf` clears the scratch directory first. Security
+waived a check in `verify` for this (c101236 on #13808): the key is of no use
+to the one user who could read it, who can already drive Garage's admin CLI.
+
+**What "gone" does not cover.** Garage frees the data blocks a deleted bucket
+held through its own block garbage collection, not at `bucket delete`.
+Measured on v2.3.0 (`tests/lake_remove_old_buckets_garage_unit.sh`, which
+prints both): just after the verb finishes, `garage stats` counts no bucket
+and no object of the old pair, but the block manager's RC entries and the
+data directory's size are unchanged, and the `block_ref` row's `GcTodo`
+column holds every block the objects used. So the blocks are queued for
+Garage's GC, not yet freed; when the GC frees them is Garage's schedule,
+not measured here. This does not block the verb: its requirement is that the
+buckets are removed, which Garage's own commands confirm. The old upload
+bucket's plaintext stops existing on disk only once that GC has run; until
+then it is unreachable through any key or bucket, and stays on `/data`'s
+dm-crypt volume (`data_crypt`, layer 1).
+
+**The operator's commands**, from the aspirant-deploy checkout, once V1
+(#13786) and #12526's restore (if it applies to this lake) are done:
+
+```bash
+scripts/lake-skeleton.sh remove-old-buckets   # prints each step and the object counts
+```
+
 ## Backup (system_3 #14250)
 
 `scripts/lake-skeleton.sh backup` takes one restic snapshot of the whole lake.
