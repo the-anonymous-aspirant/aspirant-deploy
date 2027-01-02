@@ -172,8 +172,15 @@ fi
 # present yet this check is skipped rather than paying for a build here.
 if docker compose version >/dev/null 2>&1 && docker image inspect aspirant-lake-duckdb:local >/dev/null 2>&1; then
   MISSING_DIR="$TMPDIR_TEST/missing-ext-dir"
-  if out="$(LAKE_CATALOG_PASSWORD=x LAKE_S3_ACCESS_KEY=x LAKE_S3_SECRET_KEY=x LAKE_DUCKDB_EXT_DIR="$MISSING_DIR" \
-      docker compose -f docker-compose.lake-skeleton.yml -p lake-skeleton-extdir-unit run --no-deps --rm duckdb true 2>&1)"; then
+  # No real credential may reach the container config, even on a regression
+  # where the run succeeds (security, c101710 on system_3 #15447): an empty
+  # --env-file stops compose reading the checkout's .env, and `env -i` stops
+  # it reading credentials exported in the caller's shell.
+  : > "$TMPDIR_TEST/empty.env"
+  CLEAN_ENV=(env -i PATH="$PATH" HOME="$HOME" ${DOCKER_HOST:+DOCKER_HOST="$DOCKER_HOST"}
+    LAKE_CATALOG_PASSWORD=x LAKE_S3_ACCESS_KEY=x LAKE_S3_SECRET_KEY=x)
+  if out="$("${CLEAN_ENV[@]}" LAKE_DUCKDB_EXT_DIR="$MISSING_DIR" \
+      docker compose --env-file "$TMPDIR_TEST/empty.env" -f docker-compose.lake-skeleton.yml -p lake-skeleton-extdir-unit run --no-deps --rm duckdb true 2>&1)"; then
     record no "acceptance: docker refuses a missing LAKE_DUCKDB_EXT_DIR (run unexpectedly succeeded)"
     printf '%s\n' "$out" | sed 's/^/        /'
   else
@@ -189,8 +196,8 @@ if docker compose version >/dev/null 2>&1 && docker image inspect aspirant-lake-
   else
     record yes "acceptance: the missing path was left missing (docker did not create it)"
   fi
-  LAKE_CATALOG_PASSWORD=x LAKE_S3_ACCESS_KEY=x LAKE_S3_SECRET_KEY=x \
-    docker compose -f docker-compose.lake-skeleton.yml -p lake-skeleton-extdir-unit down --remove-orphans >/dev/null 2>&1 || true
+  "${CLEAN_ENV[@]}" \
+    docker compose --env-file "$TMPDIR_TEST/empty.env" -f docker-compose.lake-skeleton.yml -p lake-skeleton-extdir-unit down --remove-orphans >/dev/null 2>&1 || true
 else
   echo "  SKIP  acceptance: docker, or the locally-built aspirant-lake-duckdb:local image, is not available"
 fi
