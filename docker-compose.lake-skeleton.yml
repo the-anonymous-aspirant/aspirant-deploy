@@ -248,7 +248,12 @@ services:
       # and the host path survives image reaps, so a reclaimed image rebuilds
       # and runs offline. Override LAKE_DUCKDB_EXT_DIR only if the operator's
       # duckdb cache is not at the default $HOME/.duckdb/extensions.
-      - ${LAKE_DUCKDB_EXT_DIR:-${HOME}/.duckdb/extensions}:/root/.duckdb/extensions:ro
+      - type: bind
+        source: ${LAKE_DUCKDB_EXT_DIR:-${HOME}/.duckdb/extensions}
+        target: /root/.duckdb/extensions
+        read_only: true
+        bind:
+          create_host_path: false
       # Read-write: the staging promoter's ciphertext spool for a `high`
       # object (#9546-A2). On `/scratch` (LUKS at rest, KEK_CEREMONY.md), its
       # own subdirectory so a reclaim never touches the skeleton's other
@@ -300,7 +305,12 @@ services:
       - ./scripts/kek:/work/kek:ro
       - ./scripts/lake:/work/lake:ro
       # The duckdb extensions, from the host cache, as for `duckdb` (#5366).
-      - ${LAKE_DUCKDB_EXT_DIR:-${HOME}/.duckdb/extensions}:/root/.duckdb/extensions:ro
+      - type: bind
+        source: ${LAKE_DUCKDB_EXT_DIR:-${HOME}/.duckdb/extensions}
+        target: /root/.duckdb/extensions
+        read_only: true
+        bind:
+          create_host_path: false
     # In garage's network namespace, not a port of its own on the `lake`
     # bridge (system_3 #14289). Cron starts this service every 5 minutes, and
     # each container that joined the bridge added and then removed a veth.
@@ -339,7 +349,12 @@ services:
     volumes:
       - ./scripts/lake_list_staged.py:/work/list_staged.py:ro
       # The postgres extension, from the host cache, as for `duckdb` (#5366).
-      - ${LAKE_DUCKDB_EXT_DIR:-${HOME}/.duckdb/extensions}:/root/.duckdb/extensions:ro
+      - type: bind
+        source: ${LAKE_DUCKDB_EXT_DIR:-${HOME}/.duckdb/extensions}
+        target: /root/.duckdb/extensions
+        read_only: true
+        bind:
+          create_host_path: false
     # In garage's network namespace, as promoter-normal is (system_3 #14289,
     # #12936). Cron starts this service every 5 minutes, and a container that
     # joined the `lake` bridge would add and then remove a veth on each run,
@@ -370,7 +385,12 @@ services:
       - ./scripts/lake_gmail_link.py:/work/lake_gmail_link.py:ro
       - ${GMAIL_LINK_FILE:-/nonexistent}:/source/links.json:ro
       # The postgres extension, from the host cache, as for `duckdb` (#5366).
-      - ${LAKE_DUCKDB_EXT_DIR:-${HOME}/.duckdb/extensions}:/root/.duckdb/extensions:ro
+      - type: bind
+        source: ${LAKE_DUCKDB_EXT_DIR:-${HOME}/.duckdb/extensions}
+        target: /root/.duckdb/extensions
+        read_only: true
+        bind:
+          create_host_path: false
     networks:
       - lake
 
@@ -455,7 +475,12 @@ services:
       - ${GMAIL_STAGING_DIR:-/data/gmail}:/staging
       # The duckdb extensions, from the host cache, read-only (#5366), under
       # this service's HOME, since it does not run as root.
-      - ${LAKE_DUCKDB_EXT_DIR:-${HOME}/.duckdb/extensions}:/holder-home/.duckdb/extensions:ro
+      - type: bind
+        source: ${LAKE_DUCKDB_EXT_DIR:-${HOME}/.duckdb/extensions}
+        target: /holder-home/.duckdb/extensions
+        read_only: true
+        bind:
+          create_host_path: false
     networks:
       - gmail_holder
 

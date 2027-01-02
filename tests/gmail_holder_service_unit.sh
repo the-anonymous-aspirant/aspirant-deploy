@@ -126,9 +126,20 @@ import re, sys
 src, copy, expr = sys.argv[1:]
 old, new = expr.split("\n=>\n")
 text = open(src).read()
-if text.count(old) != 1:
+# Not preceded by another space/tab: some `old` values are themselves
+# indented (a YAML line's leading spaces), and a bare substring count also
+# matches them as the tail of a MORE deeply indented line elsewhere in the
+# file (e.g. a bind mount's own `read_only: true` one nesting level deeper),
+# which made this ambiguous once such a mount existed (system_3 #15447).
+# Other `old` values start mid-line (e.g. inside a comma-separated tmpfs
+# options string) and still match there, since the excluded characters are
+# only space/tab, not "anything".
+pattern = re.compile(r"(?<![ \t])" + re.escape(old))
+matches = list(pattern.finditer(text))
+if len(matches) != 1:
     sys.exit(0)
-open(copy, "w").write(text.replace(old, new))
+m = matches[0]
+open(copy, "w").write(text[:m.start()] + new + text[m.end():])
 PY
   if [ -f "$copy" ]; then echo "$copy"; fi
 }
