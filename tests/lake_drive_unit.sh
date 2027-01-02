@@ -115,7 +115,8 @@ if ! docker image inspect "$CATALOG_IMAGE" >/dev/null 2>&1 && ! docker pull -q "
   CATALOG_IMAGE=postgres:16-alpine
 fi
 LAKE_IMAGE="${LAKE_TEST_IMAGE:-aspirant-lake-duckdb:local}"
-EXT_DIR="${LAKE_DUCKDB_EXT_DIR:-$HOME/.duckdb/extensions}"
+. tests/unit_python.sh
+EXT_DIR="$(lake_duckdb_ext_dir)" || exit 1
 run="drv-$(openssl rand -hex 4)"
 work="$(mktemp -d)"
 chmod 700 "$work"

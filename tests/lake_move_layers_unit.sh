@@ -376,7 +376,7 @@ unset FAKE_RUNNING
 
 echo
 . tests/unit_python.sh
-EXT_DIR="${LAKE_DUCKDB_EXT_DIR:-$HOME/.duckdb/extensions}"
+EXT_DIR="$(lake_duckdb_ext_dir)" || exit 1
 if ! command -v docker >/dev/null 2>&1 || ! command docker info >/dev/null 2>&1; then
   echo "[SKIP] docker not available; cannot run the move round-trip" >&2
 else

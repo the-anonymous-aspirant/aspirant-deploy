@@ -3113,13 +3113,19 @@ restore_json_paths() {  # $1 the json: one path per line
 # Never root: the image runs as this user, with HOME=/tmp so the DuckDB
 # extensions are read from the host cache, offline (as compose does).
 restore_compare_run() {
-  local net="$1" creds="$2"
+  local net="$1" creds="$2" ext_dir="${LAKE_DUCKDB_EXT_DIR:-$HOME/.duckdb/extensions}"
   shift 2
+  # Not sourced from tests/unit_python.sh's lake_duckdb_ext_dir() (layering:
+  # scripts/ does not depend on tests/) — same refusal, inlined (#15432).
+  if [ ! -d "$ext_dir" ]; then
+    echo "restore_compare_run: $ext_dir does not exist; refusing the -v mount that would let docker create it as root (system_3 #15432)" >&2
+    return 1
+  fi
   docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
     --network "$net" ${creds:+-v "$creds:/secrets/creds:ro"} \
     -e PYTHONPATH=/work:/work/kek:/work/lake \
     -v "$SRC_DIR/scripts:/work:ro" -v "$restore_scratch/out:/out" \
-    -v "${LAKE_DUCKDB_EXT_DIR:-$HOME/.duckdb/extensions}:/tmp/.duckdb/extensions:ro" \
+    -v "$ext_dir:/tmp/.duckdb/extensions:ro" \
     --entrypoint python "$restore_image" /work/lake_restore_compare.py "$@"
 }
 

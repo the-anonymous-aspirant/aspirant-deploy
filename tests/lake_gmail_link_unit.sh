@@ -106,7 +106,7 @@ if ! command -v docker >/dev/null 2>&1; then
   echo "[FAIL] docker not available; the grant proofs need a real Postgres" >&2
   exit 1
 fi
-EXT_DIR="${LAKE_DUCKDB_EXT_DIR:-$HOME/.duckdb/extensions}"
+EXT_DIR="$(lake_duckdb_ext_dir)" || exit 1
 run="glt-$(openssl rand -hex 4)"
 work="$(mktemp -d)"
 chmod 700 "$work"

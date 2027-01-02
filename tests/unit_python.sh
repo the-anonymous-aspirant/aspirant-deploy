@@ -13,6 +13,15 @@
 #
 # Not a *_unit.sh, so tests/run_unit.sh does not run it as a suite;
 # tests/unit_python_image_unit.sh tests it.
+#
+#   EXT_DIR="$(lake_duckdb_ext_dir)" || exit 1   # or: || skip "..."; continue
+#
+# Prints the host's DuckDB extension cache for a lake unit test's -v mount
+# (system_3 #15432). `docker run -v <missing path>:...` creates that path as
+# root on the host; this refuses instead of letting a missing
+# LAKE_DUCKDB_EXT_DIR (or its default) reach docker at all. A caller decides
+# what refusing means for it — exit, or skip as lake_client_image_unit.sh did
+# before this existed.
 
 unit_python_image() {
   local dir tag
@@ -27,4 +36,13 @@ unit_python_image() {
     fi
   fi
   printf '%s\n' "$tag"
+}
+
+lake_duckdb_ext_dir() {
+  local dir="${LAKE_DUCKDB_EXT_DIR:-$HOME/.duckdb/extensions}"
+  if [ ! -d "$dir" ]; then
+    echo "lake_duckdb_ext_dir: $dir does not exist; refusing the -v mount that would let docker create it as root (system_3 #15432)" >&2
+    return 1
+  fi
+  printf '%s\n' "$dir"
 }

@@ -52,7 +52,8 @@ for tool in docker restic openssl flock; do
   command -v "$tool" >/dev/null 2>&1 || { echo "[FAIL] $tool is not installed; this suite needs it"; exit 1; }
 done
 LAKE_IMAGE="${LAKE_TEST_IMAGE:-aspirant-lake-duckdb:local}"
-EXT_DIR="${LAKE_DUCKDB_EXT_DIR:-$HOME/.duckdb/extensions}"
+. tests/unit_python.sh
+EXT_DIR="$(lake_duckdb_ext_dir)" || exit 1
 docker image inspect "$LAKE_IMAGE" >/dev/null 2>&1 ||
   { echo "[FAIL] $LAKE_IMAGE is not built (docker build -f Dockerfile-LakeDuckDB -t $LAKE_IMAGE .)"; exit 1; }
 
